@@ -140,8 +140,9 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
    `models[].overflow`（真偽値）も今回の記録に現れた。
    initialize を省いた場合の挙動は未確認（常に送ること）。
 4. dgc → ユーザー入力:
-   `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]},"parent_tool_use_id":null,"session_id":""}`
-   （記録では Agent SDK と同じく `parent_tool_use_id` と `session_id:""` を付けた。これらを省いた形は未確認。）
+   `{"type":"user","uuid":"<input UUID>","message":{"role":"user","content":[{"type":"text","text":"..."}]},"parent_tool_use_id":null,"session_id":""}`
+   （通常の実機記録では `uuid` を省略した。dgc は Claude 2.1.334 の開始前中断の追加観測に基づき、
+   入力ごとに新しい UUID を付ける。`parent_tool_use_id` と `session_id:""` を省いた形は未確認。）
 5. CLI → `{"type":"system","subtype":"init","session_id":"<uuid>","cwd":"/WORKSPACE","model":"claude-haiku-5-5","permissionMode":"default","tools":[..],"claude_code_version":"2.1.334",...}`。
    **ユーザー入力ごと（ターンごと）に毎回出る**（プロセス起動時に 1 回ではない）。`session_id` は `control_request` / `control_response` 以外の全メッセージに付く（制御メッセージには付かない）。
 6. CLI → 0 個以上の `{"type":"system","subtype":"thinking_tokens","estimated_tokens":N,"estimated_tokens_delta":N,...}`（無視可）。
@@ -208,14 +209,17 @@ CLI → 次の順（`interrupt.jsonl`）:
 `still_queued: []`、トップレベルに UUID を付けた場合はその UUID 1 件だった。
 応答直後に次の入力を送信した両試行で、旧 `system/init` → 旧 `result`（`aborted_streaming`）
 → 次の `system/init` → 次の `result`（`ok`）の順。旧 `result` は中断要求から約 54〜57 ms で届いた。
-UUID で待機中の入力を識別できたが、両試行で旧ターンは同様に終了したため dgc の送信形式を維持する。
+UUID で待機中の入力を識別できた。旧ターンの `init` が応答後 1 秒の猶予を越える順序は、
+実機で観測した receipt の形を使って合成テストで再現した。
 
 `--include-partial-messages` で最初の text delta から 250 ms 後に中断したときは、中断要求から
 4.633 ms で応答、6.023 ms で旧 `assistant` の text 行、12.341 ms で旧 `result` が届いた。
 応答後の旧テキストを現行の待機中に処理する経路は、下記の合成シナリオで検証している。
 
-アダプタは中断応答後、全体の 20 秒の期限内で最長 1 秒 `result` を待つ。未開始の入力でも、
-`still_queued: []` は UUID の一覧なので待機を省略しない。dgc の入力には UUID がない。
+アダプタは中断応答後、全体の 20 秒の期限内で最長 1 秒 `result` を待つ。
+送信した入力の UUID を追跡し、`still_queued` の一致する UUID は未開始の旧入力が残る証拠として扱う。
+明示的な空配列の場合だけ、未開始の旧入力を次の入力の `system/init` で区切れる。空配列でも猶予の待機は行う。
+`still_queued` が省略された場合は、未開始の旧入力を引き続き追跡する。
 actor はイベントチャネルと reader の待ち行列をまとめて受け取り、受信順に記録する。期限を
 過ぎて処理する旧ターンの出力は、旧ターンの `result` または次の入力の `system/init`
 まで破棄する。応答後に待ち行列が上限を超えた場合も `result` 待機を打ち切り、
@@ -226,6 +230,7 @@ actor はイベントチャネルと reader の待ち行列をまとめて受け
 
 - `claude/scenarios/interrupt_content_order.jsonl` は中断応答前の大量出力、応答後から `result` までの出力、`result` が来ない場合の遅延出力を生成し、actor の履歴上の順序を確認する。応答後の上限超過でも受理済みの出力を記録して次のターンを実行できる。連続中断では、先行ターンの `result` が遅れる場合と省略される場合を試し、今回の中断の出力が次の入力より前に並ぶことを確認する。
 - `claude/scenarios/interrupt_before_init.jsonl` は未開始の入力を中断する。空の `still_queued` でも、遅れて届く旧 `system/init` と `result` を次の入力前に処理する。旧 `result` が来ず待機が切れる場合と、`still_queued` に残った旧入力が次の入力後に動く場合にも、次のターンが自身の `result` で完了することを確認する。
+- `claude/scenarios/interrupt_queued_prompt_after_grace.jsonl` は送信された UUID を `still_queued` に反映し、次の入力を受信してから旧 `init` と `aborted_streaming` の `result` を送る。旧ターンの結果を破棄し、次のターンの本文と完了だけを届けることを確認する。receipt にこのフィールドがない場合も試す。
 - `claude/scenarios/interrupt_idle_skip.jsonl` は、`result` の適用後にイベントチャネルが満杯になり、`TurnCompleted` の発行前に中断がアイドル判定されるケースを再現する。中断要求は送られず、次のターンは自身の `result` で完了する。
 - `claude/scenarios/output_flood.jsonl` は、通常ターンの出力でチャネルと reader の待ち行列を満たす。滞留中も fake が動き続け、読み出し再開後に全出力が順番どおりに届いてターンが完了し、次のターンも実行できることを確認する。
 - `claude/scenarios/interrupt_full_event_channel.jsonl` は、チャネルと通常の待ち行列が満杯になった後の `result` と中断成功応答を再現する。応答は actor がチャネルを空ける前に処理され、残りの出力は順番どおりに届く。
@@ -244,6 +249,7 @@ initialize → user を送る。`system/init` と `result` の `session_id` は*
 2.1.334 の `error.jsonl` では存在しない UUID での再開を試した。`initialize` に対し
 制御応答より先に `result {subtype:"error_during_execution",is_error:true,startup_failure_reason:"resume_target_not_found"}`
 が届き、stdout は閉じた。終了コードは 1。モデルには入力を送っていない。
+`claude/scenarios/resume_startup_failure.jsonl` はこの形を再現し、アダプタの起動が `Spawn` エラーで失敗することを確認する。
 
 2.1.332 の不正モデル記録では `--model no-such-model-dgc` でも起動・initialize・`system/init` まで成功し、
 最初のターンで次のように失敗した。`scenarios/error.jsonl` はこの旧記録に基づく。

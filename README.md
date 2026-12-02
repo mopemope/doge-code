@@ -218,8 +218,10 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   If the wait expires or the reader's control-wait backlog would exceed
   2,048 events, dgc discards later output identified as part of the interrupted
   turn. dgc suppresses delayed completions identified as belonging to an
-  interrupted Claude or Codex turn. Claude's turn boundary can be ambiguous
-  when no result arrives for an unstarted prompt. See the open receipt cases in
+  interrupted Claude or Codex turn. dgc sends each Claude input with a UUID
+  so Claude can identify queued prompts in its interrupt response. Claude's
+  turn boundary can still be ambiguous when the response omits `still_queued`
+  and an unstarted prompt has no result. See the open receipt cases in
   [PROGRESS.md](docs/orchestrator/PROGRESS.md#決定事項).
 
 ### Sub-agents (MCP)

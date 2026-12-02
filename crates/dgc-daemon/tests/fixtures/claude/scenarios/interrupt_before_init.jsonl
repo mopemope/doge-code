@@ -3,6 +3,7 @@
 {"capture":"init","path":"/request_id"}
 {"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
 {"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"capture":"first_uuid","path":"/uuid"}
 {"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}
 {"capture":"interrupt","path":"/request_id"}
 {"send":{"type":"control_response","response":{"request_id":"${interrupt}","subtype":"success","response":{"still_queued":["__STILL_QUEUED__"]}}}}

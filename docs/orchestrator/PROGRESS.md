@@ -28,6 +28,7 @@
 - M1 Task 14 の Claude 中断時の履歴順序を修正した。レビュー対応で、応答後の待ち行列の上限超過と連続中断に対応した。再レビューで、未開始かつ `still_queued: []` の場合も期限付きで待つよう戻した。Codex の自然完了と割り込み送信の競合も修正した。
 - 優先度 1 の actor 終了・再起動時の後始末、優先度 2 の並行操作、優先度 3 の診断・開発時の検査はレビュー対応まで完了。
 - Claude Code 2.1.334 と Codex CLI 0.173.0 の stdio を再記録し、検証済みバージョンを更新した。開始前中断とストリーミング中断の順序、Codex の再開後ターンと承認の選択肢を確認した。観測結果は下表と決定事項に記録した。
+- wire 再記録のレビューで、Claude の各入力に UUID を付け、開始前中断の旧結果が 1 秒の猶予後に届いても次ターンを終了させないようにした。UUID が列挙される wire は 2.1.334 で観測済み。猶予後の順序と再開起動失敗は合成テストで確認した。
 - 次はフェーズ A の保留項目を扱う。Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文と、idle 送信時の `user (queue)` 表示を確認する。その後、フェーズ B の方式を決める。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
@@ -41,7 +42,7 @@
 | 3 | 診断・開発時の検査（M0、M1 Task 14、プロバイダー検出テスト） | レビュー対応まで完了。長い `DGC_STATE_ROOT` の診断、閉じた stdout と `script trust` の終了コード、バージョンテスト、Clippy の検査、実行ファイルを生成するテストの競合を修正した。 |
 | 次の作業 | フェーズ A の保留項目 | Codex の `rpc_failed` のエラー文と、idle 送信時の `user (queue)` 表示を扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
-| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Claude は開始前中断で UUID の有無による `still_queued` の違いと、旧 `result` → 次の `init` の順序を確認済み。ストリーミング中断では応答後に旧 `assistant` 行が届いた。応答に `still_queued` がない場合、旧 `result` が欠ける場合、1 秒の待機を過ぎて旧 `init` が届く場合は未観測。Codex は再開後のターン、コマンドとファイル変更の承認、中断応答から完了までの順序を確認済み。ほかの承認種別と必須 MCP 起動失敗の実機確認は保留。不正モデルのエラー経路は Claude 2.1.334 / Codex 0.173.0 では再確認していない。Part 2 で dgc 経由の応答を確認する。M6 の正常系の実機記録と失敗時の合成テストは[検証記録](#検証記録)の M6 Task 4・5 を参照。 |
+| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Claude 2.1.334 では待機中の UUID 付き入力が `still_queued` に載ることと、旧 `result` → 次の `init` の順序を確認済み。ストリーミング中断では応答後に旧 `assistant` 行が届いた。UUID が載った旧入力が 1 秒の猶予後に始まる順序は合成テストで対応済み。フィールド省略と旧 `result` の欠落が重なる場合や、UUID があっても誤って空配列が返る場合は曖昧さが残る。猶予後の順序を含む新しい dgc の実機確認は Part 2。Codex は再開後のターン、コマンドとファイル変更の承認、中断応答から完了までの順序を確認済み。ほかの承認種別と必須 MCP 起動失敗の実機確認は保留。不正モデルのエラー経路は Claude 2.1.334 / Codex 0.173.0 では再確認していない。Part 2 で dgc 経由の応答を確認する。M6 の正常系の実機記録と失敗時の合成テストは[検証記録](#検証記録)の M6 Task 4・5 を参照。 |
 
 ### フェーズ B の設計準備
 
@@ -147,7 +148,9 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
-- 2026-12-02（実プロバイダの wire 再記録）: Claude 2.1.334 の開始前中断で UUID なしの入力には `still_queued: []`、UUID 付きの入力には対象の UUID が返った。どちらも中断要求から 57 ms 以内に旧 `result` が届き、次の `system/init` より先だった。中断時に必要な旧ターンの終了は両形式で確認できたため、dgc の入力形式と最長 1 秒の待機を維持する。`--include-partial-messages` での試行では中断応答 → 旧 `assistant` の text 行 → 旧 `result` の順を実機で確認した。
+- 2026-12-02（wire 再記録のレビュー対応）: Claude の各 `user` に UUID v4 を付け、CLI が `still_queued` に列挙した入力を旧ターンの終了まで保持する。入力 UUID の生成・照合に、既存のワークスペース依存 `uuid`（`v4` のみ）を dgc-daemon に追加した。明示的な空配列だけが未開始入力を次の `init` で区切る根拠になる。フィールド省略時は未開始の旧入力を引き続き追跡し、猶予は従来どおり全体 20 秒以内かつ応答後最長 1 秒。
+
+- 2026-12-02（実プロバイダの wire 再記録）: Claude 2.1.334 の開始前中断で UUID なしの入力には `still_queued: []`、UUID 付きの入力には対象の UUID が返った。どちらも中断要求から 57 ms 以内に旧 `result` が届き、次の `system/init` より先だった。当時は送信形式を維持し、上記レビュー対応で UUID 付きに切り替えた。`--include-partial-messages` での試行では中断応答 → 旧 `assistant` の text 行 → 旧 `result` の順を実機で確認した。
 - 2026-12-02（実プロバイダの wire 再記録）: Codex 0.173.0 で `excludeTurns: true` と明示のポリシー・サンドボックスを指定して再開後、同じ thread ID のターンで会話文脈を取得できた。コマンドの承認一覧には `decline` がなく、ファイル変更は一覧の省略時に `decline` を受理した。中断応答後から完了までに item の delta / 完了通知は観測しなかった。現行の承認・再開・中断処理で対応できる。
 
 - 2026-12-02（M1 Task 14 の再レビュー対応）: `still_queued` は実行予定の入力の UUID 一覧で、dgc の `user` メッセージには `uuid` がない。中断応答が `still_queued: []` でも、未開始の旧入力が残る可能性を考慮して `result` を待つ。待つのは中断全体の 20 秒以内かつ応答後最長 1 秒。既存の待機打ち切りと `system/init` のフォールバックは引き続き適用する。[Claude Agent SDK の変更履歴](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md#03205)
@@ -816,6 +819,11 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 wire 再記録のレビュー対応（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test claude_interrupt_queued_prompt_after_grace_preserves_replacement` は修正前に失敗。旧 `aborted_streaming` が次ターンのエラーと完了になり、次ターン自身の本文が欠けた。UUID が receipt に入る修正後は次ターンの本文と完了を確認した。receipt 省略時の旧入力の追跡と、initialize 応答前に失敗する再開の `Spawn` エラーも確認した。
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider` 成功。`bash scripts/verify.sh test` は `claude_interrupt`（20 件）、`claude_`（43 件）、`codex_`（41 件）、`interrupt`（43 件）が成功。新規 3 件を各 20 回、延べ 60 件実行してすべて成功。
+  - `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 845 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ検査、Python 40 件）、`bash scripts/verify.sh msrv`（Rust 1.94.0）、`bash scripts/verify.sh tui-deps` が成功。実プロバイダのモデル呼び出しは 0 件。
 
 - 2026-12-02 実プロバイダの wire 再記録（Linux、Rust 1.99.0）
   - Claude Code 2.1.334（`--model haiku`、入力 16 件）、Codex CLI 0.173.0（`model/list` で確認した `gpt-6-luna`、`effort: low`、モデル呼び出し用の入力 13 件）を使い捨て Git リポジトリで記録した。両 CLI で一時ディレクトリ内の `touch hello.txt` を 1 回ずつ個別に許可し、拒否試行ではファイルが作成されなかった。

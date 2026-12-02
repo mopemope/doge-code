@@ -10,6 +10,7 @@ are skipped. Each other line is one JSON object:
 | `{"expect_args": ["--resume", "${ANY}"]}` | Must be the first line. The strings must appear in the provider args as an ordered subsequence; `"${ANY}"` matches any one arg. Mismatch: exit 3. |
 | `{"expect": <pattern>}` | Waits for the next stdin line. Subset match: every pattern key must exist and match; arrays match element-wise with equal length; scalars are equal; `"${ANY}"` matches anything; `"${name}"` matches only the value captured as `name`. Non-JSON line or mismatch: diff on stderr, exit 3. |
 | `{"capture": "name", "path": "/a/0/b"}` | Stores the value at that JSON pointer in the last matched `expect` line. |
+| `{"capture": "name", "path": "/a/0/b", "as_array": true}` | Stores a one-element array containing that value, or an empty array if the pointer is missing. |
 | `{"send": <json>}` | Writes one compact JSON line to stdout. A JSON string that is exactly `"${name}"` is replaced by the captured value (unknown name: exit 2). |
 | `{"stderr": "text"}` | Writes the text and a newline to stderr. |
 | `{"sleep_ms": n}` | Sleeps. |

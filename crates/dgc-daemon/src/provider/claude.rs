@@ -40,7 +40,8 @@
 //!   A successful response gives the reader up to one second to reach
 //!   the interrupted turn's `result`, within the same overall deadline.
 //!   The wait also covers unstarted prompts with an empty `still_queued`
-//!   receipt. The receipt lists UUIDs and dgc sends prompts without one.
+//!   receipt. Every user message carries a fresh UUID so the receipt can
+//!   identify queued prompts.
 //!   Both successful paths invalidate the turn's
 //!   unpublished `TurnCompleted` and `PermissionRequested` events. The
 //!   actor records any completion already in the channel without changing
@@ -50,9 +51,11 @@
 //!   A `result` that arrives after the response is swallowed, as are
 //!   permission requests (answered `deny`). After the deadline, remaining
 //!   content is dropped until the result or the next prompt's
-//!   `system/init`. For prompts that had not started, an explicit empty
-//!   `still_queued` receipt permits using the first init after a replacement
-//!   prompt as a fallback boundary. A second interrupt gets its own wait.
+//!   `system/init`. After a replacement is sent, a tracked unstarted
+//!   prompt can be skipped at that boundary only with an explicit empty
+//!   receipt for its interrupt. A UUID listed by the CLI confirms that the
+//!   prompt can still start. An absent receipt is treated conservatively.
+//!   A second interrupt gets its own wait.
 //!   Content from the previous expired window stays suppressed until its
 //!   result or an identifiable init for the replacement.
 //! - The session owns the process group: dropping it (e.g. a manager timeout
@@ -86,6 +89,7 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use super::{
     AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
@@ -167,9 +171,10 @@ mod wire {
         json!({"type": "control_request", "request_id": request_id, "request": request})
     }
 
-    pub(super) fn user_message(text: &str) -> Value {
+    pub(super) fn user_message(text: &str, uuid: super::Uuid) -> Value {
         json!({
             "type": "user",
+            "uuid": uuid.to_string(),
             "message": {"role": "user", "content": [{"type": "text", "text": text}]},
             "parent_tool_use_id": null,
             "session_id": "",
@@ -314,9 +319,14 @@ impl Control {
 struct Settlement {
     deadline: Instant,
     /// Results from earlier interrupts still expected ahead of this turn.
-    prior_results: u32,
-    /// The previous receipt explicitly listed zero queued UUIDs.
-    prior_receipt_empty: bool,
+    prior_results: usize,
+}
+
+struct InFlightPrompt {
+    uuid: Uuid,
+    started: bool,
+    /// An explicit empty receipt permits the replacement's init to skip this prompt.
+    skip_unstarted: bool,
 }
 
 #[derive(Default)]
@@ -325,18 +335,13 @@ struct State {
     controls: HashMap<String, (Control, oneshot::Sender<Value>)>,
     /// Unanswered `can_use_tool` requests: request id → tool input.
     permissions: HashMap<String, Value>,
-    /// User messages sent whose `result` has not arrived.
-    turns_in_flight: u32,
-    /// How many of the in-flight turns have seen their `system/init`. The
-    /// CLI runs turns in order, so these are the oldest ones.
-    turns_started: u32,
+    /// User messages awaiting a result, in wire order. All have a UUID.
+    prompts: VecDeque<InFlightPrompt>,
     rate_limit_emitted: bool,
     /// Reader backlog after the events already in the channel.
     pending: VecDeque<BufferedEvent>,
     /// `result`s still to arrive for interrupted turns; they are dropped.
-    swallow_results: u32,
-    /// The last receipt explicitly listed zero queued UUIDs.
-    interrupt_receipt_empty: bool,
+    swallow_results: usize,
     /// Deadline for the interrupt control call itself, including denials.
     interrupting: Option<Instant>,
     settlement: Option<Settlement>,
@@ -365,6 +370,33 @@ impl State {
 
     fn reading_through_backpressure(&self) -> bool {
         !self.controls.is_empty() || self.awaiting_interrupted_result()
+    }
+
+    fn apply_interrupt_receipt(&mut self, receipt: Option<&[Value]>) {
+        match receipt {
+            // Every tracked prompt was sent with a UUID, so an empty list
+            // can provide a fallback for newly interrupted unstarted prompts.
+            Some([]) => {
+                for prompt in self.prompts.iter_mut().skip(self.swallow_results) {
+                    if !prompt.started {
+                        prompt.skip_unstarted = true;
+                    }
+                }
+            }
+            Some(queued) => {
+                for uuid in queued
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|id| Uuid::try_parse(id).ok())
+                {
+                    if let Some(prompt) = self.prompts.iter_mut().find(|prompt| prompt.uuid == uuid)
+                    {
+                        prompt.skip_unstarted = false;
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     /// Queue a whole line under the same lock that applies its state changes.
@@ -626,20 +658,27 @@ impl ClaudeSession {
 impl ProviderSession for ClaudeSession {
     fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
         Box::pin(async move {
+            let uuid = Uuid::new_v4();
             {
                 let mut state = self.shared.state();
                 if state.exited {
                     return Err(ProviderError::Exited);
                 }
-                if state.turns_in_flight == 0 {
+                if state.prompts.is_empty() {
                     state.rate_limit_emitted = false;
                 }
-                state.turns_in_flight += 1;
+                state.prompts.push_back(InFlightPrompt {
+                    uuid,
+                    started: false,
+                    skip_unstarted: false,
+                });
             }
-            let written = self.shared.write(&wire::user_message(text)).await;
+            let written = self.shared.write(&wire::user_message(text, uuid)).await;
             if written.is_err() {
-                let mut state = self.shared.state();
-                state.turns_in_flight = state.turns_in_flight.saturating_sub(1);
+                self.shared
+                    .state()
+                    .prompts
+                    .retain(|prompt| prompt.uuid != uuid);
             }
             written
         })
@@ -655,7 +694,7 @@ impl ProviderSession for ClaudeSession {
             let deadline = Instant::now() + INTERRUPT_TIMEOUT;
             let outstanding: Vec<String> = {
                 let mut state = self.shared.state();
-                if state.turns_in_flight == 0 {
+                if state.prompts.is_empty() {
                     // The reader applied the result but may still be waiting
                     // to publish it. Invalidate it under the same lock used
                     // for publication before returning to the actor.
@@ -1023,36 +1062,39 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
     overflow
 }
 
-/// With a replacement in flight, use its init as a fallback boundary when
-/// all interrupted prompts already started or the receipt listed no UUIDs.
+/// With a replacement in flight, an init can skip the interrupted prompts
+/// that already started or had an explicit empty receipt.
 fn turn_started(state: &mut State) {
     // An init can identify the target of a stacked interrupt even though
     // that target is already counted among the swallowed results.
-    let (preceding, receipt_empty) = match &state.settlement {
-        Some(wait) if wait.prior_results > 0 => (wait.prior_results, wait.prior_receipt_empty),
-        _ => (state.swallow_results, state.interrupt_receipt_empty),
+    let preceding = match &state.settlement {
+        Some(wait) if wait.prior_results > 0 => wait.prior_results,
+        _ => state.swallow_results,
     };
-    if preceding > 0
-        && state.turns_in_flight > preceding
-        && (state.turns_started >= preceding || receipt_empty)
-    {
-        debug!(
-            missing = preceding,
-            "interrupted claude turn ended without a result"
-        );
-        state.turns_in_flight -= preceding;
-        state.turns_started = state.turns_started.saturating_sub(preceding);
-        state.swallow_results -= preceding;
+    let missing = if state.prompts.len() > preceding {
+        state
+            .prompts
+            .iter()
+            .take(preceding)
+            .take_while(|prompt| prompt.started || prompt.skip_unstarted)
+            .count()
+    } else {
+        0
+    };
+    if missing > 0 {
+        debug!(missing, "interrupted claude turn ended without a result");
+        state.prompts.drain(..missing);
+        state.swallow_results -= missing;
         if state.swallow_results == 0 {
             state.settlement = None;
         } else if let Some(wait) = &mut state.settlement {
-            wait.prior_results = 0;
+            wait.prior_results = wait.prior_results.saturating_sub(missing);
         }
         state.rate_limit_emitted = false;
         state.report_dropped_content();
     }
-    if state.turns_started < state.turns_in_flight {
-        state.turns_started += 1;
+    if let Some(prompt) = state.prompts.iter_mut().find(|prompt| !prompt.started) {
+        prompt.started = true;
     }
 }
 
@@ -1070,24 +1112,24 @@ fn control_response(state: &mut State, message: &Value) {
             && response["subtype"] == "success"
         {
             state.interrupt_generation += 1;
-            let receipt_empty = response["response"]["still_queued"]
+            let receipt = response["response"]["still_queued"]
                 .as_array()
-                .is_some_and(Vec::is_empty);
+                .map(Vec::as_slice);
+            state.apply_interrupt_receipt(receipt);
             let prior_results = state.swallow_results;
-            let new_turn = state.turns_in_flight > prior_results;
-            let new_turn_started = state.turns_started > prior_results;
-            state.settlement = new_turn.then(|| Settlement {
+            state.settlement = (state.prompts.len() > prior_results).then(|| Settlement {
                 deadline: deadline.min(Instant::now() + INTERRUPT_RESULT_GRACE),
                 prior_results,
-                prior_receipt_empty: state.interrupt_receipt_empty,
             });
-            state.swallow_results = state.turns_in_flight;
-            state.interrupt_receipt_empty = receipt_empty;
-            if new_turn && !new_turn_started && !receipt_empty {
+            state.swallow_results = state.prompts.len();
+            if state
+                .prompts
+                .iter()
+                .skip(prior_results)
+                .any(|prompt| !prompt.started && !prompt.skip_unstarted)
+            {
                 warn!(
                     request_id,
-                    in_flight = state.turns_in_flight,
-                    started = state.turns_started,
                     "claude interrupted a turn that had not started; its result may never come"
                 );
             }
@@ -1232,8 +1274,7 @@ fn tool_results(message: &Value) -> Vec<ProviderEvent> {
 
 fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
     let rate_limited = {
-        state.turns_in_flight = state.turns_in_flight.saturating_sub(1);
-        state.turns_started = state.turns_started.saturating_sub(1);
+        state.prompts.pop_front();
         // Requests of the finished turn can no longer be answered.
         state.permissions.clear();
         if state.swallow_results > 0 {
