@@ -39,7 +39,8 @@
 //!   then the `interrupt` control request is sent and its response awaited.
 //!   A successful response gives the reader up to one second to reach
 //!   the interrupted turn's `result`, within the same overall deadline.
-//!   An empty `still_queued` receipt skips the wait for an unstarted prompt.
+//!   The wait also covers unstarted prompts with an empty `still_queued`
+//!   receipt. The receipt lists UUIDs and dgc sends prompts without one.
 //!   Both successful paths invalidate the turn's
 //!   unpublished `TurnCompleted` and `PermissionRequested` events. The
 //!   actor records any completion already in the channel without changing
@@ -50,8 +51,8 @@
 //!   permission requests (answered `deny`). After the deadline, remaining
 //!   content is dropped until the result or the next prompt's
 //!   `system/init`. For prompts that had not started, an explicit empty
-//!   `still_queued` receipt lets the first init after a replacement
-//!   prompt end the swallow window. A second interrupt gets its own wait.
+//!   `still_queued` receipt permits using the first init after a replacement
+//!   prompt as a fallback boundary. A second interrupt gets its own wait.
 //!   Content from the previous expired window stays suppressed until its
 //!   result or an identifiable init for the replacement.
 //! - The session owns the process group: dropping it (e.g. a manager timeout
@@ -314,8 +315,8 @@ struct Settlement {
     deadline: Instant,
     /// Results from earlier interrupts still expected ahead of this turn.
     prior_results: u32,
-    /// The previous receipt says its unstarted prompts will not run.
-    prior_queue_empty: bool,
+    /// The previous receipt explicitly listed zero queued UUIDs.
+    prior_receipt_empty: bool,
 }
 
 #[derive(Default)]
@@ -334,8 +335,8 @@ struct State {
     pending: VecDeque<BufferedEvent>,
     /// `result`s still to arrive for interrupted turns; they are dropped.
     swallow_results: u32,
-    /// The interrupt receipt confirms no unstarted prompt will still run.
-    no_surviving_prompts: bool,
+    /// The last receipt explicitly listed zero queued UUIDs.
+    interrupt_receipt_empty: bool,
     /// Deadline for the interrupt control call itself, including denials.
     interrupting: Option<Instant>,
     settlement: Option<Settlement>,
@@ -1022,18 +1023,18 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
     overflow
 }
 
-/// With a replacement in flight, an init belongs to it if all interrupted
-/// prompts already started or the receipt says none remain queued.
+/// With a replacement in flight, use its init as a fallback boundary when
+/// all interrupted prompts already started or the receipt listed no UUIDs.
 fn turn_started(state: &mut State) {
     // An init can identify the target of a stacked interrupt even though
     // that target is already counted among the swallowed results.
-    let (preceding, queue_empty) = match &state.settlement {
-        Some(wait) if wait.prior_results > 0 => (wait.prior_results, wait.prior_queue_empty),
-        _ => (state.swallow_results, state.no_surviving_prompts),
+    let (preceding, receipt_empty) = match &state.settlement {
+        Some(wait) if wait.prior_results > 0 => (wait.prior_results, wait.prior_receipt_empty),
+        _ => (state.swallow_results, state.interrupt_receipt_empty),
     };
     if preceding > 0
         && state.turns_in_flight > preceding
-        && (state.turns_started >= preceding || queue_empty)
+        && (state.turns_started >= preceding || receipt_empty)
     {
         debug!(
             missing = preceding,
@@ -1069,21 +1070,20 @@ fn control_response(state: &mut State, message: &Value) {
             && response["subtype"] == "success"
         {
             state.interrupt_generation += 1;
-            let queue_empty = response["response"]["still_queued"]
+            let receipt_empty = response["response"]["still_queued"]
                 .as_array()
                 .is_some_and(Vec::is_empty);
             let prior_results = state.swallow_results;
             let new_turn = state.turns_in_flight > prior_results;
             let new_turn_started = state.turns_started > prior_results;
-            state.settlement =
-                (new_turn && (new_turn_started || !queue_empty)).then(|| Settlement {
-                    deadline: deadline.min(Instant::now() + INTERRUPT_RESULT_GRACE),
-                    prior_results,
-                    prior_queue_empty: state.no_surviving_prompts,
-                });
+            state.settlement = new_turn.then(|| Settlement {
+                deadline: deadline.min(Instant::now() + INTERRUPT_RESULT_GRACE),
+                prior_results,
+                prior_receipt_empty: state.interrupt_receipt_empty,
+            });
             state.swallow_results = state.turns_in_flight;
-            state.no_surviving_prompts = queue_empty;
-            if new_turn && !new_turn_started && !queue_empty {
+            state.interrupt_receipt_empty = receipt_empty;
+            if new_turn && !new_turn_started && !receipt_empty {
                 warn!(
                     request_id,
                     in_flight = state.turns_in_flight,

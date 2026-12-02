@@ -215,9 +215,12 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   up to one second after a successful interrupt response, within the overall
   20-second interrupt deadline. The history records the interrupted turn's
   available output before the agent becomes idle or starts the replacement.
-  If the wait expires or its backlog would exceed the limit, dgc discards later
-  output from the interrupted turn. A delayed completion from an interrupted
-  Claude or Codex turn cannot end the replacement turn.
+  If the wait expires or the reader's control-wait backlog would exceed
+  2,048 events, dgc discards later output identified as part of the interrupted
+  turn. dgc suppresses delayed completions identified as belonging to an
+  interrupted Claude or Codex turn. Claude's turn boundary can be ambiguous
+  when no result arrives for an unstarted prompt. See the open receipt cases in
+  [PROGRESS.md](docs/orchestrator/PROGRESS.md#決定事項).
 
 ### Sub-agents (MCP)
 

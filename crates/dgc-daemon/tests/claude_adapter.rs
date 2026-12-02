@@ -1696,7 +1696,35 @@ async fn claude_interrupt_content_order_when_first_turn_never_started() {
         &[(r#"["__STILL_QUEUED__"]"#, "[]")],
     );
     assert_eq!(
-        interrupt_before_init_events(&dir, &path, Duration::from_millis(500)).await,
+        interrupt_before_init_events(&dir, &path, &[]).await,
+        [
+            session_started("session"),
+            text("next text"),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn claude_interrupt_content_order_when_empty_receipt_precedes_old_init() {
+    let dir = tempdir().expect("tempdir");
+    let old_turn = format!(
+        "{}\n{}\n{}\n{INTERRUPTED_RESULT}",
+        r#"{"sleep_ms":100}"#,
+        r#"{"send":{"type":"system","subtype":"init","session_id":"session"}}"#,
+        text_step("old text")
+    );
+    let path = expanded_scenario(
+        &dir,
+        "interrupt_before_init",
+        &[
+            (r#"["__STILL_QUEUED__"]"#, "[]"),
+            ("// __AFTER_RESPONSE__", &old_turn),
+        ],
+    );
+    assert_eq!(
+        interrupt_before_init_events(&dir, &path, &[session_started("session"), text("old text")],)
+            .await,
         [
             session_started("session"),
             text("next text"),
@@ -1722,7 +1750,7 @@ async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
         ],
     );
     assert_eq!(
-        interrupt_before_init_events(&dir, &path, Duration::from_secs(5)).await,
+        interrupt_before_init_events(&dir, &path, &[]).await,
         [
             session_started("session"),
             session_started("session"),
@@ -1735,16 +1763,16 @@ async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
 async fn interrupt_before_init_events(
     dir: &TempDir,
     path: &Path,
-    interrupt_bound: Duration,
+    expected_before_next: &[ProviderEvent],
 ) -> Vec<ProviderEvent> {
     let adapter = fake_adapter_at(path);
     let mut session = start(&adapter, spec(dir, None, None)).await;
     session.send_user("first").await.expect("send first");
-    timeout(interrupt_bound, session.interrupt())
+    timeout(Duration::from_secs(5), session.interrupt())
         .await
         .expect("interrupt is bounded")
         .expect("interrupt");
-    assert!(session.drain_interrupt_events().is_empty());
+    assert_eq!(session.drain_interrupt_events(), expected_before_next);
     session.send_user("next").await.expect("send next");
     let events = turn_events(&mut session).await;
     shutdown_quietly(session).await;

@@ -104,8 +104,9 @@ starting the replacement turn, the actor records the ordered snapshot from
   result wait expires, the reader drops later content through the interrupted
   `result` or until it can identify the replacement prompt's `system/init`.
   Exhausting the backlog also ends that wait while keeping the session alive.
-  An empty `still_queued` receipt helps identify that boundary when a prompt
-  was interrupted before it started.
+  The result wait also covers unstarted prompts when `still_queued` is empty.
+  The receipt lists queued UUIDs and dgc sends prompts without UUIDs. An empty
+  receipt is used only to allow the `system/init` fallback boundary.
 - **Codex** (`provider/codex.rs`): `codex app-server` over stdio JSON-RPC
   (`thread/start` or `thread/resume`, `turn/start`, `turn/steer`,
   `turn/interrupt`). Approval server requests become permission requests;
