@@ -1,4 +1,5 @@
-// Synthetic. Fill the event channel, await interrupt, then exceed the control-wait cap.
+// Synthetic. Fill the event channel and then reach the hard cap during interrupt.
+// The test either supplies the response here or sends one event over the cap.
 {"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
 {"capture":"init","path":"/request_id"}
 {"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
@@ -6,6 +7,8 @@
 {"send":{"type":"system","subtype":"init","session_id":"first"}}
 {"send":{"type":"assistant","message":{"content":["__FILL__"]}}}
 {"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}
-{"stderr":"synthetic provider stderr before backlog overflow"}
-{"send":{"type":"assistant","message":{"content":["__BURST__"]}}}
-{"expect":{"type":"user","message":{"content":[{"type":"text","text":"keep the fake waiting for input"}]}}}
+{"capture":"interrupt","path":"/request_id"}
+{"send":{"type":"assistant","message":{"content":["__CONTROL_FIRST__"]}}}
+{"send":{"type":"assistant","message":{"content":["__CONTROL_LAST__"]}}}
+// __CONTROL_END__
+{"expect_eof":true}

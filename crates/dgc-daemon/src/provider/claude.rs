@@ -54,10 +54,11 @@
 //! - Logs carry message types and ids only, never prompt or output text.
 //!
 //! The reader applies stdout lines in order and forwards events in FIFO order.
-//! Normally the backlog applies backpressure to stdout. While a control
-//! response is pending, the reader keeps reading so it can apply the response
-//! even when the actor is busy. Exceeding the control-wait cap ends the
-//! session after forwarding the buffered events.
+//! Normally the backlog applies backpressure to stdout. During initialization
+//! or interrupt, including permission denials, the reader keeps reading so
+//! it can apply the control response even when the actor is busy. Exceeding
+//! the control-wait cap terminates the session, forwards the buffered events,
+//! then reports the exit.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
@@ -128,10 +129,11 @@ const SHUTDOWN_TERMINATE_GRACE: Duration = Duration::from_secs(2);
 const READER_STOP_WAIT: Duration = Duration::from_secs(1);
 pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// Stop reading more lines at this backlog size during normal operation.
-/// A single decoded line can emit multiple events.
+/// A single line can cross this limit. All its buffered events count toward
+/// [`CONTROL_WAIT_BACKLOG_LIMIT`].
 pub const EVENT_BACKLOG_LIMIT: usize = 1024;
-/// Hard cap on buffered events while a control response is outstanding.
-/// The control deadline also bounds the time spent in this mode.
+/// Hard cap on buffered events during a control call, including permission
+/// denials before interrupt. The control deadline bounds this interval.
 pub const CONTROL_WAIT_BACKLOG_LIMIT: usize = 2 * EVENT_BACKLOG_LIMIT;
 
 /// Outbound message shapes, as recorded.
@@ -453,6 +455,7 @@ impl ClaudeSession {
                 Control::Initialize,
                 json!({"subtype": "initialize"}),
                 Instant::now() + WRITE_TIMEOUT + CONTROL_TIMEOUT,
+                &[],
             )
             .await?;
         debug!(
@@ -490,12 +493,14 @@ impl ClaudeSession {
         }
     }
 
-    /// Send a control request and wait for its response payload.
+    /// Send any permission denials, then send a control request and wait for
+    /// its response payload. All writes share the caller's deadline.
     async fn control(
         &mut self,
         kind: Control,
         request: Value,
         deadline: Instant,
+        denials: &[String],
     ) -> Result<Value, ProviderError> {
         self.next_request += 1;
         let request_id = format!("dgc-{}", self.next_request);
@@ -511,7 +516,14 @@ impl ClaudeSession {
             shared: &self.shared,
             request_id: &request_id,
         };
+        // A full stdout pipe can block the CLI before it reads the denials.
+        // Enable read-through before the first write.
         self.shared.control_changed.notify_one();
+        for request_id in denials {
+            self.shared
+                .write_before(&wire::permission_deny(request_id), deadline)
+                .await?;
+        }
         self.shared
             .write_before(&wire::control_request(&request_id, request), deadline)
             .await?;
@@ -575,23 +587,15 @@ impl ProviderSession for ClaudeSession {
                 state.interrupting = true;
                 state.permissions.drain().map(|(id, _)| id).collect()
             };
-            let result = async {
-                // Outstanding requests are cancelled; answer them so the CLI
-                // does not wait on them.
-                for request_id in &outstanding {
-                    self.shared
-                        .write_before(&wire::permission_deny(request_id), deadline)
-                        .await?;
-                }
-                self.control(
+            let result = self
+                .control(
                     Control::Interrupt,
                     json!({"subtype": "interrupt"}),
                     deadline,
+                    &outstanding,
                 )
                 .await
-                .map(drop)
-            }
-            .await;
+                .map(drop);
             self.shared.state().interrupting = false;
             result
         })

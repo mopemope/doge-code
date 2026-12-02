@@ -6,7 +6,7 @@
 //! the tests see as an unexpected `Exited` carrying the fake's stderr.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ use dgc_protocol::methods::{AgentCreateParams, AgentEventsParams};
 use dgc_protocol::model::{
     Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, Workspace, WorkspaceState,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -674,14 +674,18 @@ fn burst_adapter(dir: &TempDir, name: &str, count: usize) -> ClaudeAdapter {
 }
 
 fn burst_scenario(dir: &TempDir, name: &str, count: usize) -> PathBuf {
-    expanded_scenario(dir, name, &[(r#"["__BURST__"]"#, &burst_blocks(0..count))])
+    expanded_scenario(
+        dir,
+        name,
+        &[(r#"["__BURST__"]"#, &burst_blocks(0..count).to_string())],
+    )
 }
 
-fn burst_blocks(indices: impl Iterator<Item = usize>) -> String {
+fn burst_blocks(indices: impl Iterator<Item = usize>) -> Value {
     let blocks = indices
         .map(|index| json!({"type": "text", "text": format!("chunk {index}")}))
         .collect::<Vec<_>>();
-    json!(blocks).to_string()
+    json!(blocks)
 }
 
 async fn wait_for_event_buffer(session: &mut dyn ProviderSession, count: usize) {
@@ -782,26 +786,13 @@ async fn start_recording_pid(
 async fn claude_output_flood_applies_backpressure_without_failing() {
     let dir = tempdir().expect("tempdir");
     let count = EVENT_CHANNEL_CAPACITY + EVENT_BACKLOG_LIMIT;
-    let scenario = burst_scenario(&dir, "output_flood", count);
-    let (mut session, pid) = start_recording_pid(&dir, &scenario).await;
+    let adapter = burst_adapter(&dir, "output_flood", count);
+    let mut session = start(&adapter, spec(&dir, None, None)).await;
     session.send_user("first").await.expect("send first turn");
     assert_eq!(next_event(&mut session).await, session_started("first"));
     wait_for_event_buffer(session.as_mut(), EVENT_CHANNEL_CAPACITY).await;
-
-    // Keep the channel full while watching for premature process exit.
-    // The fake is waiting for the next turn and cannot finish on its own
-    // within this observation window.
-    let exited_while_full = timeout(Duration::from_secs(1), async {
-        loop {
-            // SAFETY: signal zero checks the recorded child without signalling it.
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .is_ok();
+    assert_eq!(session.events().len(), EVENT_CHANNEL_CAPACITY);
+    assert!(!session.events().is_closed());
 
     for index in 0..count {
         assert_eq!(
@@ -811,7 +802,6 @@ async fn claude_output_flood_applies_backpressure_without_failing() {
     }
     assert_eq!(next_event(&mut session).await, text("after burst"));
     assert_eq!(usage_output_tokens(&next_event(&mut session).await), 1);
-    assert!(!exited_while_full, "provider exited with the channel full");
     session
         .send_user("next")
         .await
@@ -821,25 +811,72 @@ async fn claude_output_flood_applies_backpressure_without_failing() {
     shutdown_quietly(session).await;
 }
 
+const CONTROL_BURST_COUNT: usize = EVENT_CHANNEL_CAPACITY + CONTROL_WAIT_BACKLOG_LIMIT;
+
+fn control_backlog_scenario(dir: &TempDir, end_step: &str) -> PathBuf {
+    // A normal line crosses the soft limit by one. That event also counts
+    // toward the hard cap once interrupt starts reading past the backlog.
+    let initial = EVENT_CHANNEL_CAPACITY + EVENT_BACKLOG_LIMIT + 1;
+    let midpoint = initial + (CONTROL_BURST_COUNT - initial) / 2;
+    expanded_scenario(
+        dir,
+        "event_backlog_overflow",
+        &[
+            (r#"["__FILL__"]"#, &burst_blocks(0..initial).to_string()),
+            (
+                r#"["__CONTROL_FIRST__"]"#,
+                &burst_blocks(initial..midpoint).to_string(),
+            ),
+            (
+                r#"["__CONTROL_LAST__"]"#,
+                &burst_blocks(midpoint..CONTROL_BURST_COUNT).to_string(),
+            ),
+            ("// __CONTROL_END__", end_step),
+        ],
+    )
+}
+
+async fn fill_control_backlog(session: &mut Box<dyn ProviderSession>) {
+    session.send_user("first").await.expect("send first turn");
+    assert_eq!(next_event(session).await, session_started("first"));
+    wait_for_event_buffer(session.as_mut(), EVENT_CHANNEL_CAPACITY).await;
+}
+
+async fn drain_control_burst(session: &mut Box<dyn ProviderSession>) {
+    for index in 0..CONTROL_BURST_COUNT {
+        assert_eq!(next_event(session).await, text(&format!("chunk {index}")));
+    }
+}
+
+#[tokio::test]
+async fn claude_control_wait_accepts_exact_backlog_limit() {
+    let dir = tempdir().expect("tempdir");
+    let scenario = control_backlog_scenario(
+        &dir,
+        r#"{"send":{"type":"control_response","response":{"request_id":"${interrupt}","subtype":"success","response":{}}}}"#,
+    );
+    let mut session = start(&fake_adapter_at(&scenario), spec(&dir, None, None)).await;
+    fill_control_backlog(&mut session).await;
+    timeout(Duration::from_secs(5), session.interrupt())
+        .await
+        .expect("control response stalled at the hard cap")
+        .expect("interrupt at exactly the hard cap");
+    assert_eq!(session.events().len(), EVENT_CHANNEL_CAPACITY);
+    drain_control_burst(&mut session).await;
+    assert!(!session.events().is_closed());
+    shutdown_quietly(session).await;
+}
+
 #[tokio::test]
 async fn claude_event_backlog_overflow_drains_then_exits_once() {
     let dir = tempdir().expect("tempdir");
-    let count = EVENT_CHANNEL_CAPACITY + CONTROL_WAIT_BACKLOG_LIMIT;
-    let scenario = expanded_scenario(
+    let scenario = control_backlog_scenario(
         &dir,
-        "event_backlog_overflow",
-        &[
-            (r#"["__FILL__"]"#, &burst_blocks(0..EVENT_CHANNEL_CAPACITY)),
-            (
-                r#"["__BURST__"]"#,
-                &burst_blocks(EVENT_CHANNEL_CAPACITY..=count),
-            ),
-        ],
+        r#"{"stderr":"synthetic provider stderr before backlog overflow"}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"one event over the cap"}]}}}"#,
     );
-    let mut session = start(&fake_adapter_at(&scenario), spec(&dir, None, None)).await;
-    session.send_user("first").await.expect("send first turn");
-    assert_eq!(next_event(&mut session).await, session_started("first"));
-    wait_for_event_buffer(session.as_mut(), EVENT_CHANNEL_CAPACITY).await;
+    let (mut session, pid) = start_recording_pid(&dir, &scenario).await;
+    fill_control_backlog(&mut session).await;
 
     // The fake exceeds the hard cap only after receiving the interrupt.
     // Its own input timeout is 10 s, so the adapter must reject the wait
@@ -852,14 +889,7 @@ async fn claude_event_backlog_overflow_drains_then_exits_once() {
     ));
     assert_eq!(session.events().len(), EVENT_CHANNEL_CAPACITY);
 
-    for index in 0..count {
-        assert_eq!(
-            next_event(&mut session).await,
-            text(&format!("chunk {index}"))
-        );
-    }
-    // Exited is published after terminate has waited on the child. Probing
-    // the process group can race with reaping on macOS.
+    drain_control_burst(&mut session).await;
     let exit = timeout(Duration::from_secs(5), session.events().recv())
         .await
         .expect("timed out waiting for the backlog exit");
@@ -876,12 +906,24 @@ async fn claude_event_backlog_overflow_drains_then_exits_once() {
             .expect("event channel stayed open"),
         None
     );
+    // The adapter has reported Exited after waiting on the actual child.
+    // Probing the reaped leader avoids the macOS race on a process group.
+    // SAFETY: signal zero only probes the recorded child's existence.
+    let result = unsafe { libc::kill(pid, 0) };
+    let errno = io::Error::last_os_error().raw_os_error();
+    shutdown_quietly(session).await;
+    assert_eq!(result, -1, "overflow left the fake provider running");
+    assert_eq!(errno, Some(libc::ESRCH));
 }
 
-#[tokio::test]
-async fn claude_interrupt_with_many_pending_permissions_stays_within_call_timeout() {
-    let dir = tempdir().expect("tempdir");
-    let requests = (0..8)
+const MANY_PENDING_PERMISSIONS: usize = 8;
+
+fn many_permissions_scenario(
+    dir: &TempDir,
+    before_denials: &str,
+    interrupt_response: &str,
+) -> PathBuf {
+    let requests = (0..MANY_PENDING_PERMISSIONS)
         .map(|i| {
             let request_id = format!("{i}-{}", "x".repeat(1024 * 1024));
             json!({"send": {
@@ -891,11 +933,110 @@ async fn claude_interrupt_with_many_pending_permissions_stays_within_call_timeou
             .to_string()
         })
         .collect::<Vec<_>>();
-    let path = expanded_scenario(
-        &dir,
+    expanded_scenario(
+        dir,
         "interrupt_many_permissions",
-        &[("// __REQUESTS__", &requests.join("\n"))],
+        &[
+            ("// __REQUESTS__", &requests.join("\n")),
+            ("// __BEFORE_DENIALS__", before_denials),
+            ("// __INTERRUPT_RESPONSE__", interrupt_response),
+        ],
+    )
+}
+
+async fn gather_pending_permissions(session: &mut Box<dyn ProviderSession>) {
+    session.send_user("first").await.expect("send first turn");
+    assert_eq!(next_event(session).await, session_started("first"));
+    for _ in 0..MANY_PENDING_PERMISSIONS {
+        assert!(matches!(
+            next_event(session).await,
+            ProviderEvent::PermissionRequested { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn claude_interrupt_denies_pending_permissions_with_full_event_channel() {
+    let dir = tempdir().expect("tempdir");
+    let count = EVENT_CHANNEL_CAPACITY + EVENT_BACKLOG_LIMIT;
+    let burst = json!({"send": {"type": "assistant", "message": {
+        "content": burst_blocks(0..count)
+    }}});
+    // These ignored rows fill the line channel and stdout pipe without
+    // consuming any of the hard event cap. The fake can only write the
+    // readiness marker once the adapter starts reading through backpressure.
+    let ignored =
+        json!({"send": {"type": "ignored_test_row", "padding": "x".repeat(8192)}}).to_string();
+    let before_denials = format!(
+        "{burst}\n{}{}",
+        format!("{ignored}\n").repeat(512),
+        json!({"stderr": "stdout drained"})
     );
+    let path = many_permissions_scenario(
+        &dir,
+        &before_denials,
+        r#"{"send":{"type":"control_response","response":{"request_id":"${interrupt}","subtype":"success","response":{}}}}"#,
+    );
+
+    // Forward initialize and the first prompt. Hold further input in dgc's
+    // stdin pipe until the fake signals that its stdout burst has drained.
+    let gate = dir.path().join("stdout-drained");
+    make_fifo(&gate);
+    let adapter = ClaudeAdapter::with_program(
+        PathBuf::from("/bin/sh"),
+        vec![
+            "-c".to_owned(),
+            r#"
+gate=$1
+shift
+{
+    forward() { IFS= read -r line && printf '%s\n' "$line"; }
+    forward && forward || exit 1
+    IFS= read -r ready <&3 && [ "$ready" = "stdout drained" ] || exit 1
+    exec cat
+} 3<"$gate" | "$@" 2>"$gate"
+"#
+            .to_owned(),
+            "claude-denial-relay".to_owned(),
+            gate.display().to_string(),
+            env!("CARGO_BIN_EXE_dgc-fake-provider").to_owned(),
+            path.display().to_string(),
+        ],
+    );
+    let mut session = start(&adapter, spec(&dir, None, None)).await;
+    gather_pending_permissions(&mut session).await;
+    wait_for_event_buffer(session.as_mut(), EVENT_CHANNEL_CAPACITY).await;
+
+    let result = timeout(Duration::from_secs(5), session.interrupt()).await;
+    if !matches!(result, Ok(Ok(()))) {
+        shutdown_quietly(session).await;
+        panic!("interrupt stalled behind full buffers during permission denials: {result:?}");
+    }
+    assert_eq!(session.events().len(), EVENT_CHANNEL_CAPACITY);
+    for index in 0..count {
+        assert_eq!(
+            next_event(&mut session).await,
+            text(&format!("chunk {index}"))
+        );
+    }
+    assert_eq!(next_event(&mut session).await, text("interrupt received"));
+    shutdown_quietly(session).await;
+}
+
+fn make_fifo(path: &Path) {
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn claude_interrupt_with_many_pending_permissions_stays_within_call_timeout() {
+    let dir = tempdir().expect("tempdir");
+    let path = many_permissions_scenario(&dir, "", "");
 
     // Direct the fake's stdin through a relay that gates the first two
     // denials. Each request ID is larger than the stdin pipe, so the write
@@ -921,13 +1062,7 @@ shift 2
     ];
     for name in ["first-deny", "second-deny"] {
         let gate = dir.path().join(name);
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&gate)
-                .status()
-                .expect("mkfifo")
-                .success()
-        );
+        make_fifo(&gate);
         gates.push(
             std::fs::File::options()
                 .read(true)
@@ -941,14 +1076,7 @@ shift 2
     args.push(path.display().to_string());
     let adapter = ClaudeAdapter::with_program(PathBuf::from("/bin/sh"), args);
     let mut session = start(&adapter, spec(&dir, None, None)).await;
-    session.send_user("first").await.expect("send first turn");
-    assert_eq!(next_event(&mut session).await, session_started("first"));
-    for _ in &requests {
-        assert!(matches!(
-            next_event(&mut session).await,
-            ProviderEvent::PermissionRequested { .. }
-        ));
-    }
+    gather_pending_permissions(&mut session).await;
 
     let result = {
         let deadline = Instant::now() + PROVIDER_CALL_TIMEOUT;

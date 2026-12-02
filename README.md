@@ -103,9 +103,9 @@ agents. Providers inherit the daemon's environment, and a daemon started on
 demand inherits the environment of the command that started it; to change the
 environment, restart the daemon.
 
-If Claude exceeds the event backlog limit while dgc waits for a control
-response such as an interrupt acknowledgement, dgc ends the provider session
-and marks the agent failed with `Claude event backlog exceeded the limit`.
+If Claude exceeds the control-wait event backlog limit during initialization
+or an interrupt, dgc ends the provider session and marks the agent failed
+with `Claude event backlog exceeded the limit`.
 During normal output, dgc pauses reads when the backlog fills and resumes
 them as events are delivered.
 
