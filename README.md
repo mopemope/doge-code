@@ -211,9 +211,11 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   falls back to one) discards queued messages on success. Each discarded message
   shows in `logs` as `queued message discarded: TEXT`. If the provider rejects
   an interrupt while the turn is still running, pending approvals are cancelled
-  and queued messages are sent when the turn finishes. After a successful
-  Claude interrupt-and-send, a delayed completion from the interrupted turn
-  cannot end the replacement turn.
+  and queued messages are sent when the turn finishes. For Claude, dgc waits
+  up to one second after a successful interrupt response, within the overall
+  20-second interrupt deadline. The history records the interrupted turn's
+  available output before the agent becomes idle or starts the replacement.
+  If the wait expires, dgc discards later output from the interrupted turn.
 
 ### Sub-agents (MCP)
 

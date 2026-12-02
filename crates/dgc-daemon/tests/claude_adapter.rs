@@ -23,9 +23,10 @@ use dgc_daemon::provider::{
 use dgc_daemon::store::Store;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, ProjectId, WorkspaceId};
-use dgc_protocol::methods::{AgentCreateParams, AgentEventsParams};
+use dgc_protocol::methods::{AgentCreateParams, AgentEventsParams, AgentSendParams};
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, Workspace, WorkspaceState,
+    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, SendBehavior,
+    SendOutcome, Workspace, WorkspaceState,
 };
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -523,7 +524,7 @@ async fn claude_interrupt() {
         .expect("interrupt");
 
     // The interrupted turn's `result` (error_during_execution) arrives after
-    // the interrupt returned and must be swallowed: the only TurnCompleted is
+    // the control response and must be swallowed: the only TurnCompleted is
     // the next turn's, and no Error event appears.
     session
         .send_user("Reply with exactly the word: ok")
@@ -1265,17 +1266,24 @@ impl Harness {
     }
 
     fn events(&self, id: &AgentId) -> Vec<EventKind> {
-        self.manager
-            .events_page(&AgentEventsParams {
-                agent_id: id.clone(),
-                since_seq: 0,
-                limit: 1000,
-                tail: None,
-            })
-            .expect("events page")
-            .into_iter()
-            .map(|e| e.kind)
-            .collect()
+        let mut events = Vec::new();
+        let mut since_seq = 0;
+        loop {
+            let page = self
+                .manager
+                .events_page(&AgentEventsParams {
+                    agent_id: id.clone(),
+                    since_seq,
+                    limit: 1000,
+                    tail: None,
+                })
+                .expect("events page");
+            let Some(last) = page.last() else {
+                return events;
+            };
+            since_seq = last.seq;
+            events.extend(page.into_iter().map(|e| e.kind));
+        }
     }
 
     fn error_messages(&self, id: &AgentId) -> Vec<String> {
@@ -1333,6 +1341,10 @@ impl ProviderSession for PermissionDuringInterruptSession {
         })
     }
 
+    fn drain_interrupt_events(&mut self) -> Vec<ProviderEvent> {
+        self.0.drain_interrupt_events()
+    }
+
     fn permission_is_pending(&self, request_id: &str) -> bool {
         self.0.permission_is_pending(request_id)
     }
@@ -1362,6 +1374,259 @@ async fn wait_for_state_event(events: &mut broadcast::Receiver<AgentEvent>, stat
     })
     .await
     .unwrap_or_else(|_| panic!("agent did not reach {state:?}"));
+}
+
+fn interrupt_order_scenario(
+    dir: &TempDir,
+    before: &str,
+    after: &str,
+    before_next_init: &str,
+) -> PathBuf {
+    expanded_scenario(
+        dir,
+        "interrupt_content_order",
+        &[
+            ("// __BEFORE_ACK__", before),
+            ("// __AFTER_ACK__", after),
+            ("// __BEFORE_NEXT_INIT__", before_next_init),
+        ],
+    )
+}
+
+const INTERRUPTED_RESULT: &str =
+    r#"{"send":{"type":"result","is_error":true,"subtype":"error_during_execution"}}"#;
+
+fn assistant_step(content: Value) -> String {
+    json!({"send": {"type": "assistant", "message": {"content": content}}}).to_string()
+}
+
+fn text_step(text: &str) -> String {
+    assistant_step(json!([{"type": "text", "text": text}]))
+}
+
+async fn send_next(h: &Harness, agent: &Agent, behavior: SendBehavior) -> SendOutcome {
+    h.manager
+        .send(AgentSendParams {
+            agent_id: agent.id.clone(),
+            text: "next".to_owned(),
+            behavior,
+        })
+        .await
+        .expect("send next")
+}
+
+async fn interrupt_history(path: &Path, replacement: Option<SendBehavior>) -> Vec<String> {
+    let h = Harness::new(fake_adapter_at(path));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(None, "first").await;
+    wait_for_state_event(&mut live, AgentState::WaitingPermission).await;
+    if let Some(behavior) = replacement {
+        assert_eq!(
+            send_next(&h, &agent, behavior).await,
+            SendOutcome::InterruptedAndSent
+        );
+    } else {
+        timeout(Duration::from_secs(5), h.manager.interrupt(&agent.id))
+            .await
+            .expect("interrupt is bounded")
+            .expect("interrupt");
+        send_next(&h, &agent, SendBehavior::Queue).await;
+    }
+    h.wait_state(&agent.id, AgentState::Idle, EVENT_WAIT).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
+    h.events(&agent.id)
+        .into_iter()
+        .filter_map(|event| match event {
+            EventKind::AssistantText { text, final_: true } => Some(text),
+            EventKind::ToolCall { name, .. } => Some(name),
+            EventKind::ToolResult { summary, .. } => Some(summary),
+            EventKind::Error { message } => Some(message),
+            EventKind::StateChanged {
+                state: AgentState::Idle,
+            } => Some("idle".to_owned()),
+            EventKind::UserMessage { text, .. } => Some(format!("user {text}")),
+            EventKind::TurnStarted => Some("turn started".to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn claude_interrupt_content_order_after_response() {
+    let dir = tempdir().expect("tempdir");
+    let assistant = assistant_step(json!([
+        {"type": "text", "text": "interrupted text"},
+        {"type": "tool_use", "id": "tool", "name": "TestTool", "input": {}}
+    ]));
+    let tool_result = json!({"send": {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "tool", "content": "interrupted tool result"}
+    ]}}});
+    let error = json!({"send": {"type": "assistant", "is_api_error_message": true, "message": {
+        "content": [{"type": "text", "text": "interrupted error"}]
+    }}});
+    let path = interrupt_order_scenario(
+        &dir,
+        "",
+        &format!(
+            "{}\n{assistant}\n{tool_result}\n{error}\n{INTERRUPTED_RESULT}",
+            r#"{"sleep_ms":50}"#
+        ),
+        "",
+    );
+    let events = interrupt_history(&path, None).await;
+    assert_eq!(
+        events,
+        [
+            "user first",
+            "turn started",
+            "interrupted text",
+            "TestTool",
+            "interrupted tool result",
+            "interrupted error",
+            "idle",
+            "user next",
+            "turn started",
+            "next text",
+            "idle"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn claude_interrupt_content_order_full_channel() {
+    let dir = tempdir().expect("tempdir");
+    let count = EVENT_CHANNEL_CAPACITY + EVENT_BACKLOG_LIMIT;
+    let before = assistant_step(burst_blocks(0..count));
+    let after = format!("{}\n{INTERRUPTED_RESULT}", text_step("interrupted text"));
+    let path = interrupt_order_scenario(&dir, &before, &after, "");
+    let events = interrupt_history(&path, None).await;
+    let mut expected = vec!["user first".to_owned(), "turn started".to_owned()];
+    expected.extend((0..count).map(|index| format!("chunk {index}")));
+    expected.extend(
+        [
+            "interrupted text",
+            "idle",
+            "user next",
+            "turn started",
+            "next text",
+            "idle",
+        ]
+        .map(str::to_owned),
+    );
+    let first_difference = events.iter().zip(&expected).position(|(a, b)| a != b);
+    assert_eq!(
+        first_difference, None,
+        "text crossed the interrupt boundary"
+    );
+    assert_eq!(events.len(), expected.len());
+}
+
+#[tokio::test]
+async fn claude_interrupt_content_order_for_replacement() {
+    let dir = tempdir().expect("tempdir");
+    let path = interrupt_order_scenario(
+        &dir,
+        "",
+        &format!(
+            "{}\n{}\n{INTERRUPTED_RESULT}",
+            r#"{"sleep_ms":50}"#,
+            text_step("interrupted text")
+        ),
+        "",
+    );
+    for behavior in [SendBehavior::Interrupt, SendBehavior::Steer] {
+        assert_eq!(
+            interrupt_history(&path, Some(behavior)).await,
+            [
+                "user first",
+                "turn started",
+                "interrupted text",
+                "user next",
+                "turn started",
+                "next text",
+                "idle"
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn claude_interrupt_content_order_drops_late_text_without_result() {
+    let dir = tempdir().expect("tempdir");
+    let path = interrupt_order_scenario(&dir, "", &text_step("in time"), &text_step("too late"));
+    assert_eq!(
+        interrupt_history(&path, None).await,
+        [
+            "user first",
+            "turn started",
+            "in time",
+            "idle",
+            "user next",
+            "turn started",
+            "next text",
+            "idle"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn claude_interrupt_content_order_when_first_turn_never_started() {
+    let dir = tempdir().expect("tempdir");
+    let path = expanded_scenario(
+        &dir,
+        "interrupt_before_init",
+        &[(r#"["__STILL_QUEUED__"]"#, "[]")],
+    );
+    assert_eq!(
+        interrupt_before_init_events(&dir, &path).await,
+        [
+            session_started("session"),
+            text("next text"),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
+    let dir = tempdir().expect("tempdir");
+    let old = format!(
+        "{}\n{}\n{INTERRUPTED_RESULT}",
+        r#"{"send":{"type":"system","subtype":"init","session_id":"session"}}"#,
+        text_step("old text")
+    );
+    let path = expanded_scenario(
+        &dir,
+        "interrupt_before_init",
+        &[
+            ("__STILL_QUEUED__", "old-id"),
+            ("// __SURVIVING_PROMPT__", &old),
+        ],
+    );
+    assert_eq!(
+        interrupt_before_init_events(&dir, &path).await,
+        [
+            session_started("session"),
+            session_started("session"),
+            text("next text"),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+}
+
+async fn interrupt_before_init_events(dir: &TempDir, path: &Path) -> Vec<ProviderEvent> {
+    let adapter = fake_adapter_at(path);
+    let mut session = start(&adapter, spec(dir, None, None)).await;
+    session.send_user("first").await.expect("send first");
+    timeout(Duration::from_secs(5), session.interrupt())
+        .await
+        .expect("interrupt is bounded")
+        .expect("interrupt");
+    assert!(session.drain_interrupt_events().is_empty());
+    session.send_user("next").await.expect("send next");
+    let events = turn_events(&mut session).await;
+    shutdown_quietly(session).await;
+    events
 }
 
 #[tokio::test]

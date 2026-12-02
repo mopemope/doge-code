@@ -36,17 +36,20 @@
 //!   fixed message.
 //! - Interrupt: with no turn in flight (its `result` already arrived) nothing
 //!   is sent. Otherwise outstanding permission requests are answered `deny`,
-//!   then the `interrupt` control request is sent and its response awaited,
-//!   all within one deadline. Both successful paths invalidate the turn's
+//!   then the `interrupt` control request is sent and its response awaited.
+//!   A successful response gives the reader up to one second to reach
+//!   the interrupted turn's `result`, within the same overall deadline.
+//!   Both successful paths invalidate the turn's
 //!   unpublished `TurnCompleted` and `PermissionRequested` events. If the
 //!   idle check races the reader's publication of an already-applied result,
 //!   this drops its completion, including usage.
-//!   A `result` from the interrupted turn that arrives after the response is
-//!   swallowed, as are permission requests until then (answered `deny`). If
-//!   every interrupted turn had started (sent `system/init`), the next
-//!   `system/init` ends the swallow window even when no `result` came, since
-//!   the CLI runs turns in order. Interrupting a turn that had not started
-//!   logs a warning and relies on a `result` arriving (not recorded).
+//!   The actor takes the channel and reader backlog together, in wire order.
+//!   A `result` that arrives after the response is swallowed, as are
+//!   permission requests (answered `deny`). After the deadline, remaining
+//!   content is dropped until the result or the next prompt's
+//!   `system/init`. For prompts that had not started, an explicit empty
+//!   `still_queued` receipt lets the first init after a replacement
+//!   prompt end the swallow window.
 //! - The session owns the process group: dropping it (e.g. a manager timeout
 //!   cancelling a call) kills the group. `shutdown` closes stdin, waits briefly
 //!   and then terminates. Stdout EOF (read errors surface as EOF too) plus the
@@ -55,10 +58,9 @@
 //!
 //! The reader applies stdout lines in order and forwards events in FIFO order.
 //! Normally the backlog applies backpressure to stdout. During initialization
-//! or interrupt, including permission denials, the reader keeps reading so
-//! it can apply the control response even when the actor is busy. Exceeding
-//! the control-wait cap terminates the session, forwards the buffered events,
-//! then reports the exit.
+//! or interrupt, including permission denials and the result wait, the reader
+//! keeps reading even when the actor is busy. Exceeding the control-wait cap
+//! terminates the session, forwards the buffered events, then reports the exit.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
@@ -80,7 +82,7 @@ use tracing::{debug, warn};
 
 use super::{
     AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
-    rate_limited_event,
+    drain_ready_events, rate_limited_event,
 };
 use crate::process::{ChildIo, ChildProcess, ChildSpec, LineEvent, TailBuffer};
 
@@ -112,6 +114,9 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound on the entire interrupt, including stdin writes.
 const INTERRUPT_TIMEOUT: Duration = CONTROL_TIMEOUT;
 const _: () = assert!(INTERRUPT_TIMEOUT.as_secs() < crate::agent::PROVIDER_CALL_TIMEOUT.as_secs());
+/// Additional wait after a successful interrupt response. A queued prompt
+/// may be cancelled before starting and never send a result.
+const INTERRUPT_RESULT_GRACE: Duration = Duration::from_secs(1);
 /// Bound on writing one line to the CLI.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// After stdout EOF, how long to wait for the exit status before killing.
@@ -132,8 +137,7 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// A single line can cross this limit. All its buffered events count toward
 /// [`CONTROL_WAIT_BACKLOG_LIMIT`].
 pub const EVENT_BACKLOG_LIMIT: usize = 1024;
-/// Hard cap on buffered events during a control call, including permission
-/// denials before interrupt. The control deadline bounds this interval.
+/// Hard cap on buffered events during a control call or interrupt settlement.
 pub const CONTROL_WAIT_BACKLOG_LIMIT: usize = 2 * EVENT_BACKLOG_LIMIT;
 
 /// Outbound message shapes, as recorded.
@@ -312,14 +316,17 @@ struct State {
     /// CLI runs turns in order, so these are the oldest ones.
     turns_started: u32,
     rate_limit_emitted: bool,
+    /// Reader backlog after the events already in the channel.
+    pending: VecDeque<BufferedEvent>,
     /// `result`s still to arrive for interrupted turns; they are dropped.
     swallow_results: u32,
-    /// Every interrupted turn had started when the interrupt was answered,
-    /// so their results must precede the next `system/init`: that init
-    /// closes the swallow window even if a result never came.
-    swallow_ends_at_init: bool,
-    /// An interrupt is in progress.
-    interrupting: bool,
+    /// The interrupt receipt confirms no unstarted prompt will still run.
+    no_surviving_prompts: bool,
+    /// Deadline for the interrupt control call itself, including denials.
+    interrupting: Option<Instant>,
+    /// Deadline for accepting interrupted content after the response.
+    settle_deadline: Option<Instant>,
+    dropped_content: usize,
     /// Successful interrupts invalidate unpublished turn completions and
     /// permission requests from earlier generations.
     interrupt_generation: u64,
@@ -329,11 +336,47 @@ struct State {
 
 impl State {
     fn rate_limited(&mut self, reason: &str, resets_at: Option<i64>) -> Option<ProviderEvent> {
-        if self.rate_limit_emitted || self.swallow_results > 0 {
+        if self.rate_limit_emitted {
             return None;
         }
         self.rate_limit_emitted = true;
         Some(rate_limited_event(ProviderKind::Claude, reason, resets_at))
+    }
+
+    fn awaiting_interrupted_result(&self) -> bool {
+        self.swallow_results > 0 && self.settle_deadline.is_some_and(|end| Instant::now() < end)
+    }
+
+    fn reading_through_backpressure(&self) -> bool {
+        !self.controls.is_empty() || self.awaiting_interrupted_result()
+    }
+
+    /// Queue a whole line under the same lock that applies its state changes.
+    /// Return whether it exceeded the control-wait cap.
+    fn enqueue(&mut self, events: Vec<ProviderEvent>, generation: u64) -> bool {
+        let settling = self.awaiting_interrupted_result();
+        let drop_content = self.swallow_results > 0 && !settling;
+        let bounded = !self.controls.is_empty() || settling;
+        for event in events {
+            if drop_content && matches!(event, ProviderEvent::Event(_)) {
+                self.dropped_content = self.dropped_content.saturating_add(1);
+                continue;
+            }
+            if bounded && self.pending.len() >= CONTROL_WAIT_BACKLOG_LIMIT {
+                return true;
+            }
+            self.pending.push_back(BufferedEvent { event, generation });
+        }
+        false
+    }
+
+    fn report_dropped_content(&mut self) {
+        if self.dropped_content > 0 {
+            debug!(
+                count = std::mem::take(&mut self.dropped_content),
+                "dropped late content of interrupted claude turn"
+            );
+        }
     }
 }
 
@@ -342,6 +385,7 @@ struct Shared {
     stdin: Mutex<Option<ChildStdin>>,
     state: StdMutex<State>,
     control_changed: Notify,
+    result_applied: Notify,
 }
 
 impl Shared {
@@ -397,7 +441,7 @@ impl Drop for ControlWait<'_> {
             let mut state = self.shared.state();
             let waiter = state.controls.remove(self.request_id);
             if matches!(&waiter, Some((Control::Interrupt, _))) {
-                state.interrupting = false;
+                state.interrupting = None;
             }
             waiter.is_some()
         };
@@ -427,6 +471,7 @@ impl ClaudeSession {
             stdin: Mutex::new(Some(stdin)),
             state: StdMutex::new(State::default()),
             control_changed: Notify::new(),
+            result_applied: Notify::new(),
         });
         let process = Arc::new(Mutex::new(process));
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -584,7 +629,7 @@ impl ProviderSession for ClaudeSession {
                     debug!("claude interrupt skipped: no turn in flight");
                     return Ok(());
                 }
-                state.interrupting = true;
+                state.interrupting = Some(deadline);
                 state.permissions.drain().map(|(id, _)| id).collect()
             };
             let result = self
@@ -596,9 +641,48 @@ impl ProviderSession for ClaudeSession {
                 )
                 .await
                 .map(drop);
-            self.shared.state().interrupting = false;
-            result
+            self.shared.state().interrupting = None;
+            result?;
+
+            // The reader can apply the result while the event channel is
+            // full. Waiting for publication here would require the actor.
+            loop {
+                let settle_deadline = {
+                    let state = self.shared.state();
+                    state
+                        .settle_deadline
+                        .filter(|_| !state.exited && state.swallow_results > 0)
+                };
+                let Some(settle_deadline) = settle_deadline else {
+                    break;
+                };
+                if timeout_at(settle_deadline, self.shared.result_applied.notified())
+                    .await
+                    .is_err()
+                {
+                    debug!("claude interrupted turn result wait expired");
+                    self.shared.control_changed.notify_one();
+                    break;
+                }
+            }
+            Ok(())
         })
+    }
+
+    fn drain_interrupt_events(&mut self) -> Vec<ProviderEvent> {
+        // Publication also takes this lock, so nothing can move from the
+        // backlog to the channel between the two drains.
+        let mut state = self.shared.state();
+        let mut events = drain_ready_events(&mut self.events);
+        let generation = state.interrupt_generation;
+        events.extend(
+            state
+                .pending
+                .drain(..)
+                .filter_map(|event| event.into_event(generation)),
+        );
+        self.shared.control_changed.notify_one();
+        events
     }
 
     fn permission_is_pending(&self, provider_request_id: &str) -> bool {
@@ -683,34 +767,33 @@ struct BufferedEvent {
 }
 
 impl BufferedEvent {
-    fn publish(self, shared: &Shared, permit: mpsc::Permit<'_, ProviderEvent>) {
-        if matches!(
-            self.event,
-            ProviderEvent::TurnCompleted { .. } | ProviderEvent::PermissionRequested { .. }
-        ) {
-            let state = shared.state();
-            if self.generation == state.interrupt_generation {
-                permit.send(self.event);
-            }
-        } else {
-            permit.send(self.event);
-        }
+    fn into_event(self, generation: u64) -> Option<ProviderEvent> {
+        let invalidated = self.generation != generation
+            && matches!(
+                self.event,
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::PermissionRequested { .. }
+            );
+        (!invalidated).then_some(self.event)
     }
 }
 
 /// Apply stdout lines in order; at EOF report the exit once.
 async fn read_loop(mut reader: Reader) {
-    let mut pending: VecDeque<BufferedEvent> = VecDeque::new();
     let overflow = loop {
-        let at_backpressure_limit = pending.len() >= EVENT_BACKLOG_LIMIT;
-        let can_read = !at_backpressure_limit || !reader.shared.state().controls.is_empty();
+        let (has_pending, at_backpressure_limit, can_read) = {
+            let state = reader.shared.state();
+            let at_limit = state.pending.len() >= EVENT_BACKLOG_LIMIT;
+            (
+                !state.pending.is_empty(),
+                at_limit,
+                !at_limit || state.reading_through_backpressure(),
+            )
+        };
         let line = tokio::select! {
             biased;
-            permit = reader.events.reserve(), if !pending.is_empty() => {
+            permit = reader.events.reserve(), if has_pending => {
                 let Ok(permit) = permit else { return };
-                if let Some(event) = pending.pop_front() {
-                    event.publish(&reader.shared, permit);
-                }
+                publish_pending(&reader.shared, permit);
                 continue;
             }
             // notify_one keeps a permit if the control changes before this
@@ -718,30 +801,21 @@ async fn read_loop(mut reader: Reader) {
             () = reader.shared.control_changed.notified(), if at_backpressure_limit => continue,
             line = reader.lines.recv(), if can_read => line,
         };
-        // Capture the generation before handling the line. In particular,
-        // applying a result may let interrupt take the idle path immediately.
-        let generation = reader.shared.state().interrupt_generation;
-        let events = match line {
+        let overflow = match line {
             Some(LineEvent::Line(text)) => handle_line(&reader.shared, &text).await,
             Some(LineEvent::Oversized { bytes }) => {
                 debug!(bytes, "claude stdout line exceeded the limit");
-                vec![ProviderEvent::Event(EventKind::Error {
-                    message: "provider line exceeded 16 MiB".to_owned(),
-                })]
+                let mut state = reader.shared.state();
+                let generation = state.interrupt_generation;
+                state.enqueue(
+                    vec![ProviderEvent::Event(EventKind::Error {
+                        message: "provider line exceeded 16 MiB".to_owned(),
+                    })],
+                    generation,
+                )
             }
             Some(LineEvent::Eof) | None => break false,
         };
-        // Check the current waiter after decoding: it may have timed out.
-        // If a line crosses the cap, keep its prefix up to the available room.
-        let room = CONTROL_WAIT_BACKLOG_LIMIT.saturating_sub(pending.len());
-        let overflow = events.len() > room && !reader.shared.state().controls.is_empty();
-        let accepted = if overflow { room } else { events.len() };
-        pending.extend(
-            events
-                .into_iter()
-                .take(accepted)
-                .map(|event| BufferedEvent { event, generation }),
-        );
         if overflow {
             break true;
         }
@@ -752,7 +826,9 @@ async fn read_loop(mut reader: Reader) {
         // Dropping the waiters fails pending control requests.
         state.controls.clear();
         state.permissions.clear();
+        state.report_dropped_content();
     }
+    reader.shared.result_applied.notify_one();
     if reader.shutting_down.load(Ordering::SeqCst) {
         return;
     }
@@ -773,11 +849,11 @@ async fn read_loop(mut reader: Reader) {
         settle_stderr(&reader.stderr_tail).await;
         (success, lock(&reader.stderr_tail).contents())
     };
-    for event in pending {
+    while !reader.shared.state().pending.is_empty() {
         let Ok(permit) = reader.events.reserve().await else {
             return;
         };
-        event.publish(&reader.shared, permit);
+        publish_pending(&reader.shared, permit);
     }
     if reader.shutting_down.load(Ordering::SeqCst) {
         return;
@@ -790,6 +866,15 @@ async fn read_loop(mut reader: Reader) {
             stderr_tail,
         })
         .await;
+}
+
+fn publish_pending(shared: &Shared, permit: mpsc::Permit<'_, ProviderEvent>) {
+    let mut state = shared.state();
+    if let Some(buffered) = state.pending.pop_front()
+        && let Some(event) = buffered.into_event(state.interrupt_generation)
+    {
+        permit.send(event);
+    }
 }
 
 /// The exit status after stdout EOF; a process that keeps running without
@@ -820,21 +905,27 @@ async fn settle_stderr(tail: &Arc<StdMutex<TailBuffer>>) {
     }
 }
 
-async fn handle_line(shared: &Shared, text: &str) -> Vec<ProviderEvent> {
+async fn handle_line(shared: &Shared, text: &str) -> bool {
     let Ok(message) = serde_json::from_str::<Value>(text) else {
         debug!("ignoring non-JSON claude line");
-        return Vec::new();
+        return false;
     };
     let message_type = message["type"].as_str().unwrap_or("");
-    match message_type {
+    if message_type == "control_request" {
+        let generation = shared.state().interrupt_generation;
+        let events = control_request(shared, &message).await;
+        return shared.state().enqueue(events, generation);
+    }
+    let mut state = shared.state();
+    let generation = state.interrupt_generation;
+    let events = match message_type {
         "control_response" => {
-            control_response(shared, &message);
+            control_response(&mut state, &message);
             Vec::new()
         }
-        "control_request" => control_request(shared, &message).await,
         "system" => match message["subtype"].as_str() {
             Some("init") => {
-                turn_started(shared);
+                turn_started(&mut state);
                 match message["session_id"].as_str() {
                     Some(id) => vec![ProviderEvent::SessionStarted {
                         session_id: id.to_owned(),
@@ -853,12 +944,12 @@ async fn handle_line(shared: &Shared, text: &str) -> Vec<ProviderEvent> {
         "assistant" => {
             let mut events = assistant_events(&message);
             if message["api_error_status"].as_u64() == Some(429) {
-                events.extend(shared.state().rate_limited("http_429", None));
+                events.extend(state.rate_limited("http_429", None));
             }
             events
         }
         "user" => tool_results(&message),
-        "result" => turn_result(shared, &message),
+        "result" => turn_result(&mut state, &message),
         "rate_limit_event" => {
             let info = &message["rate_limit_info"];
             match info["status"].as_str() {
@@ -873,8 +964,7 @@ async fn handle_line(shared: &Shared, text: &str) -> Vec<ProviderEvent> {
                     debug!("dropped routine claude rate limit update");
                     Vec::new()
                 }
-                Some(status) => shared
-                    .state()
+                Some(status) => state
                     .rate_limited(status, info["resetsAt"].as_i64())
                     .into_iter()
                     .collect(),
@@ -885,15 +975,22 @@ async fn handle_line(shared: &Shared, text: &str) -> Vec<ProviderEvent> {
             debug!(message_type = other, "ignoring unknown claude message");
             Vec::new()
         }
+    };
+    let overflow = state.enqueue(events, generation);
+    drop(state);
+    if message_type == "result" {
+        shared.result_applied.notify_one();
     }
+    overflow
 }
 
-/// A `system/init`: the next queued turn has started. Results of interrupted
-/// turns that had started before must have arrived by now; any still
-/// expected were never sent, so stop waiting for them.
-fn turn_started(shared: &Shared) {
-    let mut state = shared.state();
-    if state.swallow_results > 0 && state.swallow_ends_at_init {
+/// With a replacement in flight, an init belongs to it if all interrupted
+/// prompts already started or the receipt says none remain queued.
+fn turn_started(state: &mut State) {
+    if state.swallow_results > 0
+        && state.turns_in_flight > state.swallow_results
+        && (state.turns_started >= state.swallow_results || state.no_surviving_prompts)
+    {
         debug!(
             missing = state.swallow_results,
             "interrupted claude turn ended without a result"
@@ -902,35 +999,39 @@ fn turn_started(shared: &Shared) {
         state.turns_in_flight = state.turns_in_flight.saturating_sub(missing);
         state.turns_started = state.turns_started.saturating_sub(missing);
         state.swallow_results = 0;
+        state.settle_deadline = None;
         state.rate_limit_emitted = false;
+        state.report_dropped_content();
     }
     if state.turns_started < state.turns_in_flight {
         state.turns_started += 1;
     }
 }
 
-fn control_response(shared: &Shared, message: &Value) {
+fn control_response(state: &mut State, message: &Value) {
     let response = &message["response"];
     let Some(request_id) = response["request_id"].as_str() else {
         debug!("claude control response without request_id");
         return;
     };
-    let waiter = {
-        let mut state = shared.state();
-        let waiter = state.controls.remove(request_id);
-        if let Some((Control::Interrupt, _)) = &waiter {
-            state.interrupting = false;
-        }
-        if let Some((Control::Interrupt, waiter)) = &waiter
+    let waiter = state.controls.remove(request_id);
+    if let Some((Control::Interrupt, waiter)) = &waiter {
+        let deadline = state.interrupting.take();
+        if let Some(deadline) = deadline
             && !waiter.is_closed()
             && response["subtype"] == "success"
         {
             state.interrupt_generation += 1;
-            // Lines are applied in order, so the turns still in flight are the
-            // interrupted ones; their results come after this response.
+            if state.swallow_results == 0 && state.turns_in_flight > 0 {
+                state.settle_deadline = Some(deadline.min(Instant::now() + INTERRUPT_RESULT_GRACE));
+            }
+            // Preserve an expired window if another prompt was interrupted
+            // before its init could end the previous window.
             state.swallow_results = state.turns_in_flight;
-            state.swallow_ends_at_init = state.turns_started >= state.turns_in_flight;
-            if !state.swallow_ends_at_init {
+            state.no_surviving_prompts = response["response"]["still_queued"]
+                .as_array()
+                .is_some_and(Vec::is_empty);
+            if state.turns_started < state.turns_in_flight {
                 warn!(
                     request_id,
                     in_flight = state.turns_in_flight,
@@ -939,8 +1040,7 @@ fn control_response(shared: &Shared, message: &Value) {
                 );
             }
         }
-        waiter
-    };
+    }
     match waiter {
         Some((_, waiter)) => {
             let _ = waiter.send(response.clone());
@@ -971,7 +1071,7 @@ async fn control_request(shared: &Shared, message: &Value) -> Vec<ProviderEvent>
     let summary = format!("{tool}: {}", input_summary(&input));
     let cancelled = {
         let mut state = shared.state();
-        let cancelled = state.interrupting || state.swallow_results > 0;
+        let cancelled = state.interrupting.is_some() || state.swallow_results > 0;
         if !cancelled {
             state.permissions.insert(request_id.to_owned(), input);
         }
@@ -1078,15 +1178,18 @@ fn tool_results(message: &Value) -> Vec<ProviderEvent> {
         .collect()
 }
 
-fn turn_result(shared: &Shared, message: &Value) -> Vec<ProviderEvent> {
+fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
     let rate_limited = {
-        let mut state = shared.state();
         state.turns_in_flight = state.turns_in_flight.saturating_sub(1);
         state.turns_started = state.turns_started.saturating_sub(1);
         // Requests of the finished turn can no longer be answered.
         state.permissions.clear();
         if state.swallow_results > 0 {
             state.swallow_results -= 1;
+            if state.swallow_results == 0 {
+                state.settle_deadline = None;
+                state.report_dropped_content();
+            }
             state.rate_limit_emitted = false;
             debug!("dropped result of interrupted claude turn");
             return Vec::new();

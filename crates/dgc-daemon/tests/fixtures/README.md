@@ -189,9 +189,15 @@ CLI → 次の順（`interrupt.jsonl`）:
 
 プロセスは生きたままで、次の `user` 入力で通常どおり次のターンが動く（同じ `session_id`）。
 中断までに完了した `assistant` 行は無かった（thinking 中に中断）。
+アダプタは中断応答後、全体の 20 秒の期限内で最長 1 秒 `result` を待つ。actor は
+イベントチャネルと reader の待ち行列をまとめて受け取り、受信順に記録する。期限を
+過ぎて処理する旧ターンの出力は、旧ターンの `result` または次の入力の `system/init`
+まで破棄する。
 
 合成シナリオで次の順序を検証する。
 
+- `claude/scenarios/interrupt_content_order.jsonl` は中断応答前の大量出力、応答後から `result` までの出力、`result` が来ない場合の遅延出力を生成し、actor の履歴上の順序を確認する。
+- `claude/scenarios/interrupt_before_init.jsonl` は、未開始の入力に対する中断応答の `still_queued` を変えて確認する。空の場合は旧入力の `system/init` と `result` がなくても次の入力を処理する。残存入力がある場合は、その出力を次の入力に混ぜない。
 - `claude/scenarios/interrupt_idle_skip.jsonl` は、`result` の適用後にイベントチャネルが満杯になり、`TurnCompleted` の発行前に中断がアイドル判定されるケースを再現する。中断要求は送られず、次のターンは自身の `result` で完了する。
 - `claude/scenarios/output_flood.jsonl` は、通常ターンの出力でチャネルと reader の待ち行列を満たす。滞留中も fake が動き続け、読み出し再開後に全出力が順番どおりに届いてターンが完了し、次のターンも実行できることを確認する。
 - `claude/scenarios/interrupt_full_event_channel.jsonl` は、チャネルと通常の待ち行列が満杯になった後の `result` と中断成功応答を再現する。応答は actor がチャネルを空ける前に処理され、残りの出力は順番どおりに届く。
@@ -372,6 +378,8 @@ dgc と別の MCP サーバーの承認、ユーザーによる拒否、中断�
 dgc → `{"method":"turn/interrupt","id":4,"params":{"threadId":"..","turnId":".."}}`
 → `{"id":4,"result":{}}` → `thread/status/changed {idle}` → `turn/completed {turn:{status:"interrupted","items":[],"error":null,...}}`。
 中断時に流れていた agentMessage には `item/completed` が**来ない**（delta も止まる）。
+アダプタは応答を適用する際に受信済みの delta を部分テキストとして発行する。
+`turn/completed` までの後続通知は対象の `turnId` で抑制される。
 アクティブなターンが無いときは `{"error":{"code":-32600,"message":"no active turn to interrupt"},"id":4}`。
 
 `turn/interrupt` 前後のイベント順序は、Codex CLI 0.172.0 の wire 記録から組み立てた

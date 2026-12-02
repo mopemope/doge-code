@@ -24,9 +24,10 @@
 - 独立レビューで、README に明示モデルがプロファイルより優先されることを明記した。新規 2 テストはモデル検証のエラー文まで照合し、他のパラメーターエラーで通ることを防ぐ。
 - M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。レビュー対応で、中断時に取り消された承認の通知がバッファに残っていても、一覧に再登録されないようにした。
 - M1 Task 11 の Claude 中断後のイベント順序を修正した。遅れて届く完了が次のターンを終了させず、取り消した権限を再提示しない。イベントチャネルが満杯でも中断応答を処理し、deny から応答待ちまで 20 秒の期限を共有する。
-- PR #192 の CI で判明した Claude 出力の問題に対応した。通常時は reader の待ち行列が満杯になると読み取りを一時停止し、初期化と中断では専用の上限まで読み進める。中断時は最初の権限拒否を書き込む前に読み取りを再開する。中断対象ターンのテキストが中断後に届く M1 Task 14 の指摘は保留中。
+- PR #192 の CI で判明した Claude 出力の問題に対応した。通常時は reader の待ち行列が満杯になると読み取りを一時停止し、初期化と中断では専用の上限まで読み進める。中断時は最初の権限拒否を書き込む前に読み取りを再開する。
+- M1 Task 14 の Claude 中断時の履歴順序を修正した。中断応答の後も `result` を期限付きで待ち、旧ターンの出力を `Idle` や次の入力より先に記録する。
 - 優先度 1 の actor 終了・再起動時の後始末、優先度 2 の並行操作、優先度 3 の診断・開発時の検査はレビュー対応まで完了。
-- 次はフェーズ A の保留項目を扱う。M1 Task 14 の Claude 中断対象ターンのテキスト順序、`init-reset` で想定する `result1` → `init2` 順序の実記録、Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文、idle 送信時の `user (queue)` 表示、実プロバイダーでの確認が残る。その後、フェーズ B の方式を決める。
+- 次はフェーズ A の保留項目を扱う。`init-reset` で想定する `result1` → `init2` の順序、未開始の中断で `result` を省略する場合、Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文、idle 送信時の `user (queue)` 表示、実プロバイダーでの確認が残る。その後、フェーズ B の方式を決める。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
 
@@ -37,7 +38,7 @@
 | 1 | 中断・復旧（M1 Task 8、11、12） | Codex 中断失敗、Claude 中断後のイベント順序、actor 終了時と再起動時の保留権限および live エントリの後始末は対応済み。 |
 | 2 | 並行操作（M1 Task 13、M5 Task 2、M6 Task 2） | 対応済み。workspace archive とエージェント起動を排他し、tick/run/remove の直列化をテストで確認した。保存失敗後も schedule get/list はメモリを参照する。MCP の同時ツール呼び出し上限は 16 件。 |
 | 3 | 診断・開発時の検査（M0、M1 Task 14、プロバイダー検出テスト） | レビュー対応まで完了。長い `DGC_STATE_ROOT` の診断、閉じた stdout と `script trust` の終了コード、バージョンテスト、Clippy の検査、実行ファイルを生成するテストの競合を修正した。 |
-| 次の作業 | フェーズ A の保留項目 | M1 Task 14 の Claude 中断対象ターンのテキスト順序、Codex の `rpc_failed` のエラー文、idle 送信時の `user (queue)` 表示を扱う。 |
+| 次の作業 | フェーズ A の保留項目 | Codex の `rpc_failed` のエラー文、idle 送信時の `user (queue)` 表示を扱う。Claude の中断後の順序は合成テストで確認済み。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
 | 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Claude の `init-reset` の順序を記録する。Codex resume 後のターン、`decline` が提示される承認種別、必須 MCP の起動失敗も確認候補。M6 の正常系の実機記録と失敗時の合成テストは下の検証記録を参照。 |
 
@@ -142,6 +143,10 @@
 | 最終修正 | 子の既定モード、モデル検証、Codex elicitation と MCP 内部エラーの応答 | 完了 | `fix: pin sub-agent modes and tighten MCP edges` |
 
 ## 決定事項
+
+- 2026-12-02（M1 Task 14）: Claude の中断全体の 20 秒の期限内で、成功応答から最長 1 秒、旧ターンの `result` を待つ。応答後の待機にも reader の 2,048 件の上限を適用する。満杯のチャネルへの発行完了を待つと actor と相互待ちになるため、発行と同じロックの下でチャネルと待ち行列を順に取り出す。actor は新しい `drain_interrupt_events` の結果を `Idle` や次の入力より先に記録する。他のアダプタはチャネルのスナップショットを使う。
+  期限までに受理した出力は履歴に残す。期限後の旧ターンの出力は破棄し、デバッグログには件数だけを出す。本文を区別するためのイベントを追加すると既存の履歴の利用側にも変更が必要になり、Claude の出力行にターン ID がないため帰属の確実性も上がらない。旧 `result` または新規入力後の `system/init` で破棄を終了する。旧入力が未開始なら、中断応答の `still_queued: []` が後から実行される旧入力がないことを示す場合に限り、先に届く `system/init` を次の入力のものとして扱う。応答が残存入力を報告するかこのフィールドを省略した場合、旧入力の `init` と `result` に従って区切る。初期化前の取り消しと残存入力の両方を合成で確認した。[Claude Agent SDK の変更履歴](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md#03205)
+  Codex 0.172.0 の記録では `turn/interrupt` の成功応答以降に中断対象の delta と `item/completed` がなく、既存実装は応答時に受信済みの部分テキストを発行し、`turn/completed` までの後続通知を `turnId` で抑制する。この応答後の経路では Claude と同じ誤帰属は発生しない。Codex アダプタの処理は維持する。
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
@@ -798,6 +803,11 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 M1 Task 14 の Claude 中断時の履歴順序（Linux、Rust 1.99.0）
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider` が成功。修正前の `bash scripts/verify.sh test claude_interrupt_content_order` は 4 件すべて履歴順序のアサーションで失敗した。応答後のテキスト・ツール・エラーが `Idle` の後に残り、満杯のチャネルの後続出力も `Idle` をまたいだ。割り込み送信では旧テキストが次の `TurnStarted` より後に記録され、`result` 欠落時は期限後の旧テキストも次のターンに混じった。
+  - 修正後の `bash scripts/verify.sh test claude_interrupt`（15 件）、`bash scripts/verify.sh test codex_interrupt`（8 件）が成功。新規の順序・期限切れの 6 件を `cargo test --quiet --locked -p dgc-daemon --test claude_adapter claude_interrupt_content_order` で 20 回繰り返し、延べ 120 件が成功した。通常中断、割り込み送信、steer のフォールバック、満杯のチャネルと待ち行列、結果欠落、未開始の入力が消える場合と残る場合を検証した。
+  - `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 838 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。既存の idle-skip、バッファ上限・終了通知、権限取り消し、中断失敗、キュー破棄と、新規の中断時の遅延終了処理のテストが通った。macOS と実プロバイダーは未検証。
 
 - 2026-12-02 優先度 3 のレビュー対応（Linux、Rust 1.99.0）
   - `bash scripts/verify.sh test script_trust_fails_if_stdout_closes_before_trust_rpc` は修正前に終了コード 0 を検出して失敗した。修正後の `bash scripts/verify.sh test script_trust` は 7 件成功。stderr に診断を出せる場合と stderr も閉じた場合の両方で、終了コード 1 と後続の `script_untrusted` を確認した。
@@ -1480,7 +1490,7 @@ M2 最終レビューで扱いを決める。（3 件目は修正ラウンド 1 
   - `DGC_STATE_ROOT` 配下のソケットパス長は `DaemonPaths::under` で検査されず、長いと `path must be shorter than SUN_LEN` という
     原因の分かりにくい I/O エラーになる（XDG 経由は `SocketPathTooLong` で明示される）。（2026-12-02 解消）
   - `dgc-next logs ID | head` のようにパイプが閉じられると `println!` が panic する（Broken pipe）。（2026-12-02 解消）
-  - 中断後、Claude の最後の `assistant_text`（final）が `state: idle` より後に記録される（順序が逆転して見える）。
+  - 中断後、Claude の最後の `assistant_text`（final）が `state: idle` より後に記録される（順序が逆転して見える）。（2026-12-02 解消）
   - Claude の `turn started` イベントが出ない（README のイベント一覧には `turn started` がある。Codex も未観測）。
   - ユーザー送信の表示が idle への送信でも `user (queue)` になる（`behavior` の既定値が表示されるだけ）。
   - workspace archive 後に空の親ディレクトリ `<worktrees>/<repo>-<id>/` が残る。（2026-12-02 意図して保持。決定事項参照）
@@ -1524,7 +1534,7 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 12: minor (deferred): steer fallback logs only debug (could hide a malformed steer); per-turn usage correlation untested
 - Task 13: minor (deferred): lagged next_seq imprecise for live-only subscriptions; concurrent resume can leave an agent running in an archived workspace（2026-12-02 解消）; --version probe buffers unbounded stdout and kills only direct child (reuse process-group kill); missing tests (unsubscribe stops delivery, all-agents subscription, follow exit 1 on Failed / WaitingPermission continues); resolve.rs ETXTBSY flake risk（2026-12-02 解消）; idle subscription connections accumulate after lag
 - Task 13: minor (deferred): non-autostart CLI calls during daemon startup block up to 15s then HelloTimeout; connect_or_spawn worst case can exceed SPAWN_WAIT; bind→chmod umask window (mitigated by 0700 dir; umask(0o177) around bind would harden)
-- Task 14: minor (deferred): long DGC_STATE_ROOT → opaque SUN_LEN error (under() has no length check)（2026-12-02 解消）; `logs | head` panics on broken pipe（2026-12-02 解消）; Claude final assistant_text after interrupt recorded after state idle; no TurnStarted event emitted though README lists it (M2 Task 1 で解消); idle sends print `user (queue)`; empty <repo>-<id> dir left after workspace archive（2026-12-02 意図して保持。決定事項参照）; run --follow exit code not captured in acceptance
+- Task 14: minor (deferred): long DGC_STATE_ROOT → opaque SUN_LEN error (under() has no length check)（2026-12-02 解消）; `logs | head` panics on broken pipe（2026-12-02 解消）; Claude final assistant_text after interrupt recorded after state idle（2026-12-02 解消）; no TurnStarted event emitted though README lists it (M2 Task 1 で解消); idle sends print `user (queue)`; empty <repo>-<id> dir left after workspace archive（2026-12-02 意図して保持。決定事項参照）; run --follow exit code not captured in acceptance
 - Task 14: minor (deferred): README lists `turn started` (never emitted; M2 Task 1 で emit するようになった) and omits `assistant (partial)` line; README socket fallback wording; systemd example lacks cgroup-stop note; C/D evidence summary-only, no-TCP check covers daemon pid only
 - Task 14: minor (deferred): README "does not log prompt text" true for daemon.log but events.jsonl stores prompts too — wording should say so
 - Final: minor (deferred): startup error loses stderr tail end when >4 KiB; restart loses pending permissions without permission_resolved{cancelled}（2026-12-02 解消）; Claude AllowForSession recorded as allow_for_session but sent as allow; daemon stop STOP_WAIT 5s < shutdown ~7.5s; Shared::logs never evicts (M2 Task 1 で解消); Task 11 idle-skip race（2026-12-02 解消）; Task 12 non-32600 interrupt failure leaves Running（2026-12-02 解消）; start failure drops initial prompt（M4 Task 1 で解消）
