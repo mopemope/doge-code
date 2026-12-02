@@ -1,13 +1,15 @@
 # プロバイダ wire フィクスチャ
 
 実際の Claude Code CLI と Codex CLI を stdio で駆動し、やり取りを記録したもの。
-M1 Task 10（偽プロバイダ）、Task 11（ClaudeAdapter）、Task 12（CodexAdapter）はこの記録と
-下の Wire notes だけを根拠にする。
+M1 Task 10（偽プロバイダ）、Task 11（ClaudeAdapter）、Task 12（CodexAdapter）の根拠となった
+記録を再取得した。`scenarios/` の再生用フィクスチャには、初回の記録（Claude Code 2.1.332、
+codex-cli 0.172.0）から変換したものと、合成シナリオがある。
+ヘッダー中の `a710dac:...` は 2026-11-25 の記録を指し、行番号もそのリビジョンに対応する。
 
-- 記録日: 2026-11-25
-- Claude Code: `claude --version` → `2.1.332 (Claude Code)`、モデル `--model haiku`（`claude-haiku-5-5`）
-- Codex: `codex --version` → `codex-cli 0.172.0`、モデル `gpt-6-luna`（`model/list` で「Fast and affordable」。
-  `mini` という名前のモデルは一覧に無かった）、`turn/start` の `effort: "low"`
+- 記録日: 2026-12-02
+- Claude Code: `claude --version` → `2.1.334 (Claude Code)`、モデル `--model haiku`（`claude-haiku-5-5`）
+- Codex: `codex --version` → `codex-cli 0.173.0`、`model/list` と公式料金表で確認した最安モデル
+  `gpt-6-luna`、`turn/start` の `effort: "low"`。[OpenAI の料金表](https://developers.openai.com/api/docs/pricing)
 - OS: Linux x86_64。どちらもログイン済みの実アカウントを使用（ユーザー設定・フック・MCP 設定はそのまま）
 
 ## 形式
@@ -27,14 +29,18 @@ M1 Task 10（偽プロバイダ）、Task 11（ClaudeAdapter）、Task 12（Code
 | 使い捨てリポジトリの絶対パス | `/WORKSPACE`（Claude のプロジェクト名エンコード形式は `-WORKSPACE`） |
 | `$HOME` | `/home/USER` |
 | メールアドレス、組織名、プラン名 | `user@example.com`、`ORG`、`PLAN` |
-| ホスト名、remote-control の installationId | `HOSTNAME`、ゼロ UUID |
-| Codex `userAgent` | `dgc/0.172.0 (OS VERSION; x86_64) TERMINAL (dgc; 0.1.0)` |
+| ホスト名、remote-control の installationId、Claude の `stored_login_organization_uuid` | `HOSTNAME`、ゼロ UUID |
+| Codex `userAgent` | `dgc/0.173.0 (OS VERSION; x86_64) TERMINAL (dgc; 0.1.0)` |
 | Claude の API request id（`req_...`） | `req_REDACTED` |
 | Claude の thinking `signature` | `SIGNATURE_REDACTED` |
-| Claude フック出力（`hook_response.output/stdout`） | `<redacted hook output>` |
-| Claude `initialize` 応答の `commands`/`account`/`pid`、`system/init` の `skills`/`slash_commands`/`plugins`/`mcp_servers`/`plugin_warnings` | 1〜2 件の `example-*` に差し替え |
+| フックの出力、設定・MCP の警告、Claude の中断診断 | `<redacted hook output>`、`<redacted warning>` など |
+| Claude `initialize` 応答と `system/init` のコマンド・プラグイン・エージェント等の一覧、`pid` | 1〜2 件の `example-*`、`12345` |
+| Claude の `credential_expires_at` | `2000-01-01T00:00:00.000Z` |
+| Claude の `messaging_socket_path` | `/run/user/UID/cc-socks/PID.sock` |
+| Codex の `serviceTier`（文字列） | `"TIER"` |
+| Codex コマンドの `processId`（文字列） | `"12345"`。元が null の場合は null |
 | レート制限の値（Claude `utilization`/`resetsAt`/`overage*`、Codex `usedPercent`/`resetsAt`/`balance`/`planType`） | `0.5` / `1700000000` / `"REDACTED"` / `50` / `"0"` / `"PLAN"` |
-| ユーザー固有の MCP サーバー名 | `userMCP` |
+| MCP サーバー名とツール名 | `userMCP1` など、`mcp__userMCP__example` |
 
 session id、thread/turn/item id、tool_use id、タイムスタンプ、`emittedAtMs` は実値のまま（秘密ではない）。
 
@@ -59,8 +65,8 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 | `claude/permission_deny.jsonl` | 同じ依頼に deny → 実行されず（hello.txt 無し）、モデルは「denied」と返答 |
 | `claude/interrupt.jsonl` | 長文生成の依頼 → 2.5 秒後に interrupt → 同じプロセスでもう 1 ターン（「ok」） |
 | `claude/resume.jsonl` | 前プロセス（コード語 BLUEFISH を覚えさせた 1 ターン、`simple_turn` と同形）の `session_id` で `--resume` した 2 つ目のプロセス。モデルは BLUEFISH と回答 |
-| `claude/error.jsonl` | `--model no-such-model-dgc` で 1 ターン |
-| `claude/error.stderr` | 上の stderr（全文） |
+| `claude/error.jsonl` | `--model haiku --resume <存在しない UUID>`。初期化中にエラー |
+| `claude/error.stderr` | 上の起動エラーの stderr |
 | `claude/permission_without_stdio_tool.jsonl` | 参考: `--permission-prompt-tool stdio` を**付けず**に permission_deny と同じ依頼 |
 
 ### Codex
@@ -75,13 +81,15 @@ codex app-server        # stdio JSON-RPC（--listen stdio:// が既定）
 | `codex/command_approval_accept.jsonl` | **untrusted** / workspace-write | 「`touch hello.txt` を実行」→ `item/commandExecution/requestApproval` に `accept` → 実行 |
 | `codex/command_on_request_no_approval.jsonl` | on-request / workspace-write | 参考: 同じ依頼で承認要求が**出ない**ことの記録（サンドボックス内で実行される） |
 | `codex/file_change_decline.jsonl` | on-request / **read-only** | 「apply_patch で hello.txt を作成」→ `item/fileChange/requestApproval` に `decline` → 作成されず |
-| `codex/interrupt.jsonl` | on-request / workspace-write | 長文生成 → 最初の delta から 1 秒待って `turn/interrupt`（その時点で delta 74 個受信済み: 38〜111 行目、interrupt は 112 行目） |
+| `codex/interrupt.jsonl` | on-request / workspace-write | 長文生成 → 最初の delta から 1 秒待って `turn/interrupt`（送信時に delta 75 個受信済み） |
 | `codex/steer.jsonl` | on-request / workspace-write | 果物 40 個の列挙 → 最初の delta 直後に `turn/steer`（「steered とだけ返せ」）|
 | `codex/resume.jsonl` | （resume 時は指定せず） | 前プロセスで BLUEFISH を覚えさせた thread を新プロセスで `thread/resume` → 1 ターン |
 | `codex/resume_exclude_turns.jsonl` | 同上 | 参考: `thread/resume` に `excludeTurns: true` を付けた場合（ターンは実行しない） |
-| `codex/error.jsonl` | on-request / workspace-write、model `no-such-model-dgc` | アクティブターン無しでの `turn/steer`/`turn/interrupt` のエラー応答と、不正モデルでの `turn/start` |
+| `codex/error.jsonl` | on-request / workspace-write | アクティブターンなしでの `turn/steer`/`turn/interrupt` と不正なスレッド ID での `turn/start`。いずれも RPC エラー |
 
-使用ターン数: Claude 8（うち参考 1）、Codex 9（うち参考 1、エラー 1）。
+使用ターン数（準備・追加観測・再試行を含む）: Claude は `user` を 16 件送信、
+Codex はモデル呼び出しを意図した `turn/start` を 13 件送信した。
+Codex では別に RPC 入力検証で拒否される `turn/start` を 2 件送信した（うち 1 件は記録用の再試行）。
 
 ### M6 の MCP 起動引数
 
@@ -97,7 +105,7 @@ MCP が有効なとき、Claude には `--mcp-config` と stdio サーバー
 
 ---
 
-## Wire notes: Claude Code 2.1.332（stream-json）
+## Wire notes: Claude Code 2.1.334（stream-json）
 
 ### 起動
 
@@ -112,7 +120,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
   ホストへ問い合わせずに自動拒否される: `{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_..","message":"touch in '/WORKSPACE/hello.txt' needs approval. ..."}`
   が出て、tool_result は `is_error:true`、`tool_result_meta[].permission_decision = {"decision":"reject","source":"config"}`
   （`permission_without_stdio_tool.jsonl`）。
-- `--permission-mode` の選択肢（`--help`）: `acceptEdits|auto|bypassPermissions|manual|dontAsk|plan`。
+- `--permission-mode` の選択肢（2.1.334 の `--help`）: `acceptEdits|auto|bypassPermissions|manual|dontAsk|plan`。
   指定しないとき `initialize` 応答の `current_permission_mode` と `system/init` の `permissionMode` は `"default"`。
   `--permission-mode` を付けた起動は記録していない。
 
@@ -126,44 +134,50 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 3. CLI → `{"type":"control_response","response":{"subtype":"success","request_id":"init_1","response":{...}}}`。
    `response` のキー: `commands, agents, output_style, available_output_styles, user_output_styles_dir, models,
    account{email,organization,subscriptionType,apiProvider}, pid, claude_code_version, current_permission_mode,
-   session_state, capabilities, ...`。`models[]` は `{value, resolvedModel, displayName, description, ...}`。
+   session_state, capabilities, stored_login_organization_uuid, ...`。
+   追加の `stored_login_organization_uuid` は文字列。`models[]` は
+   `{value, resolvedModel, displayName, description, ...}`。`commands[]` の表示用メタデータと
+   `models[].overflow`（真偽値）も今回の記録に現れた。
    initialize を省いた場合の挙動は未確認（常に送ること）。
 4. dgc → ユーザー入力:
    `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]},"parent_tool_use_id":null,"session_id":""}`
    （記録では Agent SDK と同じく `parent_tool_use_id` と `session_id:""` を付けた。これらを省いた形は未確認。）
-5. CLI → `{"type":"system","subtype":"init","session_id":"<uuid>","cwd":"/WORKSPACE","model":"claude-haiku-5-5","permissionMode":"default","tools":[..],"claude_code_version":"2.1.332",...}`。
+5. CLI → `{"type":"system","subtype":"init","session_id":"<uuid>","cwd":"/WORKSPACE","model":"claude-haiku-5-5","permissionMode":"default","tools":[..],"claude_code_version":"2.1.334",...}`。
    **ユーザー入力ごと（ターンごと）に毎回出る**（プロセス起動時に 1 回ではない）。`session_id` は `control_request` / `control_response` 以外の全メッセージに付く（制御メッセージには付かない）。
 6. CLI → 0 個以上の `{"type":"system","subtype":"thinking_tokens","estimated_tokens":N,"estimated_tokens_delta":N,...}`（無視可）。
 7. CLI → `assistant` メッセージ。**content ブロック 1 つにつき 1 行**（thinking / tool_use / text が別の行で、
    同じ `message.id` を共有する）。`message.content[].type` は `thinking`（`thinking` は空文字、`signature` あり）、
    `tool_use`（`id`, `name`, `input`, `caller`）、`text`（`text`）。通常の行の `message.stop_reason` は `null`
-   （確定値は `result` 側）。ただし不正モデル時の合成エラー行（`message.model:"<synthetic>"`）は `"stop_sequence"`（`error.jsonl` 9 行目）。トップレベルに `session_id`, `uuid`, `timestamp`, `request_id`, `parent_tool_use_id`。
+   （確定値は `result` 側）。トップレベルに `session_id`, `uuid`, `timestamp`, `request_id`, `parent_tool_use_id`。
 8. CLI → `{"type":"rate_limit_event","rate_limit_info":{...}}`（API 呼び出しごと。下記）。
 9. ツール実行後 CLI → `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_..","content":"..","is_error":false}]},"tool_use_result":{..},"tool_result_meta":[{"id":"toolu_..","permission_decision":{"decision":"accept","source":"user_temporary"}}],...}`。
 10. CLI → `result`（**ターン終了の唯一の合図**）:
     ```
     {"type":"result","subtype":"success","is_error":false,"result":"pong","stop_reason":"end_turn",
-     "terminal_reason":"completed","num_turns":1,"session_id":"..","total_cost_usd":0.0034,
-     "usage":{"input_tokens":2,"cache_creation_input_tokens":16192,"cache_read_input_tokens":13878,"output_tokens":4,...},
+     "terminal_reason":"completed","num_turns":1,"session_id":"..","total_cost_usd":0.0035017800000000003,
+     "usage":{"input_tokens":2,"cache_creation_input_tokens":16804,"cache_read_input_tokens":13878,"output_tokens":4,...},
      "modelUsage":{"claude-haiku-5-5":{"inputTokens":..,"outputTokens":..,"costUSD":..,"contextWindow":1000000,...}},
-     "permission_denials":[],"api_error_status":null,"duration_ms":747,...}
+     "permission_denials":[],"api_error_status":null,"duration_ms":1002,...}
     ```
 11. 次の `user` を送れば同じプロセスで次のターン（`system/init` から繰り返し）。stdin を閉じると終了。
-    終了コードは 0。ただし最後の `result` が `is_error:true` だった場合は 1（`error.jsonl`）。
+    正常終了コードは 0。存在しないセッションへの再開は 1。
+
+2.1.334 では `system/init`、`system/hook_*`、`rate_limit_event` と通常の `result` などに
+文字列の `written_at` が付いた。アダプタはこの時刻や初期化時の表示用メタデータを使用しない。
 
 ### 権限要求（stdio）
 
 CLI → dgc（`assistant` の tool_use 行の直後）:
 
 ```
-{"type":"control_request","request_id":"fea6759a-ad91-49ba-b9b6-b55ac5acaf7c",
+{"type":"control_request","request_id":"<request UUID>",
  "request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash",
-  "input":{"command":"touch hello.txt","description":"Create empty hello.txt file in current directory"},
-  "description":"Create empty hello.txt file in current directory",
+  "input":{"command":"touch hello.txt","description":"Create hello.txt via touch"},
+  "description":"Create hello.txt via touch",
   "permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"touch hello.txt"}],"behavior":"allow","destination":"localSettings"},
                             {"type":"addDirectories","directories":["/WORKSPACE"],"destination":"session"},
                             {"type":"setMode","mode":"acceptEdits","destination":"session"}],
-  "blocked_path":"/WORKSPACE/hello.txt","tool_use_id":"toolu_01RoNynfmdUmi7KungCUcYfo"}}
+  "blocked_path":"/WORKSPACE/hello.txt","tool_use_id":"<tool use ID>"}}
 ```
 
 `request_id` は CLI が振る UUID 文字列。`tool_use_id` で直前の tool_use と対応付く。応答は同じ `request_id` で:
@@ -189,6 +203,17 @@ CLI → 次の順（`interrupt.jsonl`）:
 
 プロセスは生きたままで、次の `user` 入力で通常どおり次のターンが動く（同じ `session_id`）。
 中断までに完了した `assistant` 行は無かった（thinking 中に中断）。
+
+開始前の中断では、最初の入力から 0.1 ms 以内に中断を送信した。応答は UUID なしで
+`still_queued: []`、トップレベルに UUID を付けた場合はその UUID 1 件だった。
+応答直後に次の入力を送信した両試行で、旧 `system/init` → 旧 `result`（`aborted_streaming`）
+→ 次の `system/init` → 次の `result`（`ok`）の順。旧 `result` は中断要求から約 54〜57 ms で届いた。
+UUID で待機中の入力を識別できたが、両試行で旧ターンは同様に終了したため dgc の送信形式を維持する。
+
+`--include-partial-messages` で最初の text delta から 250 ms 後に中断したときは、中断要求から
+4.633 ms で応答、6.023 ms で旧 `assistant` の text 行、12.341 ms で旧 `result` が届いた。
+応答後の旧テキストを現行の待機中に処理する経路は、下記の合成シナリオで検証している。
+
 アダプタは中断応答後、全体の 20 秒の期限内で最長 1 秒 `result` を待つ。未開始の入力でも、
 `still_queued: []` は UUID の一覧なので待機を省略しない。dgc の入力には UUID がない。
 actor はイベントチャネルと reader の待ち行列をまとめて受け取り、受信順に記録する。期限を
@@ -214,10 +239,14 @@ actor はイベントチャネルと reader の待ち行列をまとめて受け
 initialize → user を送る。`system/init` と `result` の `session_id` は**元と同じ値**（新しい id は振られない）。
 会話文脈は保持される（BLUEFISH を回答）。
 
-### エラー（不正モデル）
+### エラー
 
-`--model no-such-model-dgc` でも起動・initialize・`system/init`（`model:"no-such-model-dgc"`）までは成功し、
-最初のターンで失敗する:
+2.1.334 の `error.jsonl` では存在しない UUID での再開を試した。`initialize` に対し
+制御応答より先に `result {subtype:"error_during_execution",is_error:true,startup_failure_reason:"resume_target_not_found"}`
+が届き、stdout は閉じた。終了コードは 1。モデルには入力を送っていない。
+
+2.1.332 の不正モデル記録では `--model no-such-model-dgc` でも起動・initialize・`system/init` まで成功し、
+最初のターンで次のように失敗した。`scenarios/error.jsonl` はこの旧記録に基づく。
 
 - `assistant`（合成）: `message.model:"<synthetic>"`, `message.content:[{"type":"text","text":"There's an issue with the selected model (no-such-model-dgc). ..."}]`,
   トップレベルに `"error":"model_not_found"`, `"is_api_error_message":true`, `"api_error_status":404`, `"api_error_type":"not_found_error"`。
@@ -254,7 +283,7 @@ initialize → user を送る。`system/init` と `result` の `session_id` は*
 
 ---
 
-## Wire notes: Codex app-server 0.172.0（stdio JSON-RPC）
+## Wire notes: Codex app-server 0.173.0（stdio JSON-RPC）
 
 ### 共通の形
 
@@ -270,8 +299,8 @@ initialize → user を送る。`system/init` と `result` の `session_id` は*
 
 1. dgc → `{"method":"initialize","id":1,"params":{"clientInfo":{"name":"dgc","title":"dgc","version":"0.1.0"}}}`
    （`title` は任意、`name`/`version` 必須）
-2. サーバー → `{"id":1,"result":{"userAgent":"dgc/0.172.0 (...) (dgc; 0.1.0)","codexHome":"/home/USER/.codex","platformFamily":"unix","platformOs":"linux"}}`。
-   `userAgent` に CLI バージョン `0.172.0` が入る。
+2. サーバー → `{"id":1,"result":{"userAgent":"dgc/0.173.0 (...) (dgc; 0.1.0)","codexHome":"/home/USER/.codex","platformFamily":"unix","platformOs":"linux"}}`。
+   `userAgent` に CLI バージョン `0.173.0` が入る。
 3. dgc → `{"method":"initialized"}`（params なし）
 4. この直後、要求していない通知が来うる: `configWarning`（ユーザー設定の警告）、`remoteControl/status/changed`。無視可。
 
@@ -280,13 +309,13 @@ initialize → user を送る。`system/init` と `result` の `session_id` は*
 dgc → `{"method":"thread/start","id":2,"params":{"cwd":"/WORKSPACE","approvalPolicy":"on-request","sandbox":"workspace-write","model":"gpt-6-luna"}}`
 
 - `approvalPolicy`: `"untrusted"|"on-request"|"never"`（または granular オブジェクト）。`sandbox`: `"read-only"|"workspace-write"|"danger-full-access"`。
-- 応答 `result`: `thread{id, sessionId(=id), cwd, model, status{type:"idle"}, path, cliVersion:"0.172.0", originator:"dgc", source:"vscode", turns:[], ...}`、
+- 応答 `result`: `thread{id, sessionId(=id), cwd, model, status{type:"idle"}, path, cliVersion:"0.173.0", originator:"dgc", source:"vscode", turns:[], ...}`、
   加えて `model`, `modelProvider:"openai"`, `approvalPolicy`, `approvalsReviewer:"user"`, `sandbox`（**応答では
   オブジェクト** `{"type":"workspaceWrite","writableRoots":[],"networkAccess":true,...}` / `{"type":"readOnly",...}`）,
-  `reasoningEffort`（ユーザー設定由来。今回 `xhigh`）, `serviceTier`, `cwd`, `instructionSources` など。
+  `reasoningEffort`（ユーザー設定由来）、`serviceTier`（文字列は `"TIER"` に伏せ字）、`cwd`、`instructionSources` など。
 - 続いて通知 `thread/started {thread}`、`warning {threadId, message}`（設定警告）、`mcpServer/startupStatus/updated`
   （ユーザーの MCP サーバーの起動状況。`status: starting|ready|failed`）。
-- 不正なモデル名でも thread/start は成功する（`warning` が出るだけ）。
+- 不正なモデル名での `thread/start` 成功は 0.172.0 で観測した。
 
 ### turn/start とターン終了
 
@@ -310,7 +339,7 @@ dgc → `{"method":"turn/start","id":3,"params":{"threadId":"..","input":[{"type
 11. **`turn/completed {threadId, turn:{id, status, error, items, itemsView, startedAt, completedAt, durationMs}}` がターン終了の合図**。
     `turn.status`: `"completed"` / `"interrupted"`（中断）/ `"failed"`（`turn.error` にエラー）。
     正常完了では `itemsView:"summary"` で `items` に agentMessage が入るが、中断・失敗では `itemsView:"notLoaded"`, `items:[]`
-    （`interrupt.jsonl` 116 行目、`error.jsonl` 45 行目）。**アダプタは `turn/completed` の `items` に依存しないこと**
+    （中断は `interrupt.jsonl`、失敗は 0.172.0 の不正モデル記録）。**アダプタは `turn/completed` の `items` に依存しないこと**
     （本文は `item/*` 通知から組み立てる）。
 
 コマンド実行は `item.type:"commandExecution"`（`command:"/usr/bin/bash -lc 'touch hello.txt'"`, `cwd`, `status:"inProgress"→"completed"`,
@@ -322,13 +351,13 @@ dgc → `{"method":"turn/start","id":3,"params":{"threadId":"..","input":[{"type
 **いつ出るか（実測）**:
 - `on-request` + `workspace-write`: ワークスペース内の `touch` は承認なしでサンドボックス内実行された（`command_on_request_no_approval.jsonl`）。
 - `untrusted` + `workspace-write`: 同じコマンドで `item/commandExecution/requestApproval` が出た。
-- `on-request` + `read-only`: apply_patch によるファイル作成で `item/fileChange/requestApproval` が出た。
+- `on-request` または `untrusted` + `read-only`: apply_patch によるファイル作成で `item/fileChange/requestApproval` が出た。
 
 コマンド（サーバー → dgc）:
 
 ```
 {"method":"item/commandExecution/requestApproval","id":0,"params":{"kind":"command",
-  "threadId":"..","turnId":"..","itemId":"exec-7acf..","startedAtMs":1795597423518,"environmentId":"local",
+  "threadId":"..","turnId":"..","itemId":"exec-7acf..","startedAtMs":1796219649830,"environmentId":"local",
   "command":"/usr/bin/bash -lc 'touch hello.txt'","cwd":"/WORKSPACE",
   "commandActions":[{"type":"unknown","command":"touch hello.txt"}],
   "proposedExecpolicyAmendment":["touch","hello.txt"],
@@ -341,11 +370,13 @@ dgc → `{"method":"turn/start","id":3,"params":{"threadId":"..","input":[{"type
 ファイル変更（サーバー → dgc）:
 
 ```
-{"method":"item/fileChange/requestApproval","id":0,"params":{"threadId":"..","turnId":"..","itemId":"exec-d963..","startedAtMs":1795597438314,"reason":null,"grantRoot":null}}
+{"method":"item/fileChange/requestApproval","id":0,"params":{"threadId":"..","turnId":"..","itemId":"exec-d963..","startedAtMs":1796219655330,"reason":null,"grantRoot":null}}
 ```
 
 **差分は params に入らない**。直前の `item/started`（`item.type:"fileChange"`、同じ `itemId`）の `changes` から取る。
 `availableDecisions` もこちらには付かない。
+0.173.0 のコマンド要求で提示されたのは `accept`、`acceptWithExecpolicyAmendment`、`cancel`。
+ファイル変更では両ポリシーとも一覧がなく、`decline` を送ると `item/completed` は `declined` になった。
 
 応答（dgc → サーバー、`id` はサーバー要求の id）: `{"id":0,"result":{"decision":"accept"}}` / `{"id":0,"result":{"decision":"decline"}}`。
 その後 `serverRequest/resolved {threadId, requestId:0}` → `thread/status/changed {activeFlags:[]}` → `item/completed`
@@ -380,7 +411,8 @@ dgc と別の MCP サーバーの承認、ユーザーによる拒否、中断�
 
 dgc → `{"method":"turn/interrupt","id":4,"params":{"threadId":"..","turnId":".."}}`
 → `{"id":4,"result":{}}` → `thread/status/changed {idle}` → `turn/completed {turn:{status:"interrupted","items":[],"error":null,...}}`。
-中断時に流れていた agentMessage には `item/completed` が**来ない**（delta も止まる）。
+0.173.0 の記録では、中断要求から 30.285 ms で応答、30.586 ms で `turn/completed` が届いた。
+応答から完了まで item の delta と `item/completed` は 0 件だった。
 アダプタは応答を適用する際に受信済みの delta を部分テキストとして発行する。
 `turn/completed` までの後続通知は対象の `turnId` で抑制される。
 アクティブなターンが無いときは `{"error":{"code":-32600,"message":"no active turn to interrupt"},"id":4}`。
@@ -400,10 +432,9 @@ dgc → `{"method":"turn/interrupt","id":4,"params":{"threadId":"..","turnId":".
 dgc → `{"method":"turn/steer","id":4,"params":{"threadId":"..","expectedTurnId":"<現ターン id>","input":[{"type":"text","text":".."}]}}`
 → `{"id":4,"result":{"turnId":"<同じターン id>"}}`。
 
-`steer.jsonl` の順序: 旧 agentMessage の `item/started`（37 行目）→ delta 1 個（38 行目）→ `turn/steer` 送信（39 行目）→
-旧 item の delta（40 行目）→ steer の応答 `{turnId}`（41 行目）→ **応答の後も旧 item の delta が続く**（42〜56 行目。送信後に計 16 個、
-旧 item 全体で 17 個）→ `thread/tokenUsage/updated` 等 → 追加入力が新しい `userMessage` item（61〜62 行目）→ 新しい `agentMessage`
-item（63 行目、delta 64〜65 行目）→ 新 item だけの `item/completed`（66 行目）。
+`steer.jsonl` の順序: 旧 agentMessage の `item/started` → delta 2 個 → `turn/steer` 送信 →
+steer の応答 `{turnId}` → **応答の後も旧 item の delta が続く**（9 個）→ `thread/tokenUsage/updated` 等 →
+追加入力が新しい `userMessage` item → 新しい `agentMessage` item → 新 item だけの `item/completed`。
 **旧 item には `item/completed` が来ない**。steer 応答で旧 item のストリームが止まると仮定せず、delta は `itemId` ごとに束ね、
 旧 item は完了通知なしで終わるものとして扱うこと。`turn/completed` は 1 回だけで、
 `turn.id` は元のまま。アクティブなターンが無いときは `{"error":{"code":-32600,"message":"no active turn to steer"},"id":3}`。
@@ -419,11 +450,18 @@ approvalPolicy / sandbox を渡さなくても元の thread の値が復元さ�
 
 - `excludeTurns` を付けないと `deprecationNotice {"summary":"Full-history hydration is deprecated for paginated threads; use `excludeTurns: true` ..."}` が出る。
 - `excludeTurns: true` を付けると deprecationNotice は出ず、`thread.turns` は空（`resume_exclude_turns.jsonl`）。
-  **アダプタは `excludeTurns: true` を付けることを推奨**（その形でのターン実行は記録していないが、応答の構造は同じ）。
+  追加試行ではアダプタと同様に `approvalPolicy: "on-request"`、`sandbox: "workspace-write"` も指定した。
+  再開要求から 290.526 ms で `thread/resume` 応答、291.254 ms で同じ thread ID に `turn/start` を送信し、
+  5,319.376 ms で `turn/completed {status:"completed"}` を受信した。返答は `BLUEFISH` だった。
 
 ### エラー
 
-不正モデル（`error.jsonl`）: thread/start と turn/start は成功し、ターン中に:
+0.173.0 の `error.jsonl` は、アクティブなターンがない状態での `turn/steer` と `turn/interrupt`、
+不正なスレッド ID での `turn/start` を収録する。すべて `-32600`。無効な `turn/start` は
+RPC 入力検証で拒否され、ターン通知は出なかった。
+
+0.172.0 の不正モデル記録では `thread/start` と `turn/start` に成功し、ターン中に次の出力があった。
+`scenarios/error.jsonl` はこの旧記録に基づく。
 1. `warning {"message":"Model metadata for `no-such-model-dgc` not found. ..."}`（turn/start 直後）
 2. `thread/status/changed {status:{type:"systemError"}}`
 3. `error {"error":{"message":"The 'no-such-model-dgc' model is not supported when using Codex with a ChatGPT account.","codexErrorInfo":"modelNotFound","additionalDetails":null,"misalignment":null},"willRetry":false,"threadId":"..","turnId":".."}`
@@ -472,7 +510,7 @@ app-server 生成スキーマに基づき、次のどちらかで `rate_limited`
 | `system/init`（`session_id`） | 確認。ただし**ターンごとに出る** |
 | `assistant` | 確認。content ブロックごとに 1 行 |
 | `user`（tool_result） | 確認。中断時はテキストの user 行も出る |
-| `result`（`usage`, `is_error`） | 確認。**不正モデルでは `subtype:"success"` なのに `is_error:true`** |
+| `result`（`usage`, `is_error`） | 確認。2.1.332 の不正モデル記録では `subtype:"success"` かつ `is_error:true` |
 | `control_request{subtype:"can_use_tool", tool_name, input}` | 確認。`request` の中に入る。`tool_use_id`, `permission_suggestions`, `blocked_path` 等も付く |
 | レート制限（形式未確認） | `rate_limit_event` として毎回出る。制限到達時の値は未観測 |
 | resume | `--resume` で同じ `session_id` が継続 |

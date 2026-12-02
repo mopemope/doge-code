@@ -1,5 +1,5 @@
-// COMPOSED from ../resume_exclude_turns.jsonl (all lines: thread/resume with
-// excludeTurns: true) followed by ../resume.jsonl lines 21-50 (the turn after
+// COMPOSED from a710dac:crates/dgc-daemon/tests/fixtures/codex/resume_exclude_turns.jsonl (all lines: thread/resume with
+// excludeTurns: true) followed by a710dac:crates/dgc-daemon/tests/fixtures/codex/resume.jsonl lines 21-50 (the turn after
 // thread/resume, same thread). Both are codex-cli 0.172.0, recorded 2026-11-25.
 // `in` lines are `expect`s, `out` lines are `send`s. Request ids chosen by dgc are
 // matched with ${ANY} and captured as r<recorded id>; the server's responses echo the

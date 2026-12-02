@@ -1,4 +1,4 @@
-// SYNTHETIC: shaped from interrupt_cancels_pending_approval.jsonl and ../steer.jsonl.
+// SYNTHETIC: shaped from interrupt_cancels_pending_approval.jsonl and a710dac:crates/dgc-daemon/tests/fixtures/codex/steer.jsonl.
 // The steer gates completion and checks that no second response to the cancelled approval was written.
 {"expect_args":["app-server"]}
 {"expect":{"method":"initialize","id":"${ANY}","params":{"clientInfo":{"name":"dgc"}}}}

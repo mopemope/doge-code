@@ -1,8 +1,8 @@
-// SYNTHETIC: ../simple_turn.jsonl up to turn/started, then turn/steer is rejected with the
-// recorded -32600 "no active turn to steer" (../error.jsonl) before the turn's
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl up to turn/started, then turn/steer is rejected with the
+// recorded -32600 "no active turn to steer" (a710dac:crates/dgc-daemon/tests/fixtures/codex/error.jsonl) before the turn's
 // turn/completed arrives. The fallback turn/interrupt gets the recorded -32600 "no active
 // turn to interrupt"; only then the first turn's recorded turn/completed comes (it must be
-// dropped), and the steer text is started as a new turn (../simple_turn.jsonl's turn with
+// dropped), and the steer text is started as a new turn (a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl's turn with
 // the synthetic turn id ...00000000000b).
 // `in` lines are `expect`s, `out` lines are `send`s. Request ids chosen by dgc are
 // matched with ${ANY} and captured as r<recorded id>; the server's responses echo the

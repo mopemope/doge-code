@@ -27,7 +27,8 @@
 - PR #192 の CI で判明した Claude 出力の問題に対応した。通常時は reader の待ち行列が満杯になると読み取りを一時停止し、初期化と中断では専用の上限まで読み進める。中断時は最初の権限拒否を書き込む前に読み取りを再開する。
 - M1 Task 14 の Claude 中断時の履歴順序を修正した。レビュー対応で、応答後の待ち行列の上限超過と連続中断に対応した。再レビューで、未開始かつ `still_queued: []` の場合も期限付きで待つよう戻した。Codex の自然完了と割り込み送信の競合も修正した。
 - 優先度 1 の actor 終了・再起動時の後始末、優先度 2 の並行操作、優先度 3 の診断・開発時の検査はレビュー対応まで完了。
-- 次はフェーズ A の保留項目を扱う。Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文と、idle 送信時の `user (queue)` 表示を確認する。Claude の実機では、dgc が UUID を付けずに送った待機中の入力が `still_queued` に載るかと、中断後の出力順序を確認する。詳細は下表と決定事項に記録した。その後、フェーズ B の方式を決める。
+- Claude Code 2.1.334 と Codex CLI 0.173.0 の stdio を再記録し、検証済みバージョンを更新した。開始前中断とストリーミング中断の順序、Codex の再開後ターンと承認の選択肢を確認した。観測結果は下表と決定事項に記録した。
+- 次はフェーズ A の保留項目を扱う。Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文と、idle 送信時の `user (queue)` 表示を確認する。その後、フェーズ B の方式を決める。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
 
@@ -40,7 +41,7 @@
 | 3 | 診断・開発時の検査（M0、M1 Task 14、プロバイダー検出テスト） | レビュー対応まで完了。長い `DGC_STATE_ROOT` の診断、閉じた stdout と `script trust` の終了コード、バージョンテスト、Clippy の検査、実行ファイルを生成するテストの競合を修正した。 |
 | 次の作業 | フェーズ A の保留項目 | Codex の `rpc_failed` のエラー文と、idle 送信時の `user (queue)` 表示を扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
-| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Claude の応答後の旧出力と `result1` → `init2` の順序、UUID なしで送った待機中の入力が `still_queued` に載るか、未開始入力で `still_queued` と `result` が欠ける場合、空の receipt で待機が終わって次の入力を送った後に旧 `init` が届くかを確認する。Codex resume 後のターン、`decline` が提示される承認種別、必須 MCP の起動失敗も確認候補。M6 の正常系の実機記録と失敗時の合成テストは[検証記録](#検証記録)の M6 Task 4・5 を参照。 |
+| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Claude は開始前中断で UUID の有無による `still_queued` の違いと、旧 `result` → 次の `init` の順序を確認済み。ストリーミング中断では応答後に旧 `assistant` 行が届いた。応答に `still_queued` がない場合、旧 `result` が欠ける場合、1 秒の待機を過ぎて旧 `init` が届く場合は未観測。Codex は再開後のターン、コマンドとファイル変更の承認、中断応答から完了までの順序を確認済み。ほかの承認種別と必須 MCP 起動失敗の実機確認は保留。不正モデルのエラー経路は Claude 2.1.334 / Codex 0.173.0 では再確認していない。Part 2 で dgc 経由の応答を確認する。M6 の正常系の実機記録と失敗時の合成テストは[検証記録](#検証記録)の M6 Task 4・5 を参照。 |
 
 ### フェーズ B の設計準備
 
@@ -145,6 +146,9 @@
 ## 決定事項
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-02（実プロバイダの wire 再記録）: Claude 2.1.334 の開始前中断で UUID なしの入力には `still_queued: []`、UUID 付きの入力には対象の UUID が返った。どちらも中断要求から 57 ms 以内に旧 `result` が届き、次の `system/init` より先だった。中断時に必要な旧ターンの終了は両形式で確認できたため、dgc の入力形式と最長 1 秒の待機を維持する。`--include-partial-messages` での試行では中断応答 → 旧 `assistant` の text 行 → 旧 `result` の順を実機で確認した。
+- 2026-12-02（実プロバイダの wire 再記録）: Codex 0.173.0 で `excludeTurns: true` と明示のポリシー・サンドボックスを指定して再開後、同じ thread ID のターンで会話文脈を取得できた。コマンドの承認一覧には `decline` がなく、ファイル変更は一覧の省略時に `decline` を受理した。中断応答後から完了までに item の delta / 完了通知は観測しなかった。現行の承認・再開・中断処理で対応できる。
 
 - 2026-12-02（M1 Task 14 の再レビュー対応）: `still_queued` は実行予定の入力の UUID 一覧で、dgc の `user` メッセージには `uuid` がない。中断応答が `still_queued: []` でも、未開始の旧入力が残る可能性を考慮して `result` を待つ。待つのは中断全体の 20 秒以内かつ応答後最長 1 秒。既存の待機打ち切りと `system/init` のフォールバックは引き続き適用する。[Claude Agent SDK の変更履歴](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md#03205)
 
@@ -812,6 +816,11 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 実プロバイダの wire 再記録（Linux、Rust 1.99.0）
+  - Claude Code 2.1.334（`--model haiku`、入力 16 件）、Codex CLI 0.173.0（`model/list` で確認した `gpt-6-luna`、`effort: low`、モデル呼び出し用の入力 13 件）を使い捨て Git リポジトリで記録した。両 CLI で一時ディレクトリ内の `touch hello.txt` を 1 回ずつ個別に許可し、拒否試行ではファイルが作成されなかった。
+  - 比較可能なシナリオに破壊的な wire 差分はなかった。Claude の追加フィールドと両 CLI の中断・再開・承認の結果を[フィクスチャの Wire notes](../../crates/dgc-daemon/tests/fixtures/README.md)に記載した。不正モデルの旧記録に基づく再生用テストを残し、実機のエラー記録では Claude の存在しないセッションと Codex の無効な RPC を使った。実機での再記録は stdio まで。
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider` 成功。`cargo test --locked -p dgc-daemon --test claude_adapter --test codex_adapter --test agent_manager --test server` は 184 件成功。`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 842 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。macOS 実機は未実行。
 
 - 2026-12-02 M1 Task 14 の再レビュー対応（Linux、Rust 1.99.0）
   - `b289e41` では `bash scripts/verify.sh test claude_interrupt_content_order_when_empty_receipt_precedes_old_init` が失敗した。空の receipt で早く戻り、遅れて届く旧 `init` と出力が中断のスナップショットに入らなかった。修正後は旧出力を次の入力前に受け取り、旧 `result` を消費し、次のターンが自身の `result` で完了した。

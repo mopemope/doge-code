@@ -1,4 +1,4 @@
-// Generated from ../error.jsonl (codex-cli 0.172.0, recorded 2026-11-25).
+// Generated from a710dac:crates/dgc-daemon/tests/fixtures/codex/error.jsonl (codex-cli 0.172.0, recorded 2026-11-25).
 // Recorded lines 17-20 (turn/steer and turn/interrupt without an active turn) are
 // omitted: the adapter sends neither when no turn is active.
 // `in` lines are `expect`s, `out` lines are `send`s. Request ids chosen by dgc are

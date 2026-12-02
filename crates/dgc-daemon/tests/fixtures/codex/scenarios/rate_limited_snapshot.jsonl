@@ -1,4 +1,4 @@
-// Synthetic; derived from ../simple_turn.jsonl and ../error.jsonl (Codex CLI 0.172.0).
+// Synthetic; derived from a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl and a710dac:crates/dgc-daemon/tests/fixtures/codex/error.jsonl (Codex CLI 0.172.0).
 // Reached types follow RateLimitSnapshot; turns cover blocked windows, unknown resets, null reached type, and fallback.
 {"expect_args":["app-server"]}
 {"expect":{"method":"initialize","id":"${ANY}","params":{"clientInfo":{"name":"dgc","title":"dgc","version":"0.1.0"}}}}

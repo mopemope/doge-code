@@ -810,7 +810,7 @@ fn status_lists_provider_versions() {
         claude["path"],
         a.env.dir.path().join("bin/claude").to_str().expect("utf8")
     );
-    assert_eq!(claude["version"], "2.1.332");
+    assert_eq!(claude["version"], "2.1.334");
     assert_eq!(claude["tested"], true);
     let codex = &providers[1];
     assert_eq!(codex["kind"], "codex");
@@ -820,7 +820,7 @@ fn status_lists_provider_versions() {
 
     let human = stdout(&a.run(&["daemon", "status"]));
     assert!(human.contains("claude: "), "{human}");
-    assert!(human.contains("2.1.332 (tested)"), "{human}");
+    assert!(human.contains("2.1.334 (tested)"), "{human}");
     assert!(human.contains("codex: not found"), "{human}");
 
     let refused = a.run_agent("codex", &["hello"]);

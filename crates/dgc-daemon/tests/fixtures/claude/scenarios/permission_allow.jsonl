@@ -1,4 +1,4 @@
-// Generated from ../permission_allow.jsonl (Claude Code 2.1.332, recorded 2026-11-25).
+// Generated from a710dac:crates/dgc-daemon/tests/fixtures/claude/permission_allow.jsonl (Claude Code 2.1.332, recorded 2026-11-25).
 // `in` lines are `expect`s, `out` lines are `send`s. Control request ids chosen
 // by dgc are matched with ${ANY} and captured; the CLI's replies echo the capture.
 {"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}
