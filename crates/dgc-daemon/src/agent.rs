@@ -1158,9 +1158,9 @@ impl AgentManager {
     }
 
     /// At daemon start no provider process exists: mark agents stored as
-    /// starting/running/waiting/idle as stopped after cancelling unresolved
-    /// permissions from the latest turn within the event log's tail budget.
-    /// Every agent is processed; the first failure is returned.
+    /// starting/running/waiting/idle as stopped. For agents past Starting,
+    /// cancel unresolved permissions from the latest turn within the event
+    /// log's tail budget. Every agent is processed; the first failure is returned.
     pub fn recover_on_startup(&self) -> Result<(), AgentError> {
         let live = lock(&self.shared.live);
         let mut first_error = None;
@@ -1177,16 +1177,21 @@ impl AgentManager {
             {
                 continue;
             }
+            // The actor starts handling provider events after Starting. An
+            // Idle actor can log a request before saving WaitingPermission.
+            let cancelled = if previous == AgentState::Starting {
+                Ok(())
+            } else {
+                self.shared.recover_pending(&agent.id)
+            };
             // Keep the old state if a cancellation could not be recorded,
             // so a later restart can retry without duplicating resolutions.
-            let recovered = self
-                .shared
-                .recover_pending(&agent.id)
-                .and_then(|()| self.shared.store_state(&mut agent, AgentState::Stopped));
+            let recovered =
+                cancelled.and_then(|()| self.shared.store_state(&mut agent, AgentState::Stopped));
             match recovered {
                 Ok(()) => info!(agent_id = %agent.id, from = ?previous, "agent stopped by restart"),
                 Err(err) => {
-                    warn!(agent_id = %agent.id, "could not recover agent on restart");
+                    warn!(agent_id = %agent.id, error = %err, "could not recover agent on restart");
                     first_error.get_or_insert(err);
                 }
             }

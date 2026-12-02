@@ -111,9 +111,10 @@ them as events are delivered.
 
 When the daemon stops it ends every agent's provider process; after a restart
 those agents show as `stopped` and `dgc resume` continues them from their
-provider session. After an abrupt daemon stop, restart records unanswered
-permission requests as `cancelled` in the event history, scanning back to the
-latest turn start or 768 KiB of retained log data, whichever comes first.
+provider session. After an abrupt daemon stop, restart checks the history of
+agents that were running, waiting for permission, or idle and records their
+unanswered permission requests as `cancelled`. The scan ends at the latest
+turn start or 768 KiB of retained log data, whichever comes first.
 
 If an internal agent task stops unexpectedly, dgc ends the provider session,
 cancels its pending permission requests, and marks the agent `failed` with

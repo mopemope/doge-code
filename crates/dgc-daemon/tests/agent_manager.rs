@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::process::Command;
@@ -1187,30 +1189,12 @@ async fn actor_panic_cleans_up_live_entry_and_pending_permissions() {
         })
         .await
         .expect("fake provider process group gone");
-        if timeout(
+        timeout(
             WAIT,
             wait_for_state_event(&mut events, &agent.id, AgentState::Failed),
         )
         .await
-        .is_err()
-        {
-            let listed = h.manager.list().expect("list agents");
-            let pending = h.manager.pending_permissions(None).len();
-            let logged = resolutions(&h.events(&agent.id));
-            let send = h
-                .manager
-                .send(AgentSendParams {
-                    agent_id: agent.id.clone(),
-                    text: "after panic".to_owned(),
-                    behavior: SendBehavior::Queue,
-                })
-                .await;
-            let resume = h.manager.resume(&agent.id).await;
-            let archive = h.manager.archive(&agent.id).await;
-            panic!(
-                "no failed event: {listed:?}, pending={pending}, resolutions={logged:?}, send={send:?}, resume={resume:?}, archive={archive:?}"
-            );
-        }
+        .expect("actor panic emits Failed");
         let failed = h.manager.get(&agent.id).expect("failed record");
         assert_eq!(failed.state, AgentState::Failed);
         assert_eq!(
@@ -1829,6 +1813,131 @@ async fn restart_permission_scan_stops_at_latest_turn_or_byte_budget() {
     }
 }
 
+fn recovery_agent(state: AgentState) -> Agent {
+    Agent {
+        id: AgentId::generate(),
+        workspace_id: WorkspaceId::generate(),
+        title: "t".to_owned(),
+        provider: ProviderKind::Codex,
+        model: None,
+        mode: None,
+        auto_approve: false,
+        stop_when_idle: false,
+        provider_session_id: Some("sess".to_owned()),
+        state,
+        parent_id: None,
+        mcp: false,
+        depth: 0,
+        labels: BTreeMap::new(),
+        created_at: "2026-11-25T00:00:00.000Z".to_owned(),
+        last_error: None,
+    }
+}
+
+fn recovery_permission_log(h: &Harness, state: AgentState) -> (AgentId, PermissionId, EventLog) {
+    let agent = recovery_agent(state);
+    h.store.put_agent(&agent).expect("put synthetic agent");
+    let mut log = EventLog::open(
+        &h.paths.state_dir.join("agents").join(agent.id.as_str()),
+        agent.id.clone(),
+        MAX_EVENTS_PAGE_BYTES as u64,
+    )
+    .expect("open log");
+    log.append(EventKind::TurnStarted)
+        .expect("record turn start");
+    let id = PermissionId::generate();
+    log.append(EventKind::PermissionRequested {
+        permission: PendingPermission::new(
+            id.clone(),
+            agent.id.clone(),
+            PermissionKind::Command,
+            "synthetic unanswered request".to_owned(),
+            serde_json::Value::Null,
+            String::new(),
+        ),
+    })
+    .expect("record request");
+    (agent.id, id, log)
+}
+
+#[test]
+fn restart_permission_scan_skips_starting_and_recovers_running_and_idle() {
+    let h = Harness::new(DEFAULT);
+    let fixtures = [
+        (AgentState::Running, true),
+        // The actor can append a late request while the last stored state
+        // is Idle, then crash before it saves WaitingPermission.
+        (AgentState::Idle, true),
+        (AgentState::Starting, false),
+    ]
+    .map(|(state, scan)| {
+        let (agent, request, _) = recovery_permission_log(&h, state);
+        (state, scan, agent, request)
+    });
+    h.manager.recover_on_startup().expect("recover");
+    for (state, scan, agent, request) in fixtures {
+        assert_eq!(
+            h.manager.get(&agent).expect("get agent").state,
+            AgentState::Stopped
+        );
+        let expected = scan.then_some((request, Resolution::Cancelled));
+        assert_eq!(
+            resolutions(&h.events(&agent)),
+            expected.into_iter().collect::<Vec<_>>(),
+            "state before restart: {state:?}"
+        );
+    }
+}
+
+#[test]
+fn restart_permission_scan_skips_corrupt_lines() {
+    let h = Harness::new(DEFAULT);
+    let fixtures = [true, false].map(|already_cancelled| {
+        let (agent, request, mut log) = recovery_permission_log(&h, AgentState::WaitingPermission);
+        if already_cancelled {
+            log.append(EventKind::PermissionResolved {
+                id: request.clone(),
+                resolution: Resolution::Cancelled,
+            })
+            .expect("record cancellation");
+        }
+        drop(log);
+        let path = h
+            .paths
+            .state_dir
+            .join("agents")
+            .join(agent.as_str())
+            .join("events.jsonl");
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open synthetic log");
+        file.write_all(b"{broken json}\n")
+            .expect("append corrupt line");
+        if !already_cancelled {
+            file.write_all(b"{\"type\":")
+                .expect("append partial final line");
+        }
+        (already_cancelled, agent, request)
+    });
+    h.manager.recover_on_startup().expect("recover");
+    for (already_cancelled, agent, request) in fixtures {
+        let events = h.events(&agent);
+        assert_eq!(resolutions(&events), vec![(request, Resolution::Cancelled)]);
+        assert_eq!(events.len(), 4, "already cancelled: {already_cancelled}");
+        assert_eq!(
+            events.last(),
+            Some(&EventKind::StateChanged {
+                state: AgentState::Stopped
+            })
+        );
+        assert_eq!(
+            h.manager.get(&agent).expect("get agent").state,
+            AgentState::Stopped
+        );
+    }
+}
+
 #[tokio::test]
 async fn restart_recovery_marks_running_as_stopped() {
     let dir = tempdir().expect("tempdir");
@@ -1844,24 +1953,7 @@ async fn restart_recovery_marks_running_as_stopped() {
         AgentState::Failed,
         AgentState::Archived,
     ] {
-        let agent = Agent {
-            id: AgentId::generate(),
-            workspace_id: WorkspaceId::generate(),
-            title: "t".to_owned(),
-            provider: ProviderKind::Codex,
-            model: None,
-            mode: None,
-            auto_approve: false,
-            stop_when_idle: false,
-            provider_session_id: Some("sess".to_owned()),
-            state,
-            parent_id: None,
-            mcp: false,
-            depth: 0,
-            labels: BTreeMap::new(),
-            created_at: "2026-11-25T00:00:00.000Z".to_owned(),
-            last_error: None,
-        };
+        let agent = recovery_agent(state);
         store.put_agent(&agent).expect("put agent");
         ids.push((agent.id, state));
     }

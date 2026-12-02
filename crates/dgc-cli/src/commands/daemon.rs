@@ -71,8 +71,12 @@ fn init_logging() {
         .init();
     // Detached daemons write stderr to daemon.log. The default panic hook
     // would print the payload even when Tokio catches an actor's panic.
-    std::panic::set_hook(Box::new(|_| {
-        let _ = writeln!(io::stderr().lock(), "daemon panicked");
+    std::panic::set_hook(Box::new(|info| {
+        let mut stderr = io::stderr().lock();
+        let _ = match info.location() {
+            Some(location) => writeln!(stderr, "daemon panicked at {location}"),
+            None => writeln!(stderr, "daemon panicked"),
+        };
     }));
 }
 
@@ -166,13 +170,19 @@ fn lock_free(state_dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[track_caller]
+    fn panic_probe(payload: &str) {
+        println!("panic location: {}", std::panic::Location::caller());
+        panic!("{payload}");
+    }
+
     #[test]
     fn daemon_panic_does_not_print_payload() {
         const PROBE: &str = "DGC_TEST_DAEMON_PANIC_HOOK";
         const PAYLOAD: &str = "synthetic-private-panic-payload";
         if std::env::var_os(PROBE).is_some() {
             super::init_logging();
-            assert!(std::panic::catch_unwind(|| panic!("{PAYLOAD}")).is_err());
+            assert!(std::panic::catch_unwind(|| panic_probe(PAYLOAD)).is_err());
             return;
         }
 
@@ -189,6 +199,11 @@ mod tests {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
         assert!(!stderr.contains(PAYLOAD), "{stderr}");
-        assert!(stderr.contains("daemon panicked"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let location = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("panic location: "))
+            .expect("probe prints the call site");
+        assert_eq!(stderr.trim(), format!("daemon panicked at {location}"));
     }
 }

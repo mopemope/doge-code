@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 use common::{TestEnv, assert_success, stdout};
 use dgc_daemon::lock::InstanceLock;
 use dgc_daemon::paths::DaemonPaths;
+use dgc_daemon::store::Store;
 use dgc_protocol::PROTOCOL_VERSION;
+use dgc_protocol::ids::{AgentId, WorkspaceId};
 use dgc_protocol::methods::DaemonStatus;
+use dgc_protocol::model::{Agent, AgentState, ProviderKind};
 use dgc_protocol::rpc::{Request, Response, RpcError, VERSION_MISMATCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -149,6 +152,52 @@ fn daemon_stop_does_not_signal_a_mismatched_daemon_with_a_free_lock() {
         Some(pid),
         "the lock probe changed the recorded pid"
     );
+}
+
+#[test]
+fn startup_recovery_warning_includes_the_storage_error() {
+    let env = TestEnv::new();
+    let store = Store::open(&env.paths.state_dir).expect("store");
+    let agent = Agent {
+        id: AgentId::generate(),
+        workspace_id: WorkspaceId::generate(),
+        title: "synthetic agent title".to_owned(),
+        provider: ProviderKind::Codex,
+        model: None,
+        mode: None,
+        auto_approve: false,
+        stop_when_idle: false,
+        provider_session_id: None,
+        state: AgentState::WaitingPermission,
+        parent_id: None,
+        mcp: false,
+        depth: 0,
+        labels: Default::default(),
+        created_at: String::new(),
+        last_error: None,
+    };
+    store.put_agent(&agent).expect("put agent");
+    let dir = env.paths.state_dir.join("agents").join(agent.id.as_str());
+    std::fs::create_dir(&dir).expect("agent log directory");
+    let log_path = dir.join("events.jsonl");
+    std::os::unix::fs::symlink(dir.join("missing"), &log_path).expect("symlink log");
+
+    // The startup recovery warning precedes the first daemon status response.
+    assert_success(&env.run(&["daemon", "status"]));
+    let log =
+        std::fs::read_to_string(env.paths.state_dir.join("daemon.log")).expect("read daemon log");
+    let warning = log
+        .lines()
+        .find(|line| line.contains("could not recover agent on restart"))
+        .expect("per-agent recovery warning");
+    assert!(warning.contains(agent.id.as_str()), "{warning}");
+    assert!(warning.contains("error="), "{warning}");
+    assert!(
+        warning.contains("refusing to open event log through symlink"),
+        "{warning}"
+    );
+    assert!(warning.contains(&*log_path.to_string_lossy()), "{warning}");
+    assert!(!warning.contains(&agent.title), "{warning}");
 }
 
 #[test]
