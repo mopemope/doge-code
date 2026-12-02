@@ -41,8 +41,8 @@ use dgc_protocol::methods::{
     HANDOFF_CHANGED, MAX_EVENTS_LIMIT, PermissionRespondParams,
 };
 use dgc_protocol::model::{
-    Agent, AgentState, PendingPermission, ProviderKind, SendBehavior, SendOutcome, Workspace,
-    WorkspaceState,
+    Agent, AgentState, PendingPermission, ProviderKind, Resolution, SendBehavior, SendOutcome,
+    Workspace, WorkspaceState,
 };
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE, NOT_FOUND};
 use serde::{Deserialize, Serialize};
@@ -52,7 +52,7 @@ use tracing::{info, warn};
 
 mod actor;
 
-use self::actor::{Command, Launch, Start, register, run_actor};
+use self::actor::{Command, Launch, Start, run_actor};
 use crate::config::{DaemonConfig, ProfileConfig};
 use crate::events_log::{EventLog, EventLogError};
 use crate::paths::{DaemonPaths, ensure_private_dir};
@@ -62,6 +62,7 @@ use crate::time::now_rfc3339;
 
 /// Capacity of the global event broadcast channel.
 pub const EVENTS_CHANNEL_CAPACITY: usize = 1024;
+const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const QUEUE_VERSION: u32 = 1;
 const QUEUE_FILE: &str = "queue.json";
 /// Most event log handles kept open for agents that are not live (read
@@ -369,14 +370,55 @@ impl Shared {
         }
     }
 
-    /// Add a live agent to `live` (held by the caller) and pin its log.
-    fn register_live(
-        &self,
+    /// Register and supervise the actor while the caller holds `live`.
+    fn spawn_actor(
+        self: &Arc<Self>,
         live: &mut HashMap<AgentId, mpsc::Sender<Command>>,
-        id: &AgentId,
-    ) -> mpsc::Receiver<Command> {
-        lock(&self.logs).mark_live(id);
-        register(live, id)
+        launch: Launch,
+    ) {
+        let id = launch.agent.id.clone();
+        let (sender, commands) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        // Keep the channel's identity without keeping its send side alive.
+        let identity = sender.downgrade();
+        live.insert(id.clone(), sender);
+        lock(&self.logs).mark_live(&id);
+        let shared = Arc::clone(self);
+        let actor = tokio::spawn(run_actor(Arc::clone(self), launch, commands));
+        tokio::spawn(async move {
+            // The actor future (including the provider session) has dropped
+            // by the time the join completes.
+            let outcome = actor.await;
+            let kind = match &outcome {
+                Ok(()) => "returned",
+                Err(err) if err.is_panic() => "panic",
+                Err(_) => "cancelled",
+            };
+            shared.actor_stopped(&id, &identity, kind);
+        });
+    }
+
+    fn actor_stopped(&self, id: &AgentId, identity: &mpsc::WeakSender<Command>, kind: &str) {
+        let mut live = lock(&self.live);
+        let Some(current) = live.get(id) else {
+            return;
+        };
+        if !identity
+            .upgrade()
+            .is_some_and(|sender| current.same_channel(&sender))
+        {
+            // This actor finished normally and a resume already replaced it.
+            return;
+        }
+        warn!(agent_id = %id, kind, "agent actor stopped unexpectedly");
+        self.cancel_pending(id);
+        self.unregister_live(&mut live, id);
+        match self.store.get_agent(id) {
+            Ok(Some(mut agent)) => {
+                agent.last_error = Some("actor stopped unexpectedly".to_owned());
+                self.record_final_state(&mut agent, AgentState::Failed);
+            }
+            _ => warn!(agent_id = %id, "could not load agent record after actor exit"),
+        }
     }
 
     /// Append `kind` to the agent's log, then broadcast it. Broadcasting under
@@ -444,13 +486,63 @@ impl Shared {
         stored.and(emitted.map(drop))
     }
 
+    /// Resolve every still-pending permission of this agent as cancelled.
+    fn cancel_pending(&self, agent_id: &AgentId) {
+        let mut cancelled = Vec::new();
+        lock(&self.permissions).retain(|id, entry| {
+            let mine = entry.permission.agent_id == *agent_id;
+            if mine {
+                cancelled.push(id.clone());
+            }
+            !mine
+        });
+        cancelled.sort();
+        for id in cancelled {
+            self.emit_or_warn(
+                agent_id,
+                EventKind::PermissionResolved {
+                    id,
+                    resolution: Resolution::Cancelled,
+                },
+            );
+        }
+    }
+
+    fn recover_pending(&self, agent_id: &AgentId) -> Result<(), AgentError> {
+        let requests = {
+            let slot = self.log_slot(agent_id);
+            let mut slot = lock(&slot);
+            self.open_log(agent_id, &mut slot)?
+                .unresolved_permissions()
+                .map_err(storage)?
+        };
+        for id in requests {
+            self.emit(
+                agent_id,
+                EventKind::PermissionResolved {
+                    id,
+                    resolution: Resolution::Cancelled,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Final transition of a live agent: leave the live set and store `state`
     /// in one step under `live`, so a concurrent resume or archive sees either
     /// the live actor or the final state.
     fn finish(&self, agent: &mut Agent, state: AgentState) {
         let mut live = lock(&self.live);
-        live.remove(&agent.id);
-        lock(&self.logs).mark_not_live(&agent.id);
+        self.unregister_live(&mut live, &agent.id);
+        self.record_final_state(agent, state);
+    }
+
+    fn unregister_live(&self, live: &mut HashMap<AgentId, mpsc::Sender<Command>>, id: &AgentId) {
+        live.remove(id);
+        lock(&self.logs).mark_not_live(id);
+    }
+
+    fn record_final_state(&self, agent: &mut Agent, state: AgentState) {
         if let Err(err) = self.store_state(agent, state) {
             warn!(agent_id = %agent.id, ?state, error = %err, "could not store final agent state");
         }
@@ -751,9 +843,6 @@ impl AgentManager {
             let _ = self.shared.put_agent(&agent);
             return Err(err);
         }
-        let commands = self
-            .shared
-            .register_live(&mut lock(&self.shared.live), &agent.id);
         info!(agent_id = %agent.id, provider = ?agent.provider, auto_approve, "agent created");
         let (started, answer) = if options.stop_when_idle {
             let (started, answer) = oneshot::channel();
@@ -773,7 +862,8 @@ impl AgentManager {
             queue: VecDeque::new(),
             timeouts: self.timeouts,
         };
-        tokio::spawn(run_actor(Arc::clone(&self.shared), launch, commands));
+        self.shared
+            .spawn_actor(&mut lock(&self.shared.live), launch);
         if let Some(answer) = answer {
             answer
                 .await
@@ -865,36 +955,31 @@ impl AgentManager {
     /// queued message, if any, is sent; otherwise the agent becomes idle.
     /// A manual resume keeps the session available for follow-up input.
     pub async fn resume(&self, id: &AgentId) -> Result<Agent, AgentError> {
-        let (agent, cwd, adapter, mcp, queue, commands) = {
-            let mut live = lock(&self.shared.live);
-            let mut agent = self.load(id)?;
-            if live.contains_key(id)
-                || !matches!(agent.state, AgentState::Stopped | AgentState::Failed)
-            {
-                return Err(AgentError::state(agent.state));
-            }
-            let workspace = self.active_workspace(&agent.workspace_id)?;
-            let adapter = self.adapter(agent.provider)?;
-            let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
-            let queue = load_queue(&self.shared.queue_path(id))?;
-            agent.last_error = None;
-            agent.stop_when_idle = false;
-            self.shared.store_state(&mut agent, AgentState::Starting)?;
-            let commands = self.shared.register_live(&mut live, id);
-            (agent, workspace.path, adapter, mcp, queue, commands)
-        };
+        let mut live = lock(&self.shared.live);
+        let mut agent = self.load(id)?;
+        if live.contains_key(id) || !matches!(agent.state, AgentState::Stopped | AgentState::Failed)
+        {
+            return Err(AgentError::state(agent.state));
+        }
+        let workspace = self.active_workspace(&agent.workspace_id)?;
+        let adapter = self.adapter(agent.provider)?;
+        let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
+        let queue = load_queue(&self.shared.queue_path(id))?;
+        agent.last_error = None;
+        agent.stop_when_idle = false;
+        self.shared.store_state(&mut agent, AgentState::Starting)?;
         info!(agent_id = %agent.id, queued = queue.len(), "agent resuming");
         let launch = Launch {
             adapter,
             agent: agent.clone(),
-            cwd,
+            cwd: workspace.path,
             mcp,
             started: None,
             start: Start::Resume,
             queue,
             timeouts: self.timeouts,
         };
-        tokio::spawn(run_actor(Arc::clone(&self.shared), launch, commands));
+        self.shared.spawn_actor(&mut live, launch);
         Ok(agent)
     }
 
@@ -1073,8 +1158,9 @@ impl AgentManager {
     }
 
     /// At daemon start no provider process exists: mark agents stored as
-    /// starting/running/waiting/idle as stopped. Every agent is processed;
-    /// the first failure is returned.
+    /// starting/running/waiting/idle as stopped after cancelling unresolved
+    /// permissions from the latest turn within the event log's tail budget.
+    /// Every agent is processed; the first failure is returned.
     pub fn recover_on_startup(&self) -> Result<(), AgentError> {
         let live = lock(&self.shared.live);
         let mut first_error = None;
@@ -1091,10 +1177,16 @@ impl AgentManager {
             {
                 continue;
             }
-            match self.shared.store_state(&mut agent, AgentState::Stopped) {
+            // Keep the old state if a cancellation could not be recorded,
+            // so a later restart can retry without duplicating resolutions.
+            let recovered = self
+                .shared
+                .recover_pending(&agent.id)
+                .and_then(|()| self.shared.store_state(&mut agent, AgentState::Stopped));
+            match recovered {
                 Ok(()) => info!(agent_id = %agent.id, from = ?previous, "agent stopped by restart"),
                 Err(err) => {
-                    warn!(agent_id = %agent.id, error = %err, "could not mark agent stopped");
+                    warn!(agent_id = %agent.id, "could not recover agent on restart");
                     first_error.get_or_insert(err);
                 }
             }
@@ -1130,6 +1222,30 @@ impl AgentManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actor_exit_cleanup_leaves_a_replacement_actor_registered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let manager = AgentManager::new(store, paths, DaemonConfig::default(), HashMap::new());
+        let id = AgentId::generate();
+
+        // An in-flight request can retain a sender after the actor finishes
+        // and resume has registered its replacement.
+        let (old, _old_commands) = mpsc::channel(1);
+        let (replacement, _new_commands) = mpsc::channel(1);
+        lock(&manager.shared.live).insert(id.clone(), replacement.clone());
+        manager
+            .shared
+            .actor_stopped(&id, &old.downgrade(), "returned");
+        assert!(
+            lock(&manager.shared.live)
+                .get(&id)
+                .is_some_and(|sender| sender.same_channel(&replacement)),
+            "old supervisor removed the replacement"
+        );
+    }
 
     #[test]
     fn mcp_unavailable_executable_reports_invalid_state() {

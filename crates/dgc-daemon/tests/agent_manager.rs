@@ -14,22 +14,25 @@ use std::time::Duration;
 
 use dgc_daemon::agent::{AgentError, AgentManager, CreateOptions, ProviderTimeouts};
 use dgc_daemon::config::{DaemonConfig, ProfileConfig};
+use dgc_daemon::events_log::EventLog;
 use dgc_daemon::paths::DaemonPaths;
+use dgc_daemon::process::{ChildIo, ChildProcess, ChildSpec, LineEvent};
 use dgc_daemon::provider::{
     AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
 };
 use dgc_daemon::store::Store;
 use dgc_protocol::event::{AgentEvent, EventKind};
-use dgc_protocol::ids::{AgentId, ProjectId, WorkspaceId};
+use dgc_protocol::ids::{AgentId, PermissionId, ProjectId, WorkspaceId};
 use dgc_protocol::methods::{
-    AgentCreateParams, AgentEventsParams, AgentSendParams, PermissionRespondParams,
+    AgentCreateParams, AgentEventsParams, AgentSendParams, MAX_EVENTS_PAGE_BYTES,
+    PermissionRespondParams,
 };
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, Resolution, SendBehavior,
-    SendOutcome, Workspace, WorkspaceState,
+    Agent, AgentState, Decision, Isolation, PendingPermission, PermissionKind, ProviderKind,
+    Resolution, SendBehavior, SendOutcome, Workspace, WorkspaceState,
 };
 use tempfile::{TempDir, tempdir};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -54,6 +57,7 @@ struct SessionHandle {
     /// Events the session emits from inside `interrupt`, before it returns
     /// (a provider finishing the turn just as the interrupt arrives).
     interrupt_emits: Arc<Mutex<Vec<ProviderEvent>>>,
+    fake_child: Option<(u32, ChildIo)>,
 }
 
 impl SessionHandle {
@@ -81,6 +85,7 @@ struct ScriptedAdapter {
     fail_start: bool,
     start_hangs: bool,
     interrupt_hangs: bool,
+    fake_child: bool,
     sessions: mpsc::UnboundedSender<SessionHandle>,
 }
 
@@ -111,12 +116,31 @@ impl ProviderAdapter for ScriptedAdapter {
             let (events_tx, events_rx) = mpsc::channel(4096);
             let (calls_tx, calls_rx) = mpsc::unbounded_channel();
             let interrupt_emits = Arc::new(Mutex::new(Vec::new()));
+            let (process, fake_child) = if self.fake_child {
+                let scenario = spec.cwd.join("actor-panic.jsonl");
+                std::fs::write(
+                    &scenario,
+                    "// synthetic: announce readiness, then wait with stdin open\n{\"send\":\"ready\"}\n",
+                )
+                .expect("write fake provider scenario");
+                let (process, io) = ChildProcess::spawn(ChildSpec {
+                    program: env!("CARGO_BIN_EXE_dgc-fake-provider").into(),
+                    args: vec![scenario.display().to_string()],
+                    cwd: spec.cwd.clone(),
+                })
+                .expect("spawn fake provider");
+                let pid = process.pid().expect("fake provider pid");
+                (Some(process), Some((pid, io)))
+            } else {
+                (None, None)
+            };
             self.sessions
                 .send(SessionHandle {
                     spec,
                     events: events_tx.clone(),
                     calls: calls_rx,
                     interrupt_emits: Arc::clone(&interrupt_emits),
+                    fake_child,
                 })
                 .map_err(|_| ProviderError::Spawn("test gone".to_owned()))?;
             Ok(Box::new(ScriptedSession {
@@ -126,6 +150,7 @@ impl ProviderAdapter for ScriptedAdapter {
                 events_tx,
                 interrupt_emits,
                 calls: calls_tx,
+                _process: process,
             }) as Box<dyn ProviderSession>)
         })
     }
@@ -138,6 +163,7 @@ struct ScriptedSession {
     events_tx: mpsc::Sender<ProviderEvent>,
     interrupt_emits: Arc<Mutex<Vec<ProviderEvent>>>,
     calls: mpsc::UnboundedSender<Call>,
+    _process: Option<ChildProcess>,
 }
 
 impl ScriptedSession {
@@ -182,7 +208,13 @@ impl ProviderSession for ScriptedSession {
         provider_request_id: &'a str,
         d: Decision,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
-        Box::pin(async move { self.record(Call::Respond(provider_request_id.to_owned(), d)) })
+        Box::pin(async move {
+            assert_ne!(
+                provider_request_id, "panic-on-response",
+                "synthetic panic payload"
+            );
+            self.record(Call::Respond(provider_request_id.to_owned(), d))
+        })
     }
 
     fn events(&mut self) -> &mut mpsc::Receiver<ProviderEvent> {
@@ -208,6 +240,7 @@ struct Options {
     fail_start: bool,
     start_hangs: bool,
     interrupt_hangs: bool,
+    fake_child: bool,
 }
 
 const DEFAULT: Options = Options {
@@ -215,6 +248,7 @@ const DEFAULT: Options = Options {
     fail_start: false,
     start_hangs: false,
     interrupt_hangs: false,
+    fake_child: false,
 };
 
 impl Harness {
@@ -371,6 +405,7 @@ fn new_manager(
         fail_start: options.fail_start,
         start_hangs: options.start_hangs,
         interrupt_hangs: options.interrupt_hangs,
+        fake_child: options.fake_child,
         sessions,
     });
     let mut adapters = HashMap::new();
@@ -404,6 +439,29 @@ fn permission_request(id: &str) -> ProviderEvent {
 
 fn turn_completed() -> ProviderEvent {
     ProviderEvent::TurnCompleted { usage: None }
+}
+
+async fn wait_for_state_event(
+    events: &mut broadcast::Receiver<AgentEvent>,
+    id: &AgentId,
+    state: AgentState,
+) {
+    loop {
+        let event = events.recv().await.expect("receive event");
+        if event.agent_id == *id && event.kind == (EventKind::StateChanged { state }) {
+            return;
+        }
+    }
+}
+
+fn resolutions(events: &[EventKind]) -> Vec<(PermissionId, Resolution)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            EventKind::PermissionResolved { id, resolution } => Some((id.clone(), *resolution)),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1046,6 +1104,205 @@ async fn crash_marks_failed_and_keeps_queue() {
 }
 
 #[tokio::test]
+async fn actor_panic_cleans_up_live_entry_and_pending_permissions() {
+    let mut h = Harness::new(Options {
+        fake_child: true,
+        ..DEFAULT
+    });
+    let mut events = h.manager.subscribe(None);
+    let agent = h.create("first").await;
+    for state in [AgentState::Running, AgentState::Idle] {
+        let mut session = h.next_session().await;
+        if state == AgentState::Idle {
+            assert_eq!(
+                session.spec.resume_session_id.as_deref(),
+                Some("session-before-panic")
+            );
+        }
+        let (pid, mut io) = session.fake_child.take().expect("fake provider");
+        assert_eq!(
+            timeout(WAIT, io.lines.recv())
+                .await
+                .expect("fake readiness"),
+            Some(LineEvent::Line("\"ready\"".to_owned()))
+        );
+        timeout(WAIT, wait_for_state_event(&mut events, &agent.id, state))
+            .await
+            .expect("actor ready");
+        session
+            .emit(ProviderEvent::SessionStarted {
+                session_id: "session-before-panic".to_owned(),
+            })
+            .await;
+        session.emit(permission_request("other")).await;
+        session.emit(permission_request("panic-on-response")).await;
+        timeout(
+            WAIT,
+            wait_for_state_event(&mut events, &agent.id, AgentState::WaitingPermission),
+        )
+        .await
+        .expect("permission pending");
+        let trigger = timeout(WAIT, async {
+            loop {
+                let event = events.recv().await.expect("receive event");
+                if let EventKind::PermissionRequested { permission } = event.kind
+                    && permission.summary == "run panic-on-response"
+                {
+                    break permission.id;
+                }
+            }
+        })
+        .await
+        .expect("second permission logged");
+        let requests = h.manager.pending_permissions(Some(agent.id.clone()));
+        assert_eq!(requests.len(), 2);
+        h.manager
+            .respond_permission(PermissionRespondParams {
+                id: trigger,
+                decision: Decision::Deny,
+            })
+            .await
+            .expect_err("the actor panics while responding");
+
+        // Keep the fake's stdin open. EOF on stdout confirms session drop
+        // killed the child even though no shutdown call could be made.
+        assert_eq!(
+            timeout(WAIT, io.lines.recv())
+                .await
+                .expect("fake provider exit"),
+            Some(LineEvent::Eof),
+            "fake provider {pid}"
+        );
+        timeout(WAIT, async {
+            let pgid = libc::pid_t::try_from(pid).expect("process group ID");
+            loop {
+                // SAFETY: Signal 0 only probes the fake provider's process group.
+                if unsafe { libc::killpg(pgid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fake provider process group gone");
+        if timeout(
+            WAIT,
+            wait_for_state_event(&mut events, &agent.id, AgentState::Failed),
+        )
+        .await
+        .is_err()
+        {
+            let listed = h.manager.list().expect("list agents");
+            let pending = h.manager.pending_permissions(None).len();
+            let logged = resolutions(&h.events(&agent.id));
+            let send = h
+                .manager
+                .send(AgentSendParams {
+                    agent_id: agent.id.clone(),
+                    text: "after panic".to_owned(),
+                    behavior: SendBehavior::Queue,
+                })
+                .await;
+            let resume = h.manager.resume(&agent.id).await;
+            let archive = h.manager.archive(&agent.id).await;
+            panic!(
+                "no failed event: {listed:?}, pending={pending}, resolutions={logged:?}, send={send:?}, resume={resume:?}, archive={archive:?}"
+            );
+        }
+        let failed = h.manager.get(&agent.id).expect("failed record");
+        assert_eq!(failed.state, AgentState::Failed);
+        assert_eq!(
+            failed.last_error.as_deref(),
+            Some("actor stopped unexpectedly")
+        );
+        assert!(h.manager.pending_permissions(None).is_empty());
+        let logged = h.events(&agent.id);
+        for request in requests {
+            let entries: Vec<_> = resolutions(&logged)
+                .into_iter()
+                .filter(|(id, _)| *id == request.id)
+                .collect();
+            assert_eq!(entries, vec![(request.id, Resolution::Cancelled)]);
+        }
+        assert!(
+            !serde_json::to_string(&logged)
+                .expect("log JSON")
+                .contains("synthetic panic payload")
+        );
+        let err = h
+            .manager
+            .send(AgentSendParams {
+                agent_id: agent.id.clone(),
+                text: "after panic".to_owned(),
+                behavior: SendBehavior::Queue,
+            })
+            .await
+            .expect_err("failed actor is no longer live");
+        assert!(matches!(err, AgentError::InvalidState { state } if state == "failed"));
+        if state == AgentState::Running {
+            h.manager
+                .resume(&agent.id)
+                .await
+                .expect("resume after actor panic");
+        }
+    }
+    assert_eq!(
+        h.manager
+            .archive(&agent.id)
+            .await
+            .expect("archive after actor panic")
+            .state,
+        AgentState::Archived
+    );
+}
+
+#[tokio::test]
+async fn exited_while_idle_marks_stopped_and_frees_live_entry() {
+    let mut h = Harness::new(DEFAULT);
+    let mut events = h.manager.subscribe(None);
+    let agent = h.create("first").await;
+    let mut session = h.next_session().await;
+    assert_eq!(
+        session.next_call().await,
+        Call::SendUser("first".to_owned())
+    );
+    session.emit(turn_completed()).await;
+    timeout(
+        WAIT,
+        wait_for_state_event(&mut events, &agent.id, AgentState::Idle),
+    )
+    .await
+    .expect("idle");
+    session
+        .emit(ProviderEvent::Exited {
+            success: true,
+            stderr_tail: String::new(),
+        })
+        .await;
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    // An unsolicited provider exit is a failure, even from Idle.
+    timeout(
+        WAIT,
+        wait_for_state_event(&mut events, &agent.id, AgentState::Failed),
+    )
+    .await
+    .expect("stopped running");
+    assert_eq!(
+        h.manager.get(&agent.id).expect("get").state,
+        AgentState::Failed
+    );
+    h.manager
+        .resume(&agent.id)
+        .await
+        .expect("idle exit freed live entry");
+    let mut resumed = h.next_session().await;
+    h.manager.archive(&agent.id).await.expect("archive");
+    assert_eq!(resumed.next_call().await, Call::Shutdown);
+}
+
+#[tokio::test]
 async fn resume_uses_provider_session_id() {
     let mut h = Harness::new(DEFAULT);
     let (agent, session) = h.running("first").await;
@@ -1348,6 +1605,228 @@ async fn archive_shuts_down_live_and_stopped_agents() {
         state_changes(&h.events(&other.id)).last(),
         Some(&AgentState::Archived)
     );
+}
+
+#[tokio::test]
+async fn archive_during_waiting_permission_cancels_and_frees() {
+    let mut h = Harness::new(DEFAULT);
+    let mut events = h.manager.subscribe(None);
+    let agent = h.create("first").await;
+    let mut session = h.next_session().await;
+    assert_eq!(
+        session.next_call().await,
+        Call::SendUser("first".to_owned())
+    );
+    session.emit(permission_request("archive")).await;
+    timeout(
+        WAIT,
+        wait_for_state_event(&mut events, &agent.id, AgentState::WaitingPermission),
+    )
+    .await
+    .expect("permission pending");
+    let pending = h.manager.pending_permissions(Some(agent.id.clone()));
+    assert_eq!(pending.len(), 1);
+    let archived = h.manager.archive(&agent.id).await.expect("archive");
+    assert_eq!(archived.state, AgentState::Archived);
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    assert!(h.manager.pending_permissions(None).is_empty());
+    assert_eq!(
+        resolutions(&h.events(&agent.id)),
+        vec![(pending[0].id.clone(), Resolution::Cancelled)]
+    );
+    let err = h
+        .manager
+        .send(AgentSendParams {
+            agent_id: agent.id,
+            text: "after archive".to_owned(),
+            behavior: SendBehavior::Queue,
+        })
+        .await
+        .expect_err("archived agent is no longer live");
+    assert!(matches!(err, AgentError::InvalidState { state } if state == "archived"));
+}
+
+#[test]
+fn restart_resolves_unanswered_permissions_as_cancelled() {
+    let mut h = Harness::new(DEFAULT);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (agent, decided, unanswered) = runtime.block_on(async {
+        let mut events = h.manager.subscribe(None);
+        let agent = h.create("first").await;
+        let session = h.next_session().await;
+        session.emit(permission_request("answered")).await;
+        timeout(
+            WAIT,
+            wait_for_state_event(&mut events, &agent.id, AgentState::WaitingPermission),
+        )
+        .await
+        .expect("first request pending");
+        let decided = h.manager.pending_permissions(None)[0].id.clone();
+        h.manager
+            .respond_permission(PermissionRespondParams {
+                id: decided.clone(),
+                decision: Decision::Deny,
+            })
+            .await
+            .expect("deny the first request");
+        session.emit(permission_request("unanswered-1")).await;
+        session.emit(permission_request("unanswered-2")).await;
+        // This receiver still has the earlier Running and WaitingPermission
+        // events. Wait for both unanswered request IDs to be on disk.
+        let unanswered = timeout(WAIT, async {
+            let mut ids = Vec::new();
+            while ids.len() < 2 {
+                let event = events.recv().await.expect("receive event");
+                if let EventKind::PermissionRequested { permission } = event.kind
+                    && permission.id != decided
+                {
+                    ids.push(permission.id);
+                }
+            }
+            ids
+        })
+        .await
+        .expect("two unanswered requests");
+        (agent, decided, unanswered)
+    });
+    // Drop the runtime without asking the actor to shut down. This models an
+    // abrupt daemon stop with only the stored state and event log surviving.
+    drop(runtime);
+    assert_eq!(
+        h.manager.get(&agent.id).expect("get").state,
+        AgentState::WaitingPermission
+    );
+    assert_eq!(
+        resolutions(&h.events(&agent.id)),
+        vec![(decided.clone(), Resolution::Decided(Decision::Deny))]
+    );
+    let Harness {
+        _dir,
+        paths,
+        manager,
+        ..
+    } = h;
+    drop(manager);
+
+    let store = Arc::new(Store::open(&paths.state_dir).expect("reopen store"));
+    let (sessions_tx, _sessions) = mpsc::unbounded_channel();
+    let recovered = new_manager(
+        &store,
+        &paths,
+        DEFAULT,
+        sessions_tx,
+        DaemonConfig::default(),
+    );
+    recovered.recover_on_startup().expect("recover");
+    recovered.recover_on_startup().expect("recover again");
+    assert_eq!(
+        recovered.get(&agent.id).expect("recovered").state,
+        AgentState::Stopped
+    );
+    assert!(recovered.pending_permissions(None).is_empty());
+
+    let page = recovered
+        .events_page(&AgentEventsParams {
+            agent_id: agent.id,
+            since_seq: 0,
+            limit: 100,
+            tail: None,
+        })
+        .expect("recovered events");
+    let kinds: Vec<_> = page.into_iter().map(|event| event.kind).collect();
+    let mut expected = vec![(decided, Resolution::Decided(Decision::Deny))];
+    expected.extend(unanswered.into_iter().map(|id| (id, Resolution::Cancelled)));
+    assert_eq!(resolutions(&kinds), expected);
+    assert_eq!(
+        kinds.last(),
+        Some(&EventKind::StateChanged {
+            state: AgentState::Stopped
+        })
+    );
+}
+
+#[tokio::test]
+async fn restart_permission_scan_stops_at_latest_turn_or_byte_budget() {
+    let mut h = Harness::new(DEFAULT);
+    let mut events = h.manager.subscribe(None);
+    let base = h.create("fixture source").await;
+    let _session = h.next_session().await;
+    timeout(
+        WAIT,
+        wait_for_state_event(&mut events, &base.id, AgentState::Running),
+    )
+    .await
+    .expect("started");
+    h.manager.archive(&base.id).await.expect("archive source");
+
+    for byte_budget in [false, true] {
+        let mut agent = base.clone();
+        agent.id = AgentId::generate();
+        agent.state = AgentState::WaitingPermission;
+        h.store
+            .put_agent(&agent)
+            .expect("synthetic interrupted agent");
+        let dir = h.paths.state_dir.join("agents").join(agent.id.as_str());
+        let mut log =
+            EventLog::open(&dir, agent.id.clone(), MAX_EVENTS_PAGE_BYTES as u64).expect("open log");
+        let request = |id: &PermissionId| EventKind::PermissionRequested {
+            permission: PendingPermission::new(
+                id.clone(),
+                agent.id.clone(),
+                PermissionKind::Command,
+                "synthetic request".to_owned(),
+                serde_json::Value::Null,
+                String::new(),
+            ),
+        };
+        let stale = PermissionId::generate();
+        let pending = PermissionId::generate();
+        log.append(EventKind::TurnStarted).expect("first turn");
+        log.append(request(&stale)).expect("stale request");
+        if byte_budget {
+            for _ in 0..3 {
+                log.append(answer("x".repeat(MAX_EVENTS_PAGE_BYTES / 4), false))
+                    .expect("fill more than the tail budget");
+            }
+        } else {
+            log.append(EventKind::TurnStarted).expect("latest turn");
+        }
+        log.append(request(&pending)).expect("latest request");
+        if byte_budget {
+            log.append(answer("x".repeat(MAX_EVENTS_PAGE_BYTES / 4), false))
+                .expect("rotate log");
+            let rotated = std::fs::read_to_string(dir.join("events.1.jsonl")).expect("rotated log");
+            assert!(rotated.contains(stale.as_str()));
+            assert!(rotated.contains(pending.as_str()));
+        }
+        log.append(EventKind::StateChanged {
+            state: AgentState::WaitingPermission,
+        })
+        .expect("state change");
+        drop(log);
+
+        h.manager
+            .recover_on_startup()
+            .expect("recover synthetic agent");
+        let page = h
+            .manager
+            .events_page(&AgentEventsParams {
+                agent_id: agent.id,
+                since_seq: 0,
+                limit: 100,
+                tail: Some(100),
+            })
+            .expect("tail");
+        let kinds: Vec<_> = page.into_iter().map(|event| event.kind).collect();
+        assert_eq!(
+            resolutions(&kinds),
+            vec![(pending, Resolution::Cancelled)],
+            "byte budget: {byte_budget}"
+        );
+    }
 }
 
 #[tokio::test]
