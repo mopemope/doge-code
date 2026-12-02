@@ -1,0 +1,14 @@
+// Synthetic. The completion and control response follow a full channel's worth of events.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"first"}}
+{"send":{"type":"assistant","message":{"content":["__BURST__"]}}}
+{"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}
+{"capture":"interrupt","path":"/request_id"}
+{"send":{"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":1}}}
+{"send":{"type":"control_response","response":{"request_id":"${interrupt}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"next"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"next"}}
+{"send":{"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":2}}}

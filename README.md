@@ -103,6 +103,12 @@ agents. Providers inherit the daemon's environment, and a daemon started on
 demand inherits the environment of the command that started it; to change the
 environment, restart the daemon.
 
+If Claude exceeds the control-wait event backlog limit during initialization
+or an interrupt, dgc ends the provider session and marks the agent failed
+with `Claude event backlog exceeded the limit`.
+During normal output, dgc pauses reads when the backlog fills and resumes
+them as events are delivered.
+
 When the daemon stops it ends every agent's provider process; after a restart
 those agents show as `stopped` and `dgc resume` continues them from their
 provider session. Permission requests pending at shutdown are lost.
@@ -182,7 +188,9 @@ directory was deleted or moved, archiving one of its worktree workspaces (no
   falls back to one) discards queued messages on success. Each discarded message
   shows in `logs` as `queued message discarded: TEXT`. If the provider rejects
   an interrupt while the turn is still running, pending approvals are cancelled
-  and queued messages are sent when the turn finishes.
+  and queued messages are sent when the turn finishes. After a successful
+  Claude interrupt-and-send, a delayed completion from the interrupted turn
+  cannot end the replacement turn.
 
 ### Sub-agents (MCP)
 

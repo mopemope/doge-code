@@ -1,0 +1,21 @@
+// Synthetic. The test expands eight requests and gates the stdin relay.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"first"}}
+// __REQUESTS__
+// __BEFORE_DENIALS__
+{"expect":{"type":"control_response","response":{"request_id":"${ANY}","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"${ANY}","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"${ANY}","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"${ANY}","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"${ANY}","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"${ANY}","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"${ANY}","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"${ANY}","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}
+{"capture":"interrupt","path":"/request_id"}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"interrupt received"}]}}}
+// __INTERRUPT_RESPONSE__
+{"expect_eof":true}

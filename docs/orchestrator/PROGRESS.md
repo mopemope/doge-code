@@ -23,8 +23,10 @@
 - 検証（Linux、Rust 1.99.0）: 修正前に新規 2 テストがそれぞれ誤受理で失敗。修正後は `bash scripts/verify.sh test rejects_invalid_model` が 3 件成功、`bash scripts/verify.sh rust` が fmt・Clippy・792 テスト成功、`bash scripts/verify.sh guidance` が成功。ローカル検証では実プロバイダと macOS は未実行。
 - 独立レビューで、README に明示モデルがプロファイルより優先されることを明記した。新規 2 テストはモデル検証のエラー文まで照合し、他のパラメーターエラーで通ることを防ぐ。
 - M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。レビュー対応で、中断時に取り消された承認の通知がバッファに残っていても、一覧に再登録されないようにした。
-- 次の開発タスクは Claude 中断後のイベント順序の確認。その後、actor 終了時の保留権限と live エントリの後始末を個別に確認する。
-- Claude 中断の確認では、同じ窓も扱う: Claude の `interrupt()` が保留中の権限を deny した後に制御要求が失敗すると、既にバッファにある `PermissionRequested` が一覧に残りうる（Codex は今回 `permission_is_pending` で解消。Claude は既定値 `true` のまま）。ほかに、ターン開始・スレッド開始・steer の失敗では Codex のエラー文がクライアントと 0600 の `events.jsonl` に残る（`daemon.log` には出ない、保留）。
+- M1 Task 11 の Claude 中断後のイベント順序を修正した。遅れて届く完了が次のターンを終了させず、取り消した権限を再提示しない。イベントチャネルが満杯でも中断応答を処理し、deny から応答待ちまで 20 秒の期限を共有する。
+- PR #192 の CI で判明した Claude 出力の問題に対応した。通常時は reader の待ち行列が満杯になると読み取りを一時停止し、初期化と中断では専用の上限まで読み進める。中断時は最初の権限拒否を書き込む前に読み取りを再開する。中断対象ターンのテキストが中断後に届く M1 Task 14 の指摘は保留中。
+- 次の優先度 1 の開発タスクは、actor 終了時の保留権限と live エントリの後始末を個別に確認すること。
+- Codex のターン開始・スレッド開始・steer の失敗では、エラー文がクライアントと 0600 の `events.jsonl` に残る（`daemon.log` には出ない、保留）。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
 
@@ -32,7 +34,7 @@
 
 | 優先順 | 対象 | 判断と確認方法 |
 |---|---|---|
-| 1 | 中断・復旧（M1 Task 8、11、12） | Codex 中断失敗は対応済み。次に Claude の中断後のイベント順序、続いて actor 終了時の保留権限と live エントリの後始末を個別に確認する。 |
+| 1 | 中断・復旧（M1 Task 8、11、12） | Codex 中断失敗と Claude 中断後のイベント順序は対応済み。次に actor 終了時の保留権限と live エントリの後始末を個別に確認する。 |
 | 2 | 並行操作（M1 Task 13、M5 Task 2、M6 Task 2） | workspace archive と resume の競合、schedule の tick/run/remove の競合を対象に、永続状態と実行中エージェントの整合性を検査する。MCP の並行待機に上限を設けるかは、必要な接続数とキャンセル時の解放を確認して決める。 |
 | 3 | 診断・開発時の検査（M0、M1 Task 14） | 長い `DGC_STATE_ROOT` の診断、版の直書き、Clippy の検査対象が空になるテストは個別に扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
@@ -142,6 +144,8 @@
 
 - 2026-11-27 (M6 計画): ユーザー決定。MCP に出すのはサブエージェントの操作だけ（権限応答、スクリプト、スケジュール、プロジェクト、ワークスペースは出さない）。子のモードは親より緩くしない（自動承認系は親が自動承認のときだけ）。MCP は `--mcp` かプロファイルの `mcp = true` で明示したエージェントだけに付ける。子は親と同じワークスペースで動く。
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-02（M1 Task 11 の保留指摘への裁定、PR #192 の CI 失敗とレビューを受けて更新）: Claude の中断成功時は、アイドル判定と制御応答の両経路で未発行の完了・権限通知を失効させる。発行との順序は共有状態のロックで確定する。actor が受け取った権限通知は既存の保留マップと照合する。中断全体に 20 秒の共通期限を設け、制御エラーは固定文面で返す。通常時は reader の待ち行列が `EVENT_BACKLOG_LIMIT`（1,024 件）に達すると、actor がイベントを受け取るまで次の行を読まない。初期化と中断では期限内かつ `CONTROL_WAIT_BACKLOG_LIMIT`（2,048 件）まで読み進める。中断は最初の権限拒否前に読み取りを再開し、通常時に 1 行で上限をまたいだ分も含めて保留件数を数える。応答処理後は通常の制御に戻る。制御待ちの上限を超えた場合はプロセスグループを終了し、受理済みのイベントを受信順に送ってから固定診断付きの `Exited` を 1 件発行する。
 
 - 2026-12-02（M1 Task 12 の保留指摘への裁定）: Codex の中断中に対象ターンの `turn/completed` が届き、その後に `-32600` 以外のエラーが返った場合は、通常の完了イベントを届けて中断を成功として扱う。完了が未着なら中断中の抑制を解除し、プロバイダのエラーコードを本文抜きで返す。actor は回答済みの承認を `cancelled` として取り消し、固定の `interrupt_failed` を記録する。キューは保持し、ターン完了時に次の入力を送る。後続の承認は通常どおり提示する。成功応答と `-32600` には従来の中断処理を適用する。
 
@@ -777,6 +781,26 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 PR #192 の CI 修正へのレビュー対応（Linux、Rust 1.99.0）
+  - 終了処理を外すと上限超過後の `kill(pid, 0)` が `0` になりテストが失敗。終了処理を復元すると、`Exited` とチャネル閉鎖の後に `ESRCH` を確認できた。上限を `>=` で比較した負例ではちょうど 2,048 件のケースが失敗し、`>` で成功。最初の権限拒否を満杯の stdout に連動させたテストは、待ち手の登録を前に移すと成功した。
+  - fake-provider のビルド、`cargo test --locked -p dgc-daemon --test claude_adapter --test agent_manager --test server`（121 件）、`cargo test --locked -p dgc-cli --test tui_backend`（162 件）、`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 805 件）が成功。大量出力、上限超過、上限ちょうど、満杯時の中断、満杯時の権限拒否は各 20 回成功。
+  - `bash scripts/verify.sh guidance` が成功。macOS 上での実行、macOS の型検査（対象ターゲット未導入）、実プロバイダ確認は未実施。
+
+- 2026-12-02 PR #192 の CI 失敗対応（Linux、Rust 1.99.0）
+  - Linux CI では通常の大量出力で `backend_history_pages_until_done` がエージェントの異常終了を検出した。macOS CI では従来の上限テストの `killpg(pgid, 0)` が `EPERM` を返した。上限テストは制御応答待ちに上限を超えさせ、子プロセスの終了処理後に発行される固定診断付きの `Exited` とチャネル閉鎖を確認する。
+  - `bash scripts/verify.sh test claude_output_flood_applies_backpressure_without_failing` は `0bec9d7` で固定の上限超過診断付きの `Exited` を受けて失敗した。修正後は大量出力・制御待ち上限・満杯時の中断が成功し、大量出力と制御待ち上限はそれぞれ分離実行で 20 回成功。
+  - fake-provider のビルド、`cargo test --locked -p dgc-daemon --test claude_adapter --test agent_manager --test server`（119 件）、`cargo test --locked -p dgc-cli --test tui_backend`（元の履歴テストを含む 162 件）、`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 803 件）、`bash scripts/verify.sh guidance` が成功。macOS 実行と実プロバイダ確認は未実施。固定ツールチェーンに `aarch64-apple-darwin` がなく、同ターゲットの型検査も未実施。
+
+- 2026-12-02 Claude 中断順序のレビュー対応（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test claude_event_backlog_overflow_drains_then_exits_once` は、上限の比較を `>=` から `>` に変えた負例では fake のプロセスグループが終了せず失敗し、復元後は成功。固定診断付きの `Exited` 1 件、出力順、チャネル閉鎖を確認した。分離実行でも 20 回連続で成功した。
+  - `cargo check --locked -p dgc-daemon` は中断期限を manager の上限と同値にした負例でコンパイルエラーになり、20 秒に戻すと成功。fake-provider のビルド、`cargo fmt --all`、`cargo test --locked -p dgc-daemon --test claude_adapter --test agent_manager --test server`（118 件）が成功。
+  - `bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 802 件）と `bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。実プロバイダと macOS は未実行。
+
+- 2026-12-02 M1 Task 11 の Claude 中断順序修正（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test claude_interrupt` は修正前に既存 4 件成功・新規 4 件失敗、修正後に 8 件成功。(b) の共通 actor 経路は #191 の `codex_interrupt_error_with_pending_approval_resolves_it`（1 件成功）、Claude 側は `claude_interrupt_drops_buffered_cancelled_permission` で確認した。
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider`、`cargo test --locked -p dgc-daemon --test claude_adapter --test agent_manager --test server`（117 件）、`cargo fmt --all` が成功。
+  - `bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 801 件）と `bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。実プロバイダと macOS は未実行。実機の `result1` と `init2` の順序確認は保留。
 
 - 2026-12-02 Codex 中断失敗のレビュー対応（Linux、Rust 1.99.0）
   - `bash scripts/verify.sh test codex_interrupt` は修正前に 7 件成功、バッファ内の取消済み承認のテストが失敗。修正後は 8 件成功。完了通知が `{}` と `-32600` に先行する順序も検証した。
@@ -1442,8 +1466,9 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 8: minor (deferred): biased select can starve commands under a flooding provider (fairness cap suggested); drain loop has no yield/bound (use len snapshot); no test for Exited during drain; caller gets timeout error before stored state flips (≤5s)
 - Task 9: minor (deferred): Codex command deny never recorded — Deny mapping on commands unexercised (ruling: cancel when decline not offered)
 - Task 10: minor (deferred): tests hard-code sorted-key output (preserve_order unification risk); uncaptured ${name} in expect matches literally (should exit 2); capture line extra keys ignored; stdin read error treated as EOF; lossy UTF-8 on input
-- Task 11: minor (deferred): deny sent before interrupt success known (manager leaves pending on interrupt Protocol error); interrupt internal bound can exceed manager 30s with many pending permissions; full event channel blocks control_response; plan's verify.sh filter name
-- Task 11: minor (deferred, consider re-grade at final review): idle-skip in interrupt() races reader delivery — TurnCompleted can arrive after interrupt returns (contract breach, sub-µs window, affects Steer→interrupt_and_send); init-reset relies on unrecorded "result1 before init2" ordering
+- Task 11: minor (deferred): deny sent before interrupt success known (manager leaves pending on interrupt Protocol error)（2026-12-02 解消、#191）; interrupt internal bound can exceed manager 30s with many pending permissions（2026-12-02 解消）; full event channel blocks control_response（2026-12-02 解消）; plan's verify.sh filter name
+- Task 11: minor (deferred, consider re-grade at final review): idle-skip in interrupt() races reader delivery — TurnCompleted can arrive after interrupt returns (contract breach, sub-µs window, affects Steer→interrupt_and_send)（2026-12-02 解消）; init-reset relies on unrecorded "result1 before init2" ordering
+- Task 11（#191 レビュー） Claude は中断失敗後にバッファに残った取消済み権限を再提示する（2026-12-02 解消）。
 - Task 12: minor (deferred, consider re-grade at final review): interrupt failing with non-32600 error leaves agent Running (TurnCompleted already dropped)（2026-12-02 解消）; untested race paths (interrupt completed-then-32600（2026-12-02 合成テスト追加）, usage correlation by turn id) — testable with fake; chunked message with empty remainder emits no final:true; deltas/approvals without turnId stored under "" never cleared; duplicated process-session plumbing between claude.rs and codex.rs (codex.rs 1187 lines); timing-dependent quiet-period drains in tests
 - Task 12: minor (deferred): steer fallback logs only debug (could hide a malformed steer); per-turn usage correlation untested
 - Task 13: minor (deferred): lagged next_seq imprecise for live-only subscriptions; concurrent resume can leave an agent running in an archived workspace; --version probe buffers unbounded stdout and kills only direct child (reuse process-group kill); missing tests (unsubscribe stops delivery, all-agents subscription, follow exit 1 on Failed / WaitingPermission continues); resolve.rs ETXTBSY flake risk; idle subscription connections accumulate after lag
@@ -1451,7 +1476,7 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 14: minor (deferred): long DGC_STATE_ROOT → opaque SUN_LEN error (under() has no length check); `logs | head` panics on broken pipe; Claude final assistant_text after interrupt recorded after state idle; no TurnStarted event emitted though README lists it (M2 Task 1 で解消); idle sends print `user (queue)`; empty <repo>-<id> dir left after workspace archive; run --follow exit code not captured in acceptance
 - Task 14: minor (deferred): README lists `turn started` (never emitted; M2 Task 1 で emit するようになった) and omits `assistant (partial)` line; README socket fallback wording; systemd example lacks cgroup-stop note; C/D evidence summary-only, no-TCP check covers daemon pid only
 - Task 14: minor (deferred): README "does not log prompt text" true for daemon.log but events.jsonl stores prompts too — wording should say so
-- Final: minor (deferred): startup error loses stderr tail end when >4 KiB; restart loses pending permissions without permission_resolved{cancelled}; Claude AllowForSession recorded as allow_for_session but sent as allow; daemon stop STOP_WAIT 5s < shutdown ~7.5s; Shared::logs never evicts (M2 Task 1 で解消); Task 11 idle-skip race; Task 12 non-32600 interrupt failure leaves Running（2026-12-02 解消）; start failure drops initial prompt（M4 Task 1 で解消）
+- Final: minor (deferred): startup error loses stderr tail end when >4 KiB; restart loses pending permissions without permission_resolved{cancelled}; Claude AllowForSession recorded as allow_for_session but sent as allow; daemon stop STOP_WAIT 5s < shutdown ~7.5s; Shared::logs never evicts (M2 Task 1 で解消); Task 11 idle-skip race（2026-12-02 解消）; Task 12 non-32600 interrupt failure leaves Running（2026-12-02 解消）; start failure drops initial prompt（M4 Task 1 で解消）
 - Final: minor (deferred): create_workspace rollback uses branch -d (fresh branch can be left behind with --base other); structural test only matches os("--force")/os("-D") form; second archive check after agents archived can refuse (no loss); discard_queue save failure only warns; ToolCall.name / usage unbounded at source; pre-fix oversized legacy events end logs with an error; gitignored files removed by non-force archive (documented)
 
 ### コントローラの判断（Ruling）

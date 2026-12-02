@@ -1,0 +1,12 @@
+// Synthetic. A normal turn fills both buffers and then sends more output.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"first"}}
+{"send":{"type":"assistant","message":{"content":["__BURST__"]}}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"after burst"}]}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":1}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"next"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"next"}}
+{"send":{"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":2}}}
