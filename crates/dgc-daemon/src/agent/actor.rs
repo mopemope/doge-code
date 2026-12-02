@@ -508,7 +508,17 @@ impl Actor {
     /// the main loop.
     async fn interrupt_session(&mut self) -> Result<(), AgentError> {
         let interrupted = bounded(self.timeouts.call, "interrupt", self.session.interrupt()).await;
-        self.note(interrupted).map_err(provider)?;
+        if let Err(err) = self.note(interrupted) {
+            self.cancel_pending();
+            self.shared.emit_or_warn(
+                &self.agent.id,
+                EventKind::Error {
+                    message: "interrupt_failed".to_owned(),
+                },
+            );
+            self.set_state(AgentState::Running);
+            return Err(provider(err));
+        }
         loop {
             match self.session.events().try_recv() {
                 Ok(ProviderEvent::TurnCompleted { usage }) => self
@@ -597,7 +607,9 @@ impl Actor {
                 summary,
                 raw,
             } => {
-                self.request_permission(provider_request_id, kind, summary, raw);
+                if self.session.permission_is_pending(&provider_request_id) {
+                    self.request_permission(provider_request_id, kind, summary, raw);
+                }
                 Flow::Continue
             }
             ProviderEvent::TurnCompleted { usage } => self.turn_completed(usage).await,

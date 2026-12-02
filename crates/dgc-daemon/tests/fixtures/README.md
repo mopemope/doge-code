@@ -365,6 +365,15 @@ dgc → `{"method":"turn/interrupt","id":4,"params":{"threadId":"..","turnId":".
 中断時に流れていた agentMessage には `item/completed` が**来ない**（delta も止まる）。
 アクティブなターンが無いときは `{"error":{"code":-32600,"message":"no active turn to interrupt"},"id":4}`。
 
+`turn/interrupt` 前後のイベント順序は、Codex CLI 0.172.0 の wire 記録から組み立てた
+次の合成シナリオで確認する。エラーの再現には `-32603` を使う。
+
+- `codex/scenarios/interrupt_error_after_turn_completed.jsonl` はエラー応答より先に完了通知が届く順序を再現する。
+- `codex/scenarios/interrupt_error_while_turn_running.jsonl` はエラー応答が先に届く順序を再現し、steer を合図に完了を通知する。
+- `codex/scenarios/interrupt_error_with_pending_approval.jsonl` は中断 RPC の前に承認の `cancel` を 1 回受信することを確認する。完了通知は中断後の steer まで待つ。
+- `codex/scenarios/interrupt_error_with_buffered_approval.jsonl` は actor が中断処理中に受け取った承認が、取り消された後に一覧へ出ないことを確認する。中断エラー後の新規承認は通常どおり提示される。
+- `codex/scenarios/interrupt_replies_after_turn_completed.jsonl` は完了通知が `{}` と `-32600` の応答に先行する順序を再現する。中断したターンの完了は記録せず、次のターンは実際の完了まで続く。
+
 ### Steer
 
 dgc → `{"method":"turn/steer","id":4,"params":{"threadId":"..","expectedTurnId":"<現ターン id>","input":[{"type":"text","text":".."}]}}`

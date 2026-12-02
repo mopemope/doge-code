@@ -48,6 +48,12 @@
 //!     error -32600 "no active turn" when the turn ended first), that turn's
 //!     `turn/completed`, notifications and approvals are dropped (approvals
 //!     answered as above) — by turn id, so other turns are unaffected.
+//!     For other errors, a completion received during the call is delivered
+//!     before returning success. If the turn is still running, its events
+//!     resume and the interrupt returns the error code.
+//!     A process exit or RPC timeout with a held completion also publishes
+//!     that completion and returns `Ok`. An unexpected process exit still
+//!     emits `Exited` once.
 //!   - `shutdown` answers pending MCP elicitations with `cancel` before
 //!     closing stdin.
 //! - Event mapping (server → [`ProviderEvent`]):
@@ -447,6 +453,12 @@ struct Message {
     chunked: bool,
 }
 
+struct Interrupt {
+    turn_id: String,
+    /// Terminal events received before the interrupt result was known.
+    completion: Option<Vec<ProviderEvent>>,
+}
+
 #[derive(Default)]
 struct State {
     /// dgc's requests awaiting a response.
@@ -455,7 +467,7 @@ struct State {
     current_turn: Option<String>,
     rate_limit_emitted: bool,
     /// The turn an `interrupt` call is stopping.
-    interrupting: Option<String>,
+    interrupting: Option<Interrupt>,
     /// Interrupted turns whose `turn/completed` has not arrived; their
     /// notifications are dropped.
     suppressed: HashSet<String>,
@@ -491,7 +503,11 @@ impl State {
     }
 
     fn ignores_turn(&self, turn_id: &str) -> bool {
-        self.suppressed.contains(turn_id) || self.interrupting.as_deref() == Some(turn_id)
+        self.suppressed.contains(turn_id)
+            || self
+                .interrupting
+                .as_ref()
+                .is_some_and(|interrupt| interrupt.turn_id == turn_id)
     }
 
     /// Emit the uncompleted messages selected by `flush` as non-final text.
@@ -579,6 +595,7 @@ struct CodexSession {
     shared: Arc<Shared>,
     process: Arc<Mutex<ChildProcess>>,
     events: mpsc::Receiver<ProviderEvent>,
+    event_sender: mpsc::WeakSender<ProviderEvent>,
     reader: Option<JoinHandle<()>>,
     shutting_down: Arc<AtomicBool>,
     next_id: u64,
@@ -599,6 +616,7 @@ impl CodexSession {
         let process = Arc::new(Mutex::new(process));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let (tx, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let event_sender = tx.downgrade();
         let reader = tokio::spawn(read_loop(Reader {
             shared: Arc::clone(&shared),
             process: Arc::clone(&process),
@@ -611,6 +629,7 @@ impl CodexSession {
             shared,
             process,
             events,
+            event_sender,
             reader: Some(reader),
             shutting_down,
             next_id: 0,
@@ -778,7 +797,10 @@ impl ProviderSession for CodexSession {
                     debug!("codex interrupt skipped: no turn running");
                     return Ok(());
                 };
-                state.interrupting = Some(turn_id.clone());
+                state.interrupting = Some(Interrupt {
+                    turn_id: turn_id.clone(),
+                    completion: None,
+                });
                 let ids: Vec<String> = state
                     .approvals
                     .iter()
@@ -791,6 +813,9 @@ impl ProviderSession for CodexSession {
                     .collect();
                 (turn_id, outstanding)
             };
+            // Retain a sender for this call so an already-read completion
+            // can still be delivered if writing or waiting for the RPC fails.
+            let event_sender = self.event_sender.upgrade();
             let result = async {
                 // Outstanding requests are cancelled; answer them so the
                 // server does not wait on them.
@@ -809,13 +834,41 @@ impl ProviderSession for CodexSession {
                         debug!(code = err.code, "codex turn ended before the interrupt");
                         Ok(())
                     }
-                    Err(err) => Err(rpc_failed("turn/interrupt", err)),
+                    Err(err) => Err(ProviderError::Protocol(format!(
+                        "turn/interrupt request failed ({})",
+                        err.code
+                    ))),
                 }
             }
             .await;
-            self.shared.state().interrupting = None;
+            let interrupt = self.shared.state().interrupting.take();
+            if result.is_err()
+                && let Some(completed) = interrupt.and_then(|interrupt| interrupt.completion)
+                && let Some(sender) = event_sender
+            {
+                return timeout(WRITE_TIMEOUT, async {
+                    for event in completed {
+                        sender
+                            .send(event)
+                            .await
+                            .map_err(|_| ProviderError::Exited)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap_or(Err(ProviderError::TimedOut("interrupt")));
+            }
             result
         })
+    }
+
+    fn permission_is_pending(&self, provider_request_id: &str) -> bool {
+        // Interrupt removes cancelled approvals from this map even when the
+        // reader has already queued the corresponding permission event.
+        self.shared
+            .state()
+            .approvals
+            .contains_key(provider_request_id)
     }
 
     fn respond_permission<'a>(
@@ -1025,7 +1078,7 @@ fn response(state: &mut State, message: &Value) -> Handled {
         debug!(id, "codex response without a waiter");
         return Handled::default();
     };
-    let reply = match message.get("error") {
+    let mut reply = match message.get("error") {
         Some(error) => Err(RpcError {
             code: error["code"].as_i64().unwrap_or(0),
             message: error["message"].as_str().unwrap_or("no detail").to_owned(),
@@ -1046,19 +1099,28 @@ fn response(state: &mut State, message: &Value) -> Handled {
                 state.start_turn(turn_id);
             }
         }
-        (Rpc::TurnInterrupt { turn_id }, reply)
-            if reply
+        (Rpc::TurnInterrupt { turn_id }, result) => {
+            if result
                 .as_ref()
                 .err()
-                .is_none_or(|err| err.code == wire::INVALID_REQUEST) =>
-        {
-            // From here on the turn is over for the manager. If its
-            // turn/completed has not come yet, it will be dropped.
-            if state.current_turn.as_deref() == Some(turn_id.as_str()) {
-                state.suppressed.insert(turn_id.clone());
+                .is_none_or(|err| err.code == wire::INVALID_REQUEST)
+            {
+                // A later completion of this turn will be dropped.
+                if state.current_turn.as_deref() == Some(turn_id.as_str()) {
+                    state.suppressed.insert(turn_id.clone());
+                }
+                events = state.end_turn(turn_id);
+                debug!(turn_id = %turn_id, "codex turn interrupted");
+            } else if let Some(completed) = state
+                .interrupting
+                .take()
+                .and_then(|interrupt| interrupt.completion)
+            {
+                // Publish before waking the waiter. If the turn has not
+                // completed, clearing interrupting lets the next line through.
+                events = completed;
+                reply = Ok(Value::Null);
             }
-            events = state.end_turn(turn_id);
-            debug!(turn_id = %turn_id, "codex turn interrupted");
         }
         _ => {}
     }
@@ -1271,8 +1333,7 @@ fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
         debug!("codex turn/completed without a turn id");
         return Vec::new();
     };
-    let ignored = state.ignores_turn(turn_id);
-    state.suppressed.remove(turn_id);
+    let suppressed = state.suppressed.remove(turn_id);
     let mut events = state.end_turn(turn_id);
     let usage = match state.usage.take() {
         Some((id, usage)) if id == turn_id => Some(usage),
@@ -1288,10 +1349,11 @@ fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
             None
         }
     };
-    if ignored {
+    if suppressed {
         debug!(turn_id, "dropped turn/completed of interrupted codex turn");
         return events;
     }
+    let completion_start = events.len();
     if turn["status"] == "failed" {
         let message = error
             .or_else(|| turn["error"]["message"].as_str().map(truncate_summary))
@@ -1299,6 +1361,13 @@ fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
         events.push(ProviderEvent::Event(EventKind::Error { message }));
     }
     events.push(ProviderEvent::TurnCompleted { usage });
+    if let Some(interrupt) = &mut state.interrupting
+        && interrupt.turn_id == turn_id
+    {
+        interrupt
+            .completion
+            .get_or_insert(events.split_off(completion_start));
+    }
     events
 }
 

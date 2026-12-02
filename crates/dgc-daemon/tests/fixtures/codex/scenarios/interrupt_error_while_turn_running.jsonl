@@ -1,0 +1,24 @@
+// SYNTHETIC: shaped from ../interrupt.jsonl, ../steer.jsonl and ../simple_turn.jsonl.
+// A steer gates completion until the test has observed the error and queued a message.
+{"expect_args":["app-server"]}
+{"expect":{"method":"initialize","id":"${ANY}","params":{"clientInfo":{"name":"dgc"}}}}
+{"capture":"init","path":"/id"}
+{"send":{"id":"${init}","result":{"userAgent":"dgc/0.172.0","codexHome":"/home/USER/.codex","platformFamily":"unix","platformOs":"linux"}}}
+{"expect":{"method":"initialized"}}
+{"expect":{"method":"thread/start","id":"${ANY}","params":{"approvalPolicy":"on-request","sandbox":"workspace-write","model":"gpt-6-luna"}}}
+{"capture":"thread","path":"/id"}
+{"send":{"id":"${thread}","result":{"thread":{"id":"synthetic-thread"}}}}
+{"expect":{"method":"turn/start","id":"${ANY}","params":{"threadId":"synthetic-thread","input":[{"type":"text","text":"Reply with exactly the word: pong"}]}}}
+{"capture":"first","path":"/id"}
+{"send":{"id":"${first}","result":{"turn":{"id":"synthetic-turn-1","items":[],"status":"inProgress","error":null}}}}
+{"expect":{"method":"turn/interrupt","id":"${ANY}","params":{"threadId":"synthetic-thread","turnId":"synthetic-turn-1"}}}
+{"capture":"interrupt","path":"/id"}
+{"send":{"id":"${interrupt}","error":{"code":-32603,"message":"synthetic private interrupt detail"}}}
+{"expect":{"method":"turn/steer","id":"${ANY}","params":{"threadId":"synthetic-thread","expectedTurnId":"synthetic-turn-1","input":[{"type":"text","text":"Continue the current turn"}]}}}
+{"capture":"steer","path":"/id"}
+{"send":{"id":"${steer}","result":{"turnId":"synthetic-turn-1"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"synthetic-thread","turn":{"id":"synthetic-turn-1","items":[],"status":"completed","error":null}}}}
+{"expect":{"method":"turn/start","id":"${ANY}","params":{"threadId":"synthetic-thread","input":[{"type":"text","text":"Reply with exactly the word: ready"}]}}}
+{"capture":"second","path":"/id"}
+{"send":{"id":"${second}","result":{"turn":{"id":"synthetic-turn-2","items":[],"status":"inProgress","error":null}}}}
+{"send":{"method":"turn/completed","params":{"threadId":"synthetic-thread","turn":{"id":"synthetic-turn-2","items":[],"status":"completed","error":null}}}}

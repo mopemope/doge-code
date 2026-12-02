@@ -179,8 +179,10 @@ directory was deleted or moved, archiving one of its worktree workspaces (no
   `sent` (the agent was idle), `queued` (sent when the turn ends), `steered`,
   or `interrupted_and_sent` (also used when a provider cannot steer). An
   interrupt (`dgc interrupt`, `send --behavior interrupt`, or a steer that
-  falls back to one) discards the queued messages instead of sending them
-  later; each shows in `logs` as `queued message discarded: TEXT`.
+  falls back to one) discards queued messages on success. Each discarded message
+  shows in `logs` as `queued message discarded: TEXT`. If the provider rejects
+  an interrupt while the turn is still running, pending approvals are cancelled
+  and queued messages are sent when the turn finishes.
 
 ### Sub-agents (MCP)
 
