@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Write, pipe};
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -136,6 +136,32 @@ fn script_trust_shows_commands_and_requires_yes_without_tty() {
     );
     assert_success(&env.run(&["trust", "--yes"]));
     assert_eq!(parse_json(&env.run(&["ls", "--json"]))["trust"], "trusted");
+}
+
+#[test]
+fn script_trust_fails_if_stdout_closes_before_trust_rpc() {
+    let env = ScriptEnv::new(COMMAND);
+    for close_stderr in [false, true] {
+        let (reader, writer) = pipe().expect("stdout pipe");
+        drop(reader);
+        let mut command = env.command(&["trust", "--yes"]);
+        command.stdout(writer);
+        if close_stderr {
+            let (reader, writer) = pipe().expect("stderr pipe");
+            drop(reader);
+            command.stderr(writer);
+        }
+        let output = command.output().expect("run dgc script trust");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        if !close_stderr {
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                "error: stdout pipe closed. Script trust was not recorded.\n"
+            );
+        }
+        let error = failure(&env.run(&["start", "hello"]));
+        assert!(error.contains("script_untrusted"), "{error}");
+    }
 }
 
 #[tokio::test]

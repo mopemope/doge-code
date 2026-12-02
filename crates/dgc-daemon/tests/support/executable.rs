@@ -5,9 +5,11 @@ use std::process::Command;
 
 /// Write a shell fixture without opening a writable FD in the test process.
 pub fn write_script(path: &Path, contents: &str, mode: u32) {
+    // Keep this copy in sync with crates/dgc-cli/tests/common/executable.rs.
     // A concurrent fork can keep a writable FD alive until exec even if the
-    // parent closes it and the FD is close-on-exec. Only the writer subprocess
-    // opens this file, and it has exited by the time any test executes it.
+    // parent closes it and the FD is close-on-exec. Executing the file while
+    // that FD is open can fail with ETXTBSY. Only the writer subprocess opens
+    // this file for writing, and it exits before any test executes it.
     let status = Command::new("/bin/sh")
         .args([
             "-c",

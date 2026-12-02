@@ -965,6 +965,22 @@ fn handoff_dry_run_prints_prompt() {
 }
 
 #[test]
+fn handoff_dry_run_exits_quietly_when_stdout_pipe_is_closed() {
+    let a = AgentEnv::new("claude_turn", Some("codex_untrusted")).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["--follow", "Say pong"]));
+    let (reader, writer) = pipe().expect("stdout pipe");
+    drop(reader);
+    let output = a
+        .env
+        .command(&["handoff", &id, "--dry-run"])
+        .stdout(writer)
+        .output()
+        .expect("run dgc handoff");
+    assert_success(&output);
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+}
+
+#[test]
 fn follow_prints_handoff_suggestion_on_rate_limit() {
     let a = AgentEnv::new(
         "../../../../dgc-daemon/tests/fixtures/claude/scenarios/rate_limited_429",

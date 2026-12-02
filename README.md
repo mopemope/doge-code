@@ -81,7 +81,12 @@ interactive terminal output. The CLI starts the daemon on demand, so you rarely
 need the daemon commands.
 
 If a pipe reader closes stdout early, for example with `dgc logs ID | head`,
-the CLI stops writing and exits quietly with status 0 in both output formats.
+the CLI exits quietly with status 0 when its next write detects the closed pipe.
+This applies to text and JSON. A `--follow` stream keeps waiting until it has
+output to write. If that write detects the closed pipe, the exit status is 0
+even if the agent failed. The exit code conveys no agent status in that case.
+If `dgc script trust` detects a closed pipe while writing the preview, it exits
+with status 1 without recording trust.
 
 ## Daemon
 
@@ -175,7 +180,8 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   enables it on every `dgc run` launch using that profile, with no per-launch
   opt-out.
   `--follow` then prints its events until it is idle, stopped, failed or
-  archived; the exit status is 0 only when it ended idle.
+  archived. When the final state is reported, the exit status is 0 for idle
+  and 1 for the other states.
 - Model names accept up to 256 UTF-8 bytes and cannot begin with `-`.
   Agent creation, schedule creation and handoff previews check the explicitly
   supplied model, or the profile’s model when no model is supplied.
@@ -241,6 +247,10 @@ event pages, limited to 16 KiB at a UTF-8 character boundary.
 A tool failure returns `isError: true` and a JSON object in `content[0].text`
 with a `kind` field and, for two kinds, an integer `code` field. For example,
 `{"kind":"daemon_rpc","code":-32602}` reports invalid daemon parameters.
+When `DGC_STATE_ROOT` makes the socket path too long, the `daemon_paths` error
+also includes a `message` with the variable name, the socket path length, and
+the limit in bytes. The message omits the path itself. Other `daemon_paths`
+errors include only `kind`.
 
 | `kind` | Meaning |
 |---|---|

@@ -25,8 +25,8 @@
 - M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。レビュー対応で、中断時に取り消された承認の通知がバッファに残っていても、一覧に再登録されないようにした。
 - M1 Task 11 の Claude 中断後のイベント順序を修正した。遅れて届く完了が次のターンを終了させず、取り消した権限を再提示しない。イベントチャネルが満杯でも中断応答を処理し、deny から応答待ちまで 20 秒の期限を共有する。
 - PR #192 の CI で判明した Claude 出力の問題に対応した。通常時は reader の待ち行列が満杯になると読み取りを一時停止し、初期化と中断では専用の上限まで読み進める。中断時は最初の権限拒否を書き込む前に読み取りを再開する。中断対象ターンのテキストが中断後に届く M1 Task 14 の指摘は保留中。
-- 優先度 1 の actor 終了・再起動時の後始末、優先度 2 の並行操作、優先度 3 の診断・開発時の検査を修正した。M1 Task 14 の中断後の Claude テキストと idle 送信時の `user (queue)` 表示は保留中。worktree の親ディレクトリは意図して保持する。
-- Codex のターン開始・スレッド開始・steer の失敗では、エラー文がクライアントと 0600 の `events.jsonl` に残る（`daemon.log` には出ない、保留）。
+- 優先度 1 の actor 終了・再起動時の後始末、優先度 2 の並行操作、優先度 3 の診断・開発時の検査はレビュー対応まで完了。
+- 次はフェーズ A の保留項目を扱う。M1 Task 14 の Claude 中断対象ターンのテキスト順序、`init-reset` で想定する `result1` → `init2` 順序の実記録、Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文、idle 送信時の `user (queue)` 表示、実プロバイダーでの確認が残る。その後、フェーズ B の方式を決める。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
 
@@ -36,9 +36,10 @@
 |---|---|---|
 | 1 | 中断・復旧（M1 Task 8、11、12） | Codex 中断失敗、Claude 中断後のイベント順序、actor 終了時と再起動時の保留権限および live エントリの後始末は対応済み。 |
 | 2 | 並行操作（M1 Task 13、M5 Task 2、M6 Task 2） | 対応済み。workspace archive とエージェント起動を排他し、tick/run/remove の直列化をテストで確認した。保存失敗後も schedule get/list はメモリを参照する。MCP の同時ツール呼び出し上限は 16 件。 |
-| 3 | 診断・開発時の検査（M0、M1 Task 14、プロバイダー検出テスト） | 対応済み。長い `DGC_STATE_ROOT` の診断、閉じた stdout、バージョンテスト、Clippy の検査、実行ファイルを生成するテストの競合を修正した。 |
+| 3 | 診断・開発時の検査（M0、M1 Task 14、プロバイダー検出テスト） | レビュー対応まで完了。長い `DGC_STATE_ROOT` の診断、閉じた stdout と `script trust` の終了コード、バージョンテスト、Clippy の検査、実行ファイルを生成するテストの競合を修正した。 |
+| 次の作業 | フェーズ A の保留項目 | M1 Task 14 の Claude 中断対象ターンのテキスト順序、Codex の `rpc_failed` のエラー文、idle 送信時の `user (queue)` 表示を扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
-| 実機確認待ち | M1/M6 のプロバイダ依存の挙動 | Codex resume 後のターン、必須 MCP の起動失敗は次回の実機確認候補。M6 の正常系の実機記録と失敗時の合成テストは下の検証記録を参照。 |
+| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Claude の `init-reset` の順序を記録する。Codex resume 後のターン、`decline` が提示される承認種別、必須 MCP の起動失敗も確認候補。M6 の正常系の実機記録と失敗時の合成テストは下の検証記録を参照。 |
 
 ### フェーズ B の設計準備
 
@@ -144,11 +145,11 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
-- 2026-12-02（優先度 3 の診断・開発時の検査）
-  - `DGC_STATE_ROOT` の相対パスは MCP 添付と同じ `std::path::absolute` で解決し、ソケットの絶対パスをバイト数で検査する。100 バイトを超える場合は接続や起動の前に設定名と上限を返す。MCP ツールのエラーは設定名と長さを伝え、パス文字列を含めない。
-  - CLI の stdout 書き込みで `BrokenPipe` を受けたら、読み手が出力を打ち切ったとみなし、追加の診断を出さず終了コード 0 とする。テキストと JSON に適用する。SIGPIPE の設定を変えないので、デーモン・MCP・TUI の I/O は従来のエラー処理を通る。
+- 2026-12-02（優先度 3 の診断・開発時の検査、レビュー対応後）
+  - `DGC_STATE_ROOT` の相対パスは MCP 添付と同じ `std::path::absolute` で解決し、ソケットの絶対パスをバイト数で検査する。100 バイトを超える場合は接続や起動の前に設定名と上限を返す。MCP ツールの `daemon_paths` は `StateRootSocketPathTooLong` の場合だけ、設定名とパスの長さ・上限を `message` で伝える。パス文字列は含めない。その他のパス解決失敗では `kind` だけを返す。
+  - CLI の stdout 書き込みで `BrokenPipe` を受けたら、通常は追加の診断を出さず終了コード 0 とする。テキストと JSON に適用する。`--follow` は次の書き込みで切断を検出し、その終了コードはエージェントの成否を表さない。`script trust` のプレビュー中に切断した場合は、信頼を記録せず終了コード 1 を返す。stderr への診断は書き込みに失敗しても終了コードに影響しない。デーモン・MCP・TUI は既存の SIGPIPE 設定と I/O エラー処理を使う。
   - `--version` の不安定テストで `ETXTBSY` を再現した。別の子プロセスがテストの書き込み FD を fork で継承できるため、シェルのフィクスチャは書き込み専用の子プロセスで生成し、その終了を待ってから実行可能にする。デーモンは既存のプロバイダー実行ファイルを読み取り・実行するため、この競合の修正はフィクスチャの生成に限る。
-  - workspace archive 後は、同じプロジェクトの worktree が共有する親ディレクトリを保持する。作成は親を準備してから `git worktree add` を呼ぶ。同じマネージャー内の create と archive は `write_lock` で直列化されるが、このロックを共有しない作成が同じ親を使う場合、親を準備してからチェックアウトを作るまでの間に親を削除すると競合する。
+  - workspace archive 後は、同じプロジェクトの worktree が共有する空の親を保持する。削除する利点は小さく、残しておけば外部の `git worktree add` などがモード 0700 以外で親を作り直す機会を避けられる。デーモンごとにマネージャーは 1 つで、`InstanceLock` により状態ディレクトリを同時に使うデーモンも 1 つに限られる。親はストアごとのプロジェクト ID を含む名前で分かれる。create と archive は `write_lock` で直列化されるため、将来削除が必要になれば、同じロックの下で空の親に `fs::remove_dir` を使え、dgc 内の作成とは競合しない。
 
 - 2026-12-02（優先度 2 の並行操作、レビュー対応後）: ロックの取得順はスケジュール実行、対象ワークスペースのエージェント起動、スクリプト開始。workspace archive は同じワークスペースの進行中の起動を待ってからエージェントを一覧し、ワークスペースの保存までその起動を排他する。保存後の create、resume、handoff は `INVALID_STATE`（`workspace_archived`）を返す。スケジュール起動とアーカイブの排他はディスパッチャーのスケジュール実行ロックが担う。
   起動ロックをワークスペース単位にし、別ワークスペースのアーカイブ待ちで MCP の `create_agent` が 15 秒で `daemon_timeout` を返し、再試行で子エージェントが重複する経路を解消した。同じワークスペースで 15 秒を超えるアーカイブが失敗すると、タイムアウト済みの `create_agent` がロック解放後に起動を進めることがあり、再試行で重複しうる。最後の利用者が離れたらロックの登録を解放する。handoff はログと Git を先に読み、実際の起動時だけ共有ロックを取得して状態を再確認する。`--dry-run` は起動ロックを取得しない。
@@ -797,6 +798,11 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 優先度 3 のレビュー対応（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test script_trust_fails_if_stdout_closes_before_trust_rpc` は修正前に終了コード 0 を検出して失敗した。修正後の `bash scripts/verify.sh test script_trust` は 7 件成功。stderr に診断を出せる場合と stderr も閉じた場合の両方で、終了コード 1 と後続の `script_untrusted` を確認した。
+  - `bash scripts/verify.sh test stdout_pipe_is_closed`（`logs` と `handoff --dry-run`、2 件）、`bash scripts/verify.sh test provider::resolve::tests`（4 件）、`bash scripts/verify.sh test state_root`（4 件）が成功。Python で `dgc tui --json` の stderr の読み端を閉じると、通常の終了コード 1 が 101 になる既存の挙動を再現した。
+  - `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 831 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。macOS と実プロバイダーは未検証。
 
 - 2026-12-02 優先度 3 の診断・開発時の検査（Linux、Rust 1.99.0）
   - 修正前に `bash scripts/verify.sh test <名前>` で `long_state_root_is_rejected_before_startup` の `SUN_LEN`、`mcp_reports_the_long_state_root_limit` の `daemon_io`、`logs_exits_quietly_when_stdout_pipe_is_closed` の panic を再現した。修正後は `state_root`（4 件、100/101 バイト境界を含む）、`logs_exits_quietly_when_stdout_pipe_is_closed`、`dgc_reports_its_name_and_version`、`provider::resolve::tests`（4 件）が成功。
@@ -1489,6 +1495,7 @@ M2 最終レビューで扱いを決める。（3 件目は修正ラウンド 1 
   消えても通る（空リストに `all`）。`assertTrue(clippy)` を足す。（2026-12-02 解消）
 - M0 最終レビュー由来: `crates/dgc-cli/tests/version.rs` は版を直書き。`env!("CARGO_PKG_VERSION")` を使う。（2026-12-02 解消）
 - M0 最終レビュー由来: `crates/dgc-protocol/Cargo.toml` 末尾の空行。
+- 既存の CLI の `eprintln!` は stderr の読み端が閉じていると panic する（例 `2>&1 | head -0`）。保留。
 
 ## M1 レビューで保留した指摘と判断（2026-11-26、実行台帳から移記）
 
@@ -1517,7 +1524,7 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 12: minor (deferred): steer fallback logs only debug (could hide a malformed steer); per-turn usage correlation untested
 - Task 13: minor (deferred): lagged next_seq imprecise for live-only subscriptions; concurrent resume can leave an agent running in an archived workspace（2026-12-02 解消）; --version probe buffers unbounded stdout and kills only direct child (reuse process-group kill); missing tests (unsubscribe stops delivery, all-agents subscription, follow exit 1 on Failed / WaitingPermission continues); resolve.rs ETXTBSY flake risk（2026-12-02 解消）; idle subscription connections accumulate after lag
 - Task 13: minor (deferred): non-autostart CLI calls during daemon startup block up to 15s then HelloTimeout; connect_or_spawn worst case can exceed SPAWN_WAIT; bind→chmod umask window (mitigated by 0700 dir; umask(0o177) around bind would harden)
-- Task 14: minor (deferred): long DGC_STATE_ROOT → opaque SUN_LEN error (under() has no length check)（2026-12-02 解消）; `logs | head` panics on broken pipe（2026-12-02 解消）; Claude final assistant_text after interrupt recorded after state idle; no TurnStarted event emitted though README lists it (M2 Task 1 で解消); idle sends print `user (queue)`; empty <repo>-<id> dir left after workspace archive; run --follow exit code not captured in acceptance
+- Task 14: minor (deferred): long DGC_STATE_ROOT → opaque SUN_LEN error (under() has no length check)（2026-12-02 解消）; `logs | head` panics on broken pipe（2026-12-02 解消）; Claude final assistant_text after interrupt recorded after state idle; no TurnStarted event emitted though README lists it (M2 Task 1 で解消); idle sends print `user (queue)`; empty <repo>-<id> dir left after workspace archive（2026-12-02 意図して保持。決定事項参照）; run --follow exit code not captured in acceptance
 - Task 14: minor (deferred): README lists `turn started` (never emitted; M2 Task 1 で emit するようになった) and omits `assistant (partial)` line; README socket fallback wording; systemd example lacks cgroup-stop note; C/D evidence summary-only, no-TCP check covers daemon pid only
 - Task 14: minor (deferred): README "does not log prompt text" true for daemon.log but events.jsonl stores prompts too — wording should say so
 - Final: minor (deferred): startup error loses stderr tail end when >4 KiB; restart loses pending permissions without permission_resolved{cancelled}（2026-12-02 解消）; Claude AllowForSession recorded as allow_for_session but sent as allow; daemon stop STOP_WAIT 5s < shutdown ~7.5s; Shared::logs never evicts (M2 Task 1 で解消); Task 11 idle-skip race（2026-12-02 解消）; Task 12 non-32600 interrupt failure leaves Running（2026-12-02 解消）; start failure drops initial prompt（M4 Task 1 で解消）

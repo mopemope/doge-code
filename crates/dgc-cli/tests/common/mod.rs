@@ -11,7 +11,6 @@ use dgc_daemon::lock::{InstanceLock, LockError};
 use dgc_daemon::paths::DaemonPaths;
 use tempfile::{TempDir, tempdir};
 
-#[path = "../../../dgc-daemon/tests/support/executable.rs"]
 mod executable;
 pub use executable::write_script;
 

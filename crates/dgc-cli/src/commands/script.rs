@@ -1,7 +1,7 @@
 //! List, trust and run workspace scripts through the daemon.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -11,13 +11,14 @@ use dgc_protocol::ids::WorkspaceId;
 use dgc_protocol::methods::{
     MAX_SCRIPT_LOG_BYTES, SCRIPT_LIST, SCRIPT_LOGS, SCRIPT_START, SCRIPT_STOP, SCRIPT_TRUST,
     ScriptFileState, ScriptListParams, ScriptListResult, ScriptLogsParams, ScriptLogsResult,
-    ScriptNameParams, ScriptTrustParams, ScriptTrustState, WORKSPACE_LIST, WorkspaceListParams,
+    ScriptNameParams, ScriptStatus, ScriptTrustParams, ScriptTrustState, WORKSPACE_LIST,
+    WorkspaceListParams,
 };
 use dgc_protocol::model::Workspace;
 use dgc_protocol::rpc::INVALID_STATE;
 use serde_json::{Value, json};
 
-use super::stdout::{write_error, write_line};
+use super::stdout::{is_closed, write_error, write_line};
 use super::{CliResult, connect};
 use crate::output;
 
@@ -71,7 +72,7 @@ pub async fn run(command: ScriptCommand, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     match command {
         ScriptCommand::Ls { workspace } => list(&mut client, workspace, json).await?,
-        ScriptCommand::Trust { workspace, yes } => trust(&mut client, workspace, yes).await?,
+        ScriptCommand::Trust { workspace, yes } => return trust(&mut client, workspace, yes).await,
         ScriptCommand::Start { name, workspace } => {
             let params = ScriptNameParams {
                 workspace_id: workspace,
@@ -138,7 +139,7 @@ async fn list(client: &mut Client, workspace_id: WorkspaceId, json: bool) -> Cli
     Ok(())
 }
 
-async fn trust(client: &mut Client, workspace_id: WorkspaceId, yes: bool) -> CliResult<()> {
+async fn trust(client: &mut Client, workspace_id: WorkspaceId, yes: bool) -> CliResult<ExitCode> {
     let list: ScriptListResult = client
         .call(
             SCRIPT_LIST,
@@ -154,26 +155,15 @@ async fn trust(client: &mut Client, workspace_id: WorkspaceId, yes: bool) -> Cli
         .await?
         .join("dgc.json");
     let project = output::escape_line(&list.project_name);
-    write_line!(
-        "Project {project}: {}",
-        output::escape_line(&path.to_string_lossy())
-    )?;
-    let mut count = 0;
-    for script in list.scripts.iter().filter(|script| script.in_file) {
-        write_line!("  {}", output::script_definition(script))?;
-        count += 1;
-    }
-
-    if !yes {
-        let stdin = io::stdin();
-        let stdout = io::stdout();
-        confirm_trust(
-            stdin.lock(),
-            stdout.lock(),
-            stdin.is_terminal(),
-            stdout.is_terminal(),
-            &format!("Trust these {count} scripts for {project}? [y/N] "),
-        )?;
+    match preview_trust(&project, &path, &list.scripts, yes) {
+        Err(error) if is_closed(error.as_ref()) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "error: stdout pipe closed. Script trust was not recorded."
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+        result => result?,
     }
 
     let params = ScriptTrustParams {
@@ -190,6 +180,32 @@ async fn trust(client: &mut Client, workspace_id: WorkspaceId, yes: bool) -> Cli
         }
         Err(error) => return Err(error.into()),
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn preview_trust(project: &str, path: &Path, scripts: &[ScriptStatus], yes: bool) -> CliResult<()> {
+    write_line!(
+        "Project {project}: {}",
+        output::escape_line(&path.to_string_lossy())
+    )?;
+    let mut count = 0;
+    for script in scripts.iter().filter(|script| script.in_file) {
+        write_line!("  {}", output::script_definition(script))?;
+        count += 1;
+    }
+
+    if !yes {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        confirm_trust(
+            stdin.lock(),
+            stdout.lock(),
+            stdin.is_terminal(),
+            stdout.is_terminal(),
+            &format!("Trust these {count} scripts for {project}? [y/N] "),
+        )?;
+    }
+
     Ok(())
 }
 
