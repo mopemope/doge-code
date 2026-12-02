@@ -812,3 +812,121 @@ async fn drain(runs: &mut JoinSet<()>) {
         log_join(Some(result));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use dgc_protocol::ids::ProjectId;
+    use dgc_protocol::model::{Isolation, Workspace};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::config::DaemonConfig;
+    use crate::paths::DaemonPaths;
+    use crate::schedule::localtime::tests::FixedOffsetClock;
+
+    #[tokio::test]
+    async fn schedule_tick_waits_for_a_removal_holding_the_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let workspace = Workspace {
+            id: WorkspaceId::generate(),
+            project_id: ProjectId::generate(),
+            isolation: Isolation::Local,
+            path: dir.path().to_owned(),
+            branch: None,
+            base_ref: None,
+            state: WorkspaceState::Active,
+            owned: false,
+            created_at: String::new(),
+        };
+        store.put_workspace(&workspace).expect("workspace");
+        let workspaces = Arc::new(WorkspaceManager::new(
+            Arc::clone(&store),
+            paths.worktrees_dir.clone(),
+        ));
+        let agents = Arc::new(AgentManager::new(
+            Arc::clone(&store),
+            paths,
+            DaemonConfig::default(),
+            Default::default(),
+        ));
+        let manager = ScheduleManager::new(
+            Arc::clone(&store),
+            Arc::clone(&agents),
+            workspaces,
+            Arc::new(FixedOffsetClock(0)),
+        )
+        .expect("schedule manager");
+        let schedule = manager
+            .create_at(
+                ScheduleCreateParams {
+                    name: None,
+                    target: ScheduleTargetParams::NewAgent {
+                        workspace_id: workspace.id,
+                        provider: Some(ProviderKind::Codex),
+                        profile: None,
+                        model: None,
+                        mode: None,
+                    },
+                    prompt: "synthetic scheduled turn".to_owned(),
+                    cron: "* * * * *".to_owned(),
+                    max_runs: None,
+                    expires_at: None,
+                },
+                1_800_000_015,
+            )
+            .await
+            .expect("schedule");
+
+        // Hold the registry open after remove has locked and tombstoned its
+        // entry. The due tick must pass the queued registry write first.
+        let registry = manager.entries.read().await;
+        let entry = registry.get(&schedule.id).expect("registered schedule");
+        let mut remove = pin!(manager.remove(&schedule.id));
+        assert!(
+            poll_fn(|cx| Poll::Ready(remove.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(entry.try_lock().is_err(), "remove holds the entry");
+        assert!(
+            store
+                .get_schedule(&schedule.id)
+                .expect("check disk")
+                .is_none()
+        );
+        let mut tick = pin!(manager.tick(schedule.next_run_at.expect("due time")));
+        assert!(
+            poll_fn(|cx| Poll::Ready(tick.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        drop(registry);
+        timeout(Duration::from_secs(5), async {
+            remove.await.expect("remove completes");
+            tick.await;
+        })
+        .await
+        .expect("removal releases the tick");
+
+        assert_eq!(
+            manager
+                .get(&schedule.id)
+                .expect_err("no resurrection")
+                .code(),
+            NOT_FOUND
+        );
+        assert!(
+            store
+                .get_schedule(&schedule.id)
+                .expect("check disk")
+                .is_none()
+        );
+        assert!(agents.list().expect("list agents").is_empty());
+    }
+}

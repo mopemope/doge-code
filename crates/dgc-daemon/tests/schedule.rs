@@ -1033,6 +1033,44 @@ async fn schedule_tick_run_remove_race_keeps_state_consistent() {
 }
 
 #[tokio::test]
+async fn schedule_remove_waits_for_a_launching_tick() {
+    let mut h = Harness::default();
+    let (entered, release) = h.gate_first_launch();
+    let schedule = h.create().await;
+    let mut tick = pin!(h.manager.tick(DUE));
+    assert!(poll_once(tick.as_mut()).await.is_pending());
+    timeout(WAIT, entered)
+        .await
+        .expect("launch entered")
+        .expect("start signal");
+    let mut remove = pin!(h.manager.remove(&schedule.id));
+    assert!(poll_once(remove.as_mut()).await.is_pending());
+    assert_eq!(h.read(&schedule).runs, 0);
+
+    release.send(()).expect("release tick launch");
+    timeout(WAIT, tick).await.expect("tick finishes");
+    let stored = h.read(&schedule);
+    assert_eq!(stored.runs, 1);
+    assert!(
+        matches!(stored.recent_runs.as_slice(), [run] if matches!(run.outcome, RunOutcome::Started { .. }))
+    );
+    timeout(WAIT, remove)
+        .await
+        .expect("remove finishes")
+        .expect("remove succeeds");
+    h.manager.tick(DUE + 60).await;
+    h.shutdown().await;
+    assert!(
+        h.store
+            .get_schedule(&schedule.id)
+            .expect("check disk")
+            .is_none()
+    );
+    assert!(h.manager.list(None).expect("list schedules").is_empty());
+    assert_eq!(h.agents.list().expect("only one launch").len(), 1);
+}
+
+#[tokio::test]
 async fn schedule_get_list_reflect_memory_after_failed_persist() {
     let mut h = Harness::default();
     let (entered, release) = h.gate_first_launch();

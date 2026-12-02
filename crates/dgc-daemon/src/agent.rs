@@ -30,7 +30,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use dgc_protocol::chunk_text;
@@ -558,10 +558,41 @@ pub struct CreateOptions {
     pub stop_when_idle: bool,
 }
 
+type WorkspaceStartGates = Mutex<HashMap<WorkspaceId, Weak<WorkspaceStartGate>>>;
+
+pub(crate) struct WorkspaceStartGate {
+    lock: RwLock<()>,
+    workspace_id: WorkspaceId,
+    gates: Weak<WorkspaceStartGates>,
+}
+
+impl WorkspaceStartGate {
+    /// Drain in-flight starts before listing the agents to archive.
+    pub(crate) async fn write(&self) -> RwLockWriteGuard<'_, ()> {
+        self.lock.write().await
+    }
+}
+
+impl Drop for WorkspaceStartGate {
+    fn drop(&mut self) {
+        if let Some(gates) = self.gates.upgrade() {
+            let mut gates = lock(&gates);
+            // Another caller may have replaced this entry after our last
+            // strong reference went away. Keep any gate that is still in use.
+            if gates
+                .get(&self.workspace_id)
+                .is_some_and(|gate| gate.strong_count() == 0)
+            {
+                gates.remove(&self.workspace_id);
+            }
+        }
+    }
+}
+
 /// Supervises agents. Cheap to share behind an `Arc`.
 pub struct AgentManager {
     shared: Arc<Shared>,
-    workspace_starts: RwLock<()>,
+    workspace_starts: Arc<WorkspaceStartGates>,
     adapters: HashMap<ProviderKind, Arc<dyn ProviderAdapter>>,
     timeouts: ProviderTimeouts,
     profiles: BTreeMap<String, ProfileConfig>,
@@ -624,7 +655,7 @@ impl AgentManager {
                 logs: Mutex::new(LogCache::default()),
                 permissions: Mutex::new(HashMap::new()),
             }),
-            workspace_starts: RwLock::new(()),
+            workspace_starts: Arc::default(),
             adapters,
             timeouts: ProviderTimeouts::default(),
             profiles: config.profiles,
@@ -665,9 +696,18 @@ impl AgentManager {
         Ok(workspace)
     }
 
-    /// Drain in-flight starts before listing the agents to archive.
-    pub(crate) async fn exclude_workspace_starts(&self) -> RwLockWriteGuard<'_, ()> {
-        self.workspace_starts.write().await
+    pub(crate) fn workspace_start_gate(&self, id: &WorkspaceId) -> Arc<WorkspaceStartGate> {
+        let mut gates = lock(&self.workspace_starts);
+        if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(WorkspaceStartGate {
+            lock: RwLock::new(()),
+            workspace_id: id.clone(),
+            gates: Arc::downgrade(&self.workspace_starts),
+        });
+        gates.insert(id.clone(), Arc::downgrade(&gate));
+        gate
     }
 
     fn adapter(&self, kind: ProviderKind) -> Result<Arc<dyn ProviderAdapter>, AgentError> {
@@ -796,7 +836,8 @@ impl AgentManager {
         params: AgentCreateParams,
         options: CreateOptions,
     ) -> Result<Agent, AgentError> {
-        let _starts = self.workspace_starts.read().await;
+        let gate = self.workspace_start_gate(&params.workspace_id);
+        let _starts = gate.lock.read().await;
         let workspace = self.active_workspace(&params.workspace_id)?;
         self.create_in_workspace(params, options, workspace).await
     }
@@ -895,7 +936,6 @@ impl AgentManager {
         &self,
         params: AgentHandoffParams,
     ) -> Result<AgentHandoffResult, AgentError> {
-        let _starts = self.workspace_starts.read().await;
         let (source, workspace) = self.handoff_source(&params.agent_id)?;
         let title = crate::handoff::strip_controls(source.title.lines().next().unwrap_or_default())
             .chars()
@@ -938,16 +978,19 @@ impl AgentManager {
         .map_err(storage)?
         .map_err(storage)?;
         let (status, diff) = crate::handoff::git_state(&workspace.path).await;
-        // Individual agent archive can run during the Git calls.
-        self.handoff_source(&source.id)?;
         let prompt =
             crate::handoff::build_prompt(&source, &first_page, &tail, &status, &diff, &log_path)
                 .ok_or_else(|| AgentError::InvalidState {
                     state: "handoff title and log path exceed the 32 KiB budget".to_owned(),
                 })?;
         let agent = if params.dry_run {
+            self.handoff_source(&source.id)?;
             None
         } else {
+            // The source or workspace may have been archived during preparation.
+            let gate = self.workspace_start_gate(&source.workspace_id);
+            let _starts = gate.lock.read().await;
+            let (_, workspace) = self.handoff_source(&source.id)?;
             if params
                 .expected_prompt
                 .is_some_and(|expected| expected != prompt)
@@ -976,7 +1019,9 @@ impl AgentManager {
     /// queued message, if any, is sent; otherwise the agent becomes idle.
     /// A manual resume keeps the session available for follow-up input.
     pub async fn resume(&self, id: &AgentId) -> Result<Agent, AgentError> {
-        let _starts = self.workspace_starts.read().await;
+        let workspace_id = self.load(id)?.workspace_id;
+        let gate = self.workspace_start_gate(&workspace_id);
+        let _starts = gate.lock.read().await;
         let mut live = lock(&self.shared.live);
         let mut agent = self.load(id)?;
         let workspace = self.active_workspace(&agent.workspace_id)?;
@@ -1249,6 +1294,32 @@ impl AgentManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_start_gate_releases_unused_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let manager = AgentManager::new(store, paths, DaemonConfig::default(), HashMap::new());
+        let first_id = WorkspaceId::generate();
+        let first = manager.workspace_start_gate(&first_id);
+        let same = manager.workspace_start_gate(&first_id);
+        let second = manager.workspace_start_gate(&WorkspaceId::generate());
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(lock(&manager.workspace_starts).len(), 2);
+
+        drop(first);
+        assert_eq!(lock(&manager.workspace_starts).len(), 2);
+        drop(same);
+        assert_eq!(
+            lock(&manager.workspace_starts).len(),
+            1,
+            "last user removes the entry"
+        );
+        drop(second);
+        assert!(lock(&manager.workspace_starts).is_empty());
+    }
 
     #[test]
     fn actor_exit_cleanup_leaves_a_replacement_actor_registered() {

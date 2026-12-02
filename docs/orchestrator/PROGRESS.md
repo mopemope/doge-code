@@ -144,7 +144,8 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
-- 2026-12-02（優先度 2 の並行操作）: ロックの取得順はスケジュール実行、AgentManager 全体の起動、スクリプト開始。workspace archive は起動側の処理が終わってからエージェントを一覧し、ワークスペースの保存まで新しい起動を待たせる。保存後の create、resume、handoff は `INVALID_STATE`（`workspace_archived`）を返す。
+- 2026-12-02（優先度 2 の並行操作、レビュー対応後）: ロックの取得順はスケジュール実行、対象ワークスペースのエージェント起動、スクリプト開始。workspace archive は同じワークスペースの進行中の起動を待ってからエージェントを一覧し、ワークスペースの保存までその起動を排他する。保存後の create、resume、handoff は `INVALID_STATE`（`workspace_archived`）を返す。スケジュール起動とアーカイブの排他はディスパッチャーのスケジュール実行ロックが担う。
+  共通ロックでは、別ワークスペースの起動まで長いアーカイブに巻き込まれていた。MCP の `create_agent` が 15 秒で `daemon_timeout` を返した後に元の要求が起動すると、再試行で子エージェントが重複しうる。この経路をなくすため、起動ロックはワークスペース単位とし、最後の利用者が離れたら登録を解放する。handoff はログと Git を先に読み、実際の起動時だけ共有ロックを取得して状態を再確認する。`--dry-run` は起動ロックを取得しない。
   スケジュールの tick、run、remove は既存のエントリ単位のロックで直列化する。get/list は、そのロックの下で公開したメモリ上の状態を使う。プロバイダーが起動を受理した後に保存が失敗しても、get/list はその実行を表示する。
   `dgc mcp` は `wait_agent` 1 件につきデーモン接続を 2 本保持するため、プロセスごとの `tools/call` を 16 件に制限する。超過要求は `-32000` を即時に返し、終了済みタスクと取消処理済みタスクの枠を再利用する。
 
@@ -790,6 +791,10 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 優先度 2 の並行操作へのレビュー対応（Linux、Rust 1.99.0）
+  - 別ワークスペースの create/resume と同じワークスペースの dry-run を、アーカイブを保留して検証した。旧実装では失敗し、修正後は保留中に完了した。同一ワークスペースの起動拒否と、利用者がいなくなったロック登録の解放も確認した。tick の起動中に remove、remove のエントリ保持中に tick を実行する 2 ケースは修正前後とも成功。MCP は 2 回目の ping とデーモンへの往復でも追加要求による接続が増えないことを確認した。
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider`、`cargo test --locked -p dgc-daemon --test agent_manager --test schedule --test server`（128 件）、`cargo test --locked -p dgc-cli --test mcp`（21 件）、`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 824 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。対象 8 件の分離実行は各 20 回成功。macOS と実プロバイダーは未検証。
 
 - 2026-12-02 優先度 2 の並行操作（Linux、Rust 1.99.0）
   - `bash scripts/verify.sh test <名前>` で修正前に archived ワークスペースに残る稼働エージェント、保存失敗後の古い runs、24 件の MCP 待機による 48 接続を再現した。tick/run/remove の競合テストは修正前から成功し、remove 後に起動・再保存せず、先行の実行を一度だけ記録した。修正後は 4 件とも成功し、分離実行で各 20 回成功した。
@@ -1642,7 +1647,7 @@ M5 はタスクごとのレビュー（修正の再レビューまで）と全�
 - Task 4: minor (deferred): ScriptStatus.in_file lacks #[serde(default)]; script.logs max_bytes 0-3 can return an empty page with unchanged next_offset before a multi-byte char (clamp min 4 or keep CLI default); start clamped to oldest mid-character yields leading U+FFFD (start_offset tells the client)
 - Task 5: minor (deferred): --json rejection on script start/stop/trust/logs untested and README:75 JSON exception list not updated; --follow sleeps 500 ms even after a data page (catch-up ~2 min for 16 MiB; >128 KiB/s never catches up); first-call error reported as 'stopped following'; preview on stdout while answer from stdin (redirected stdout hides preview); no repeatable test for y/n/EOF terminal answers; README section heading in Japanese in an English README (brief-mandated) and Storage/Security tables omit scripts/ and script-trust/; 'Trust these 0 scripts' possible
 - Task 6: minor (deferred): PROGRESS real-Claude bullet should name the wrapper flags (--safe-mode --no-session-persistence --tools '') and say the permission relay was not exercised for real; README 'the TUI requires interactive terminal output' looser than code ('the TUI has no JSON mode'); PROGRESS heartbeat bullet omits the synthetic result step; verify logs lack cargo --version; 未コミットの変更 line ignores the two unrelated untracked files
-- Deferred after final review (recorded to PROGRESS): logs/start hold std mutexes across blocking I/O; no concurrency tests tick/run/remove/archive; heartbeat --json lacks auto-approve marker; heartbeat ls aborts on one non-NOT_FOUND agent.get error; one missing cwd makes all of dgc.json invalid; flake configured_path_wins_and_version_decides_tested; agents can trust/start scripts and create auto-approve schedules over the socket (pre-existing UID trust boundary; M6 planning)
+- Deferred after final review (recorded to PROGRESS): logs/start hold std mutexes across blocking I/O; no concurrency tests tick/run/remove/archive（2026-12-02 解消）; heartbeat --json lacks auto-approve marker; heartbeat ls aborts on one non-NOT_FOUND agent.get error; one missing cwd makes all of dgc.json invalid; flake configured_path_wins_and_version_decides_tested; agents can trust/start scripts and create auto-approve schedules over the socket (pre-existing UID trust boundary; M6 planning)
 
 ### コントローラの判断（Ruling）
 

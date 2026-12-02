@@ -81,9 +81,11 @@ pub async fn workspace_archive(
     params: Value,
 ) -> Result<Value, RpcError> {
     let params: WorkspaceArchiveParams = parse(params)?;
-    // Lock order: schedule runs (held by the dispatcher), agent starts,
-    // then script starts. Scheduled launches take the first two in this order.
-    let _agent_starts = agents.exclude_workspace_starts().await;
+    // Lock order: schedule runs (held by the dispatcher), workspace agent
+    // starts, then script starts. The schedule gate keeps scheduled launches
+    // out of this path; the workspace gate also protects direct agent starts.
+    let starts = agents.workspace_start_gate(&params.id);
+    let _agent_starts = starts.write().await;
     let _script_starts = scripts.exclude_starts().await;
     scripts.stop_workspace(&params.id).await;
     manager.check_archive(&params.id, params.force).await?;
