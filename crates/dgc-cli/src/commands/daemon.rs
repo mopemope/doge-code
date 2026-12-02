@@ -16,6 +16,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing_subscriber::filter::LevelFilter;
 
+use super::stdout::write_line;
 use super::{CliResult, connect_or_spawn, resolve_paths};
 use crate::output;
 
@@ -104,14 +105,14 @@ async fn run_foreground(paths: &DaemonPaths) -> CliResult<ExitCode> {
 async fn start(paths: &DaemonPaths) -> CliResult<ExitCode> {
     match Client::connect(paths).await {
         Ok(client) => {
-            println!("already running (pid {})", client.daemon_pid());
+            write_line!("already running (pid {})", client.daemon_pid())?;
             return Ok(ExitCode::SUCCESS);
         }
         Err(err) if err.is_not_running() => {}
         Err(err) => return Err(err.into()),
     }
     let client = connect_or_spawn(paths).await?;
-    println!("started (pid {})", client.daemon_pid());
+    write_line!("started (pid {})", client.daemon_pid())?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -119,9 +120,9 @@ async fn status(paths: &DaemonPaths, json: bool) -> CliResult<ExitCode> {
     let mut client = connect_or_spawn(paths).await?;
     let status: DaemonStatus = client.call(DAEMON_STATUS, &serde_json::json!({})).await?;
     if json {
-        println!("{}", output::daemon_status_json(&status)?);
+        write_line!("{}", output::daemon_status_json(&status)?)?;
     } else {
-        println!("{}", output::daemon_status_text(&status));
+        write_line!("{}", output::daemon_status_text(&status))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -133,7 +134,7 @@ async fn stop(paths: &DaemonPaths) -> CliResult<ExitCode> {
         }
         Err(ClientError::VersionMismatch { .. }) => terminate_running_daemon(&paths.state_dir)?,
         Err(err) if err.is_not_running() => {
-            println!("daemon is not running");
+            write_line!("daemon is not running")?;
             return Ok(ExitCode::SUCCESS);
         }
         Err(err) => return Err(err.into()),
@@ -149,7 +150,7 @@ async fn stop(paths: &DaemonPaths) -> CliResult<ExitCode> {
         }
         tokio::time::sleep(STOP_POLL).await;
     }
-    println!("daemon stopped");
+    write_line!("daemon stopped")?;
     Ok(ExitCode::SUCCESS)
 }
 

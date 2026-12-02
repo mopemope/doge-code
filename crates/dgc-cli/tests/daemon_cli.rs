@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::{TestEnv, assert_success, stdout};
 use dgc_daemon::lock::InstanceLock;
-use dgc_daemon::paths::DaemonPaths;
+use dgc_daemon::paths::{DaemonPaths, SOCKET_PATH_MAX_BYTES};
 use dgc_daemon::store::Store;
 use dgc_protocol::PROTOCOL_VERSION;
 use dgc_protocol::ids::{AgentId, WorkspaceId};
@@ -28,6 +28,37 @@ fn status_json(output: &Output) -> DaemonStatus {
 
 fn socket_gone(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err()
+}
+
+#[test]
+fn long_state_root_is_rejected_before_startup() {
+    let env = TestEnv::new();
+    let cwd = env.dir.path().join("x".repeat(SOCKET_PATH_MAX_BYTES));
+    std::fs::create_dir(&cwd).expect("long working directory");
+    let root = cwd.join("root");
+
+    for (args, state_root) in [
+        (&["daemon", "status"][..], root.as_path()),
+        (&["daemon", "run"][..], root.as_path()),
+        (&["tui"][..], root.as_path()),
+        (&["daemon", "stop"][..], Path::new("root")),
+    ] {
+        let output = env
+            .command(args)
+            .env("DGC_STATE_ROOT", state_root)
+            .current_dir(&cwd)
+            .output()
+            .expect("dgc should start");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            error.contains("DGC_STATE_ROOT")
+                && error.contains(&format!("{SOCKET_PATH_MAX_BYTES}-byte limit"))
+                && !error.contains("XDG_RUNTIME_DIR"),
+            "{args:?}: {error}"
+        );
+        assert!(!root.exists(), "{args:?} created the daemon root");
+    }
 }
 
 struct MismatchedDaemon(Child);

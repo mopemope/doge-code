@@ -11,6 +11,7 @@ use dgc_protocol::model::{Decision, PendingPermission};
 use serde_json::Value;
 
 use super::agent::print_done;
+use super::stdout::write_line;
 use super::{CliResult, connect};
 use crate::output;
 
@@ -42,12 +43,12 @@ pub async fn run(command: PermitCommand, json: bool) -> CliResult<ExitCode> {
                 .call(PERMISSION_LIST, &PermissionListParams { agent_id: agent })
                 .await?;
             if json {
-                println!("{result}");
+                write_line!("{result}")?;
             } else {
                 let pending: Vec<PendingPermission> =
                     serde_json::from_value(result["permissions"].clone())?;
                 for permission in &pending {
-                    println!("{}", output::permission_line(permission));
+                    write_line!("{}", output::permission_line(permission))?;
                 }
             }
             return Ok(ExitCode::SUCCESS);
@@ -64,6 +65,6 @@ pub async fn run(command: PermitCommand, json: bool) -> CliResult<ExitCode> {
             &PermissionRespondParams { id, decision },
         )
         .await?;
-    print_done(json, &result, word);
+    print_done(json, &result, word)?;
     Ok(ExitCode::SUCCESS)
 }

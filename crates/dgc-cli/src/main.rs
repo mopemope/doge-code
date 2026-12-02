@@ -97,6 +97,7 @@ async fn main() -> ExitCode {
     };
     match result {
         Ok(code) => code,
+        Err(err) if commands::stdout::is_closed(err.as_ref()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {}", output::escape_text(&err.to_string()));
             ExitCode::FAILURE

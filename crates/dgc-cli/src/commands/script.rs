@@ -1,7 +1,7 @@
 //! List, trust and run workspace scripts through the daemon.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -11,12 +11,14 @@ use dgc_protocol::ids::WorkspaceId;
 use dgc_protocol::methods::{
     MAX_SCRIPT_LOG_BYTES, SCRIPT_LIST, SCRIPT_LOGS, SCRIPT_START, SCRIPT_STOP, SCRIPT_TRUST,
     ScriptFileState, ScriptListParams, ScriptListResult, ScriptLogsParams, ScriptLogsResult,
-    ScriptNameParams, ScriptTrustParams, ScriptTrustState, WORKSPACE_LIST, WorkspaceListParams,
+    ScriptNameParams, ScriptStatus, ScriptTrustParams, ScriptTrustState, WORKSPACE_LIST,
+    WorkspaceListParams,
 };
 use dgc_protocol::model::Workspace;
 use dgc_protocol::rpc::INVALID_STATE;
 use serde_json::{Value, json};
 
+use super::stdout::{is_closed, write_error, write_line};
 use super::{CliResult, connect};
 use crate::output;
 
@@ -70,14 +72,14 @@ pub async fn run(command: ScriptCommand, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     match command {
         ScriptCommand::Ls { workspace } => list(&mut client, workspace, json).await?,
-        ScriptCommand::Trust { workspace, yes } => trust(&mut client, workspace, yes).await?,
+        ScriptCommand::Trust { workspace, yes } => return trust(&mut client, workspace, yes).await,
         ScriptCommand::Start { name, workspace } => {
             let params = ScriptNameParams {
                 workspace_id: workspace,
                 name,
             };
             match client.call::<_, Value>(SCRIPT_START, &params).await {
-                Ok(_) => println!("started {}", output::escape_line(&params.name)),
+                Ok(_) => write_line!("started {}", output::escape_line(&params.name))?,
                 Err(error) if invalid_state(&error, "script_untrusted") => {
                     return Err(format!(
                         "script_untrusted. Run `dgc script trust --workspace {}` to review dgc.json",
@@ -94,7 +96,7 @@ pub async fn run(command: ScriptCommand, json: bool) -> CliResult<ExitCode> {
                 name,
             };
             let _: Value = client.call(SCRIPT_STOP, &params).await?;
-            println!("stopped {}", output::escape_line(&params.name));
+            write_line!("stopped {}", output::escape_line(&params.name))?;
         }
         ScriptCommand::Logs {
             name,
@@ -119,25 +121,25 @@ async fn list(client: &mut Client, workspace_id: WorkspaceId, json: bool) -> Cli
             "trust": list.trust,
             "scripts": list.scripts,
         });
-        println!("{}", output::escape_json_line(&result.to_string()));
+        write_line!("{}", output::escape_json_line(&result.to_string()))?;
     } else {
         let trust = match list.trust {
             ScriptTrustState::Trusted => "trusted",
             ScriptTrustState::Untrusted => "untrusted",
             ScriptTrustState::Changed => "changed",
         };
-        println!("trust: {trust}");
+        write_line!("trust: {trust}")?;
         if list.file != ScriptFileState::Ok {
-            println!("{}", file_problem(&list));
+            write_line!("{}", file_problem(&list))?;
         }
         for script in &list.scripts {
-            println!("{}", output::script_line(script));
+            write_line!("{}", output::script_line(script))?;
         }
     }
     Ok(())
 }
 
-async fn trust(client: &mut Client, workspace_id: WorkspaceId, yes: bool) -> CliResult<()> {
+async fn trust(client: &mut Client, workspace_id: WorkspaceId, yes: bool) -> CliResult<ExitCode> {
     let list: ScriptListResult = client
         .call(
             SCRIPT_LIST,
@@ -153,13 +155,42 @@ async fn trust(client: &mut Client, workspace_id: WorkspaceId, yes: bool) -> Cli
         .await?
         .join("dgc.json");
     let project = output::escape_line(&list.project_name);
-    println!(
+    match preview_trust(&project, &path, &list.scripts, yes) {
+        Err(error) if is_closed(error.as_ref()) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "error: stdout pipe closed. Script trust was not recorded."
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+        result => result?,
+    }
+
+    let params = ScriptTrustParams {
+        workspace_id,
+        expected_content,
+    };
+    match client.call::<_, Value>(SCRIPT_TRUST, &params).await {
+        Ok(_) => write_line!("trusted dgc.json for {project}")?,
+        Err(error) if invalid_state(&error, "script_file_changed") => {
+            return Err(format!(
+                "dgc.json changed. Run `dgc script trust --workspace {}` again to review the new contents",
+                params.workspace_id
+            ).into());
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn preview_trust(project: &str, path: &Path, scripts: &[ScriptStatus], yes: bool) -> CliResult<()> {
+    write_line!(
         "Project {project}: {}",
         output::escape_line(&path.to_string_lossy())
-    );
+    )?;
     let mut count = 0;
-    for script in list.scripts.iter().filter(|script| script.in_file) {
-        println!("  {}", output::script_definition(script));
+    for script in scripts.iter().filter(|script| script.in_file) {
+        write_line!("  {}", output::script_definition(script))?;
         count += 1;
     }
 
@@ -175,20 +206,6 @@ async fn trust(client: &mut Client, workspace_id: WorkspaceId, yes: bool) -> Cli
         )?;
     }
 
-    let params = ScriptTrustParams {
-        workspace_id,
-        expected_content,
-    };
-    match client.call::<_, Value>(SCRIPT_TRUST, &params).await {
-        Ok(_) => println!("trusted dgc.json for {project}"),
-        Err(error) if invalid_state(&error, "script_file_changed") => {
-            return Err(format!(
-                "dgc.json changed. Run `dgc script trust --workspace {}` again to review the new contents",
-                params.workspace_id
-            ).into());
-        }
-        Err(error) => return Err(error.into()),
-    }
     Ok(())
 }
 
@@ -204,8 +221,8 @@ fn confirm_trust(
             "trust requires terminal input and output. Use --yes to confirm explicitly".into(),
         );
     }
-    write!(writer, "{prompt}")?;
-    writer.flush()?;
+    write!(writer, "{prompt}").map_err(write_error)?;
+    writer.flush().map_err(write_error)?;
     let mut answer = String::new();
     reader.read_line(&mut answer)?;
     let answer = answer.trim();
@@ -282,16 +299,16 @@ async fn logs(
                 .is_some_and(|offset| page.start_offset > offset)
             {
                 if !at_line_start {
-                    writeln!(stdout)?;
+                    writeln!(stdout).map_err(write_error)?;
                 }
-                writeln!(stdout, "… output skipped (rotated) …")?;
+                writeln!(stdout, "… output skipped (rotated) …").map_err(write_error)?;
                 at_line_start = true;
             }
             if !page.data.is_empty() {
-                write!(stdout, "{}", output::escape_script_log(&page.data))?;
+                write!(stdout, "{}", output::escape_script_log(&page.data)).map_err(write_error)?;
                 at_line_start = page.data.ends_with('\n');
             }
-            stdout.flush()?;
+            stdout.flush().map_err(write_error)?;
         }
         if !follow || (!page.running && page.data.is_empty()) {
             return Ok(());

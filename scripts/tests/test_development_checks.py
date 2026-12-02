@@ -123,7 +123,11 @@ class VerificationTests(unittest.TestCase):
             self.assertTrue(cargo_tests)
             self.assertTrue(all("--workspace" in argv for argv in cargo_tests), cargo_tests)
             clippy = [argv for argv in argvs if argv[:2] == ["cargo", "clippy"]]
-            self.assertTrue(all("--workspace" in argv for argv in clippy), clippy)
+            if mode == "rust":
+                self.assertTrue(clippy, "rust mode must run Clippy")
+                self.assertTrue(all("--workspace" in argv for argv in clippy), clippy)
+            else:
+                self.assertEqual(clippy, [], "test mode runs tests only")
         msrv = verify.commands("msrv", None, SCRIPTS.parent)[0][0]
         self.assertIn("--workspace", msrv)
 

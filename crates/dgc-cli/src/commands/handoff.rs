@@ -1,5 +1,6 @@
 //! Preview or start a continuation of an existing agent's work.
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::Args;
@@ -7,6 +8,7 @@ use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{AGENT_HANDOFF, AgentHandoffParams, AgentHandoffResult};
 
 use super::agent::{Provider, follow_until_settled, warn_auto_approve};
+use super::stdout::{write_error, write_line};
 use super::{CliResult, connect};
 use crate::output;
 
@@ -47,14 +49,16 @@ pub async fn run(command: HandoffCommand, json: bool) -> CliResult<ExitCode> {
         warn_auto_approve(agent);
     }
     if json {
-        println!(
+        write_line!(
             "{}",
             output::escape_json_line(&serde_json::to_string(&result)?)
-        );
+        )?;
     } else if let Some(agent) = &result.agent {
-        println!("{}", agent.id);
+        write_line!("{}", agent.id)?;
     } else {
-        print!("{}", output::escape_text(&result.prompt));
+        let mut stdout = io::stdout().lock();
+        write!(stdout, "{}", output::escape_text(&result.prompt)).map_err(write_error)?;
+        stdout.flush().map_err(write_error)?;
     }
     if command.follow
         && let Some(agent) = result.agent

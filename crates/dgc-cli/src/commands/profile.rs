@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use dgc_protocol::methods::{PROFILE_LIST, ProfileListResult};
 
+use super::stdout::write_line;
 use super::{CliResult, connect};
 use crate::output::{escape_json_line, escape_line, provider_name};
 
@@ -21,7 +22,7 @@ pub async fn run(command: ProfileCommand, json: bool) -> CliResult<ExitCode> {
             let result: ProfileListResult =
                 client.call(PROFILE_LIST, &serde_json::json!({})).await?;
             if json {
-                println!("{}", escape_json_line(&serde_json::to_string(&result)?));
+                write_line!("{}", escape_json_line(&serde_json::to_string(&result)?))?;
             } else {
                 for profile in result.profiles {
                     let model = escape_line(profile.model.as_deref().unwrap_or("-"));
@@ -38,7 +39,7 @@ pub async fn run(command: ProfileCommand, json: bool) -> CliResult<ExitCode> {
                         .notes
                         .as_deref()
                         .map_or_else(String::new, |notes| format!("  {}", escape_line(notes)));
-                    println!("{name}  {provider}  {model}  {mode}{auto}{mcp}{notes}");
+                    write_line!("{name}  {provider}  {model}  {mode}{auto}{mcp}{notes}")?;
                 }
             }
         }

@@ -2,8 +2,6 @@
 //! its own `DGC_STATE_ROOT` and stops the daemon it started, even when it panics.
 #![allow(dead_code)]
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
@@ -12,6 +10,9 @@ use std::time::{Duration, Instant};
 use dgc_daemon::lock::{InstanceLock, LockError};
 use dgc_daemon::paths::DaemonPaths;
 use tempfile::{TempDir, tempdir};
+
+mod executable;
+pub use executable::write_script;
 
 pub const CLAUDE_VERSION: &str = "2.1.332 (Claude Code)";
 pub const CODEX_VERSION: &str = "codex-cli 0.172.0";
@@ -46,8 +47,7 @@ pub fn write_wrapper(dir: &Path, name: &str, version: &str, scenario: &Path) -> 
         fake_provider().display(),
         scenario.display()
     );
-    fs::write(&path, script).expect("write wrapper");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod wrapper");
+    write_script(&path, &script, 0o700);
     path
 }
 

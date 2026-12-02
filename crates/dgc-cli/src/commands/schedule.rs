@@ -15,6 +15,7 @@ use dgc_protocol::model::{Agent, Schedule, ScheduleRun, ScheduleTarget};
 use dgc_protocol::rpc::NOT_FOUND;
 use serde_json::Value;
 
+use super::stdout::write_line;
 use super::{CliResult, agent::Provider, connect};
 use crate::output;
 
@@ -117,12 +118,12 @@ pub async fn run(command: ScheduleCommand, json: bool) -> CliResult<ExitCode> {
         ScheduleCommand::Run { id } => {
             let result: ScheduleRun = client.call(SCHEDULE_RUN, &ScheduleIdParams { id }).await?;
             if json {
-                println!(
+                write_line!(
                     "{}",
                     output::escape_json_line(&serde_json::to_string(&result)?)
-                );
+                )?;
             } else {
-                println!("{}", output::schedule_run_line(&result));
+                write_line!("{}", output::schedule_run_line(&result))?;
             }
         }
         ScheduleCommand::Rm { id } => remove(&mut client, id, json).await?,
@@ -209,12 +210,12 @@ async fn create(
         );
     }
     if json {
-        println!(
+        write_line!(
             "{}",
             output::escape_json_line(&serde_json::to_string(&schedule)?)
-        );
+        )?;
     } else {
-        println!("{}", schedule.id);
+        write_line!("{}", schedule.id)?;
     }
     Ok(())
 }
@@ -223,14 +224,14 @@ async fn list(client: &mut Client, kind: ScheduleKind, json: bool) -> CliResult<
     let params = ScheduleListParams { kind: Some(kind) };
     let result: ScheduleListResult = client.call(SCHEDULE_LIST, &params).await?;
     if json {
-        println!(
+        write_line!(
             "{}",
             output::escape_json_line(&serde_json::to_string(&result)?)
-        );
+        )?;
     } else {
         for entry in &result.schedules {
             let auto_approve = target_auto_approve(client, &entry.target).await?;
-            println!("{}", output::schedule_line(entry, auto_approve));
+            write_line!("{}", output::schedule_line(entry, auto_approve))?;
         }
     }
     Ok(())
@@ -239,13 +240,13 @@ async fn list(client: &mut Client, kind: ScheduleKind, json: bool) -> CliResult<
 async fn show(client: &mut Client, id: ScheduleId, json: bool) -> CliResult<()> {
     let schedule: Schedule = client.call(SCHEDULE_GET, &ScheduleIdParams { id }).await?;
     if json {
-        println!(
+        write_line!(
             "{}",
             output::escape_json_line(&serde_json::to_string(&schedule)?)
-        );
+        )?;
     } else {
         let auto_approve = target_auto_approve(client, &schedule.target).await?;
-        println!("{}", output::schedule_details(&schedule, auto_approve));
+        write_line!("{}", output::schedule_details(&schedule, auto_approve))?;
     }
     Ok(())
 }
@@ -273,16 +274,16 @@ async fn agent_auto_approve_mode(client: &mut Client, id: &AgentId) -> CliResult
 async fn set_state(client: &mut Client, method: &str, id: ScheduleId, json: bool) -> CliResult<()> {
     let schedule: Schedule = client.call(method, &ScheduleIdParams { id }).await?;
     if json {
-        println!(
+        write_line!(
             "{}",
             output::escape_json_line(&serde_json::to_string(&schedule)?)
-        );
+        )?;
     } else {
-        println!(
+        write_line!(
             "{} {}",
             output::schedule_state_name(schedule.state),
             schedule.id
-        );
+        )?;
     }
     Ok(())
 }
@@ -291,9 +292,9 @@ async fn remove(client: &mut Client, id: ScheduleId, json: bool) -> CliResult<()
     let params = ScheduleIdParams { id };
     let result: Value = client.call(SCHEDULE_REMOVE, &params).await?;
     if json {
-        println!("{result}");
+        write_line!("{result}")?;
     } else {
-        println!("removed {}", params.id);
+        write_line!("removed {}", params.id)?;
     }
     Ok(())
 }

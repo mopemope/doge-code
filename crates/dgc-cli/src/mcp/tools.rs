@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use dgc_client::{Client, ClientError};
-use dgc_daemon::paths::DaemonPaths;
+use dgc_daemon::paths::{DaemonPaths, PathsError};
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
@@ -148,7 +148,7 @@ impl Tool {
 enum ToolError {
     InvalidArguments,
     NotDescendant,
-    DaemonPaths,
+    DaemonPaths(PathsError),
     DaemonTimeout,
     Daemon(ClientError),
 }
@@ -165,7 +165,10 @@ impl ToolError {
         let kind = match self {
             Self::InvalidArguments => "invalid_arguments",
             Self::NotDescendant => "not_descendant",
-            Self::DaemonPaths => "daemon_paths",
+            Self::DaemonPaths(error @ PathsError::StateRootSocketPathTooLong { .. }) => {
+                return json!({"kind": "daemon_paths", "message": error.to_string()});
+            }
+            Self::DaemonPaths(_) => "daemon_paths",
             Self::DaemonTimeout | Self::Daemon(ClientError::HelloTimeout) => "daemon_timeout",
             Self::Daemon(ClientError::Rpc(err)) => {
                 return json!({"kind": "daemon_rpc", "code": err.code});
@@ -215,7 +218,7 @@ fn wait_duration(seconds: Option<u64>) -> Duration {
 
 async fn invoke(caller: &AgentId, tool: Tool, args: &Value) -> Result<Value, ToolError> {
     tool.validate(args)?;
-    let paths = commands::resolve_paths().map_err(|_| ToolError::DaemonPaths)?;
+    let paths = commands::resolve_paths().map_err(ToolError::DaemonPaths)?;
     if let Tool::Wait = tool {
         let id = agent_id(args)?;
         return wait(
