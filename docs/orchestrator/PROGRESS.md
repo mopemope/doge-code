@@ -29,6 +29,7 @@
 - 優先度 1 の actor 終了・再起動時の後始末、優先度 2 の並行操作、優先度 3 の診断・開発時の検査はレビュー対応まで完了。
 - Claude Code 2.1.334 と Codex CLI 0.173.0 の stdio を再記録し、検証済みバージョンを更新した。開始前中断とストリーミング中断の順序、Codex の再開後ターンと承認の選択肢を確認した。観測結果は下表と決定事項に記録した。
 - wire 再記録のレビューで、Claude の各入力に UUID を付け、開始前中断の旧結果が 1 秒の猶予後に届いても次ターンを終了させないようにした。UUID が列挙される wire は 2.1.334 で観測済み。猶予後の順序と再開起動失敗は合成テストで確認した。
+- Part 2 の受け入れで、信頼済みの `dgc.json` を変更した場合の起動拒否を `script_file_changed` に揃えた。初回の未信頼は `script_untrusted`。両方に信頼コマンドの案内を表示する。
 - 次はフェーズ A の保留項目を扱う。Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文と、idle 送信時の `user (queue)` 表示を確認する。その後、フェーズ B の方式を決める。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
@@ -819,6 +820,10 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 Part 2 のスクリプト起動エラー修正（Linux、Rust 1.99.0）
+  - 使い捨てワークスペースの既存の信頼と異なる設定で、修正前は `script_untrusted` を返していた。新規の CLI テストは理由コードのアサーションで失敗した。修正後は `script_file_changed` と再確認の案内を表示し、再信頼後に起動・停止できた。未信頼の起動は従来どおり拒否する。
+  - `bash scripts/verify.sh test script_start_rejects_changed_file_with_review_hint` と `bash scripts/verify.sh test untrusted_and_changed_files_cannot_start` が成功。`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 846 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ検査、Python 40 件）が成功。
 
 - 2026-12-02 wire 再記録のレビュー対応（Linux、Rust 1.99.0）
   - `bash scripts/verify.sh test claude_interrupt_queued_prompt_after_grace_preserves_replacement` は修正前に失敗。旧 `aborted_streaming` が次ターンのエラーと完了になり、次ターン自身の本文が欠けた。UUID が receipt に入る修正後は次ターンの本文と完了を確認した。receipt 省略時の旧入力の追跡と、initialize 応答前に失敗する再開の `Spawn` エラーも確認した。

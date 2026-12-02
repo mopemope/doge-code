@@ -337,7 +337,7 @@ async fn untrusted_and_changed_files_cannot_start() {
         .expect_err("changed");
     assert_eq!(
         (changed.code(), changed.to_string().as_str()),
-        (INVALID_STATE, "script_untrusted")
+        (INVALID_STATE, "script_file_changed")
     );
 }
 

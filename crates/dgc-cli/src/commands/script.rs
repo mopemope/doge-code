@@ -80,10 +80,16 @@ pub async fn run(command: ScriptCommand, json: bool) -> CliResult<ExitCode> {
             };
             match client.call::<_, Value>(SCRIPT_START, &params).await {
                 Ok(_) => write_line!("started {}", output::escape_line(&params.name))?,
-                Err(error) if invalid_state(&error, "script_untrusted") => {
+                Err(ClientError::Rpc(error))
+                    if error.code == INVALID_STATE
+                        && matches!(
+                            error.message.as_str(),
+                            "script_untrusted" | "script_file_changed"
+                        ) =>
+                {
                     return Err(format!(
-                        "script_untrusted. Run `dgc script trust --workspace {}` to review dgc.json",
-                        params.workspace_id
+                        "{}. Run `dgc script trust --workspace {}` to review dgc.json",
+                        error.message, params.workspace_id
                     )
                     .into());
                 }

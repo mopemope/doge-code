@@ -562,9 +562,12 @@ against the changed files with the daemon's environment, outside any sandbox.
 
 All worktrees of a project share its trust history, which keeps the 16 most
 recently trusted contents. Any byte change requires confirmation again
-unless that exact content is still in the project's trust history. If the
-file changes while you review it, the trust command asks you to review the
-new content.
+unless that exact content is still in the project's trust history. Starting
+a script before the first trust confirmation returns `script_untrusted`.
+If a project has trusted contents and the current file is outside that
+history, starting a script returns `script_file_changed` and asks you to
+review the file again. If the file changes during a trust confirmation, the
+trust command asks you to review the new content.
 
 The daemon launches `/bin/sh -c` in a dedicated process group with standard
 input redirected from `/dev/null`. Scripts inherit the daemon's environment
