@@ -22,7 +22,7 @@
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
 - 検証（Linux、Rust 1.99.0）: 修正前に新規 2 テストがそれぞれ誤受理で失敗。修正後は `bash scripts/verify.sh test rejects_invalid_model` が 3 件成功、`bash scripts/verify.sh rust` が fmt・Clippy・792 テスト成功、`bash scripts/verify.sh guidance` が成功。ローカル検証では実プロバイダと macOS は未実行。
 - 独立レビューで、README に明示モデルがプロファイルより優先されることを明記した。新規 2 テストはモデル検証のエラー文まで照合し、他のパラメーターエラーで通ることを防ぐ。
-- M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。
+- M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。レビュー対応で、中断時に取り消された承認の通知がバッファに残っていても、一覧に再登録されないようにした。
 - 次の開発タスクは Claude 中断後のイベント順序の確認。その後、actor 終了時の保留権限と live エントリの後始末を個別に確認する。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
@@ -143,6 +143,8 @@
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
 - 2026-12-02（M1 Task 12 の保留指摘への裁定）: Codex の中断中に対象ターンの `turn/completed` が届き、その後に `-32600` 以外のエラーが返った場合は、通常の完了イベントを届けて中断を成功として扱う。完了が未着なら中断中の抑制を解除し、プロバイダのエラーコードを本文抜きで返す。actor は回答済みの承認を `cancelled` として取り消し、固定の `interrupt_failed` を記録する。キューは保持し、ターン完了時に次の入力を送る。後続の承認は通常どおり提示する。成功応答と `-32600` には従来の中断処理を適用する。
+
+- 2026-12-02（Codex 中断失敗のレビュー対応）: actor はバッファから承認通知を受け取った時点で照合する。Codex は、中断での取消やターン終了で項目を取り除く既存の保留承認マップを使う。取消 ID の履歴は追加せず、エラー後に届く新規承認は通常どおり提示する。
 
 - 2026-11-27 (M6 最終レビュー裁定): プロファイル解決後もモード未指定の子は、スケジュールと共通の既定値（Claude `manual`、Codex `workspace-write`）を起動と保存に使う。モード未指定のルートは従来の起動経路を使う。`agent.create` のモデルは先頭 `-` と UTF-8 で 256 バイトを超す値を `INVALID_PARAMS` で拒否する。2026-11-27 参照。[Claude Code の権限モード](https://code.claude.com/docs/en/permissions#permission-modes) [Codex 設定リファレンス](https://learn.chatgpt.com/docs/config-file/config-reference)
 - 2026-11-27 (M6 最終レビュー裁定): Codex は有効なターンに結び付かない MCP elicitation に `cancel` を返し、フォームの `decline` と同じ固定文面の `Error` を記録する。MCP のツールタスクがパニックした場合は Tokio のタスク ID から対応するリクエスト ID を取得し、固定文面で JSON-RPC `-32603` を返す。2026-11-27 参照。[Codex App Server](https://learn.chatgpt.com/docs/app-server#mcp-server-elicitation-requests) [Tokio JoinSet](https://docs.rs/tokio/1.53.3/tokio/task/struct.JoinSet.html#method.join_next_with_id) [JSON-RPC 2.0](https://www.jsonrpc.org/specification#error_object)
@@ -774,6 +776,10 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 Codex 中断失敗のレビュー対応（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test codex_interrupt` は修正前に 7 件成功、バッファ内の取消済み承認のテストが失敗。修正後は 8 件成功。完了通知が `{}` と `-32600` に先行する順序も検証した。
+  - `cargo test --locked -p dgc-daemon --test codex_adapter --test agent_manager --test server` は計 131 件成功。`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 797 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。作業フォルダに `fix1-*.log` を保存した。実プロバイダと macOS は未実行。
 
 - 2026-12-02 M1 Task 12 の Codex 中断失敗修正（Linux、Rust 1.99.0）
   - `bash scripts/verify.sh test codex_interrupt_error` は修正前に 3 件失敗、修正後に 3 件成功。完了通知とエラーの両順序、承認の取消、次の送信とキューの再開を確認した。
@@ -1437,7 +1443,7 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 10: minor (deferred): tests hard-code sorted-key output (preserve_order unification risk); uncaptured ${name} in expect matches literally (should exit 2); capture line extra keys ignored; stdin read error treated as EOF; lossy UTF-8 on input
 - Task 11: minor (deferred): deny sent before interrupt success known (manager leaves pending on interrupt Protocol error); interrupt internal bound can exceed manager 30s with many pending permissions; full event channel blocks control_response; plan's verify.sh filter name
 - Task 11: minor (deferred, consider re-grade at final review): idle-skip in interrupt() races reader delivery — TurnCompleted can arrive after interrupt returns (contract breach, sub-µs window, affects Steer→interrupt_and_send); init-reset relies on unrecorded "result1 before init2" ordering
-- Task 12: minor (deferred, consider re-grade at final review): interrupt failing with non-32600 error leaves agent Running (TurnCompleted already dropped)（2026-12-02 解消）; untested race paths (interrupt completed-then-32600, usage correlation by turn id) — testable with fake; chunked message with empty remainder emits no final:true; deltas/approvals without turnId stored under "" never cleared; duplicated process-session plumbing between claude.rs and codex.rs (codex.rs 1187 lines); timing-dependent quiet-period drains in tests
+- Task 12: minor (deferred, consider re-grade at final review): interrupt failing with non-32600 error leaves agent Running (TurnCompleted already dropped)（2026-12-02 解消）; untested race paths (interrupt completed-then-32600（2026-12-02 合成テスト追加）, usage correlation by turn id) — testable with fake; chunked message with empty remainder emits no final:true; deltas/approvals without turnId stored under "" never cleared; duplicated process-session plumbing between claude.rs and codex.rs (codex.rs 1187 lines); timing-dependent quiet-period drains in tests
 - Task 12: minor (deferred): steer fallback logs only debug (could hide a malformed steer); per-turn usage correlation untested
 - Task 13: minor (deferred): lagged next_seq imprecise for live-only subscriptions; concurrent resume can leave an agent running in an archived workspace; --version probe buffers unbounded stdout and kills only direct child (reuse process-group kill); missing tests (unsubscribe stops delivery, all-agents subscription, follow exit 1 on Failed / WaitingPermission continues); resolve.rs ETXTBSY flake risk; idle subscription connections accumulate after lag
 - Task 13: minor (deferred): non-autostart CLI calls during daemon startup block up to 15s then HelloTimeout; connect_or_spawn worst case can exceed SPAWN_WAIT; bind→chmod umask window (mitigated by 0700 dir; umask(0o177) around bind would harden)

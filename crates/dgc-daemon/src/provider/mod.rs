@@ -13,7 +13,7 @@
 //!   for any reason other than [`ProviderSession::shutdown`]; the manager then
 //!   marks the agent failed. Closing the event channel without it counts as an
 //!   unexpected exit.
-//! - After [`ProviderSession::interrupt`] returns, the adapter must not emit
+//! - After [`ProviderSession::interrupt`] returns `Ok`, the adapter must not emit
 //!   `TurnCompleted` or `PermissionRequested` for the interrupted turn: the
 //!   manager treats the agent as idle (or already running the next turn) at
 //!   that point. Such events buffered before `interrupt` returned are
@@ -21,6 +21,8 @@
 //!   change, `PermissionRequested` is dropped). Permission requests
 //!   outstanding at interrupt are treated as cancelled; the adapter answers
 //!   them to the provider if its protocol needs that.
+//!   On `Err` the turn continues and later events, including its completion
+//!   and new permission requests, are delivered normally.
 //! - `start` and every session method must complete in bounded time. The
 //!   manager enforces bounds (`agent::ProviderTimeouts`): a call that exceeds
 //!   its bound fails the agent and the session is shut down.
@@ -167,6 +169,13 @@ pub trait ProviderSession: Send {
 
     /// Stop the running turn (see the module contract).
     fn interrupt(&mut self) -> BoxFut<'_, Result<(), ProviderError>>;
+
+    /// Whether a buffered permission request still needs a response. Adapters
+    /// may override this when their reader can queue events for requests that
+    /// are cleared before the actor sees them.
+    fn permission_is_pending(&self, _provider_request_id: &str) -> bool {
+        true
+    }
 
     fn respond_permission<'a>(
         &'a mut self,

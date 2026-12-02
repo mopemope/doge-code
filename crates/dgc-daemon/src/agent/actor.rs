@@ -607,7 +607,9 @@ impl Actor {
                 summary,
                 raw,
             } => {
-                self.request_permission(provider_request_id, kind, summary, raw);
+                if self.session.permission_is_pending(&provider_request_id) {
+                    self.request_permission(provider_request_id, kind, summary, raw);
+                }
                 Flow::Continue
             }
             ProviderEvent::TurnCompleted { usage } => self.turn_completed(usage).await,

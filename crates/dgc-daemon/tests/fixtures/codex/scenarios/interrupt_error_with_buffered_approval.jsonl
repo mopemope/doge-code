@@ -1,0 +1,26 @@
+// SYNTHETIC: shaped from interrupt_error_with_pending_approval.jsonl and ../steer.jsonl.
+// A test-only steer gates the first approval inside the actor interrupt command.
+// The steer reply follows the approval so it is buffered before adapter interrupt.
+// The second approval arrives after the interrupt error and must still be relayed.
+{"expect_args":["app-server"]}
+{"expect":{"method":"initialize","id":"${ANY}","params":{"clientInfo":{"name":"dgc"}}}}
+{"capture":"init","path":"/id"}
+{"send":{"id":"${init}","result":{"userAgent":"dgc/0.172.0","codexHome":"/home/USER/.codex","platformFamily":"unix","platformOs":"linux"}}}
+{"expect":{"method":"initialized"}}
+{"expect":{"method":"thread/start","id":"${ANY}","params":{"approvalPolicy":"on-request","sandbox":"workspace-write","model":"gpt-6-luna"}}}
+{"capture":"thread","path":"/id"}
+{"send":{"id":"${thread}","result":{"thread":{"id":"synthetic-thread"}}}}
+{"expect":{"method":"turn/start","id":"${ANY}","params":{"threadId":"synthetic-thread","input":[{"type":"text","text":"Reply with exactly the word: pong"}]}}}
+{"capture":"first","path":"/id"}
+{"send":{"id":"${first}","result":{"turn":{"id":"synthetic-turn-1","items":[],"status":"inProgress","error":null}}}}
+{"expect":{"method":"turn/steer","id":"${ANY}","params":{"threadId":"synthetic-thread","expectedTurnId":"synthetic-turn-1","input":[{"type":"text","text":"Continue the current turn"}]}}}
+{"capture":"steer","path":"/id"}
+{"send":{"method":"item/commandExecution/requestApproval","id":0,"params":{"threadId":"synthetic-thread","turnId":"synthetic-turn-1","itemId":"synthetic-command-0","command":"pwd","cwd":"/WORKSPACE","availableDecisions":["accept","cancel"]}}}
+{"send":{"id":"${steer}","result":{"turnId":"synthetic-turn-1"}}}
+{"expect":{"id":0,"result":{"decision":"cancel"}}}
+{"expect":{"method":"turn/interrupt","id":"${ANY}","params":{"threadId":"synthetic-thread","turnId":"synthetic-turn-1"}}}
+{"capture":"interrupt","path":"/id"}
+{"send":{"id":"${interrupt}","error":{"code":-32603,"message":"synthetic private interrupt detail"}}}
+{"send":{"method":"item/commandExecution/requestApproval","id":1,"params":{"threadId":"synthetic-thread","turnId":"synthetic-turn-1","itemId":"synthetic-command-1","command":"ls","cwd":"/WORKSPACE","availableDecisions":["accept","decline"]}}}
+{"expect":{"id":1,"result":{"decision":"decline"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"synthetic-thread","turn":{"id":"synthetic-turn-1","items":[],"status":"completed","error":null}}}}

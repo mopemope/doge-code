@@ -51,6 +51,9 @@
 //!     For other errors, a completion received during the call is delivered
 //!     before returning success. If the turn is still running, its events
 //!     resume and the interrupt returns the error code.
+//!     A process exit or RPC timeout with a held completion also publishes
+//!     that completion and returns `Ok`. An unexpected process exit still
+//!     emits `Exited` once.
 //!   - `shutdown` answers pending MCP elicitations with `cancel` before
 //!     closing stdin.
 //! - Event mapping (server → [`ProviderEvent`]):
@@ -857,6 +860,15 @@ impl ProviderSession for CodexSession {
             }
             result
         })
+    }
+
+    fn permission_is_pending(&self, provider_request_id: &str) -> bool {
+        // Interrupt removes cancelled approvals from this map even when the
+        // reader has already queued the corresponding permission event.
+        self.shared
+            .state()
+            .approvals
+            .contains_key(provider_request_id)
     }
 
     fn respond_permission<'a>(

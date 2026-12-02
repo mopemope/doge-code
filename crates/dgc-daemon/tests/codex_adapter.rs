@@ -32,7 +32,7 @@ use dgc_protocol::rpc::NOT_FOUND;
 use dgc_protocol::{MAX_PERMISSION_RAW_BYTES, MAX_SUMMARY_BYTES};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
 #[path = "support/provider_args.rs"]
@@ -1374,6 +1374,69 @@ async fn codex_manager_simple_turn() {
 const AFTER_INTERRUPT_PROMPT: &str = "Reply with exactly the word: ready";
 const CONTINUE_TURN: &str = "Continue the current turn";
 
+struct ApprovalDuringInterruptAdapter(CodexAdapter);
+
+impl ProviderAdapter for ApprovalDuringInterruptAdapter {
+    fn kind(&self) -> ProviderKind {
+        self.0.kind()
+    }
+
+    fn validate_mode(&self, mode: Option<&str>) -> Result<bool, String> {
+        self.0.validate_mode(mode)
+    }
+
+    fn start(
+        &self,
+        spec: AgentSpec,
+    ) -> BoxFut<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
+        Box::pin(async move {
+            let session = self.0.start(spec).await?;
+            Ok(Box::new(ApprovalDuringInterruptSession(session)) as Box<dyn ProviderSession>)
+        })
+    }
+}
+
+struct ApprovalDuringInterruptSession(Box<dyn ProviderSession>);
+
+impl ProviderSession for ApprovalDuringInterruptSession {
+    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
+        self.0.send_user(text)
+    }
+
+    fn steer<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<bool, ProviderError>> {
+        self.0.steer(text)
+    }
+
+    fn interrupt(&mut self) -> BoxFut<'_, Result<(), ProviderError>> {
+        Box::pin(async {
+            // The reader has enqueued the approval by the time it handles
+            // the steer reply. The actor is already inside its interrupt.
+            assert!(self.0.steer(CONTINUE_TURN).await.expect("gate approval"));
+            self.0.interrupt().await
+        })
+    }
+
+    fn permission_is_pending(&self, request_id: &str) -> bool {
+        self.0.permission_is_pending(request_id)
+    }
+
+    fn respond_permission<'a>(
+        &'a mut self,
+        request_id: &'a str,
+        decision: Decision,
+    ) -> BoxFut<'a, Result<(), ProviderError>> {
+        self.0.respond_permission(request_id, decision)
+    }
+
+    fn events(&mut self) -> &mut mpsc::Receiver<ProviderEvent> {
+        self.0.events()
+    }
+
+    fn shutdown(&mut self) -> BoxFut<'_, Result<(), ProviderError>> {
+        self.0.shutdown()
+    }
+}
+
 async fn wait_for_state_event(events: &mut broadcast::Receiver<AgentEvent>, state: AgentState) {
     timeout(EVENT_WAIT, async {
         loop {
@@ -1420,27 +1483,25 @@ async fn codex_interrupt_error_after_turn_completed_recovers() {
     let agent = h.create(Some(MODEL), PONG).await;
     wait_for_state_event(&mut live, AgentState::Running).await;
 
-    let interrupted = handlers::agent_interrupt(&h.manager, json!({"id": agent.id})).await;
-    let state = h.manager.get(&agent.id).expect("agent").state;
-    let completed = completion_count(&h.events(&agent.id));
+    handlers::agent_interrupt(&h.manager, json!({"id": agent.id}))
+        .await
+        .expect("the turn already completed");
+    wait_for_state_event(&mut live, AgentState::Idle).await;
+    assert_eq!(
+        h.manager.get(&agent.id).expect("agent").state,
+        AgentState::Idle
+    );
+    assert_eq!(completion_count(&h.events(&agent.id)), 1);
     let pending = handlers::permission_list(&h.manager, json!({"agent_id": agent.id}))
         .expect("permission.list");
-    let next = send_to_codex(&h, &agent.id, AFTER_INTERRUPT_PROMPT, SendBehavior::Queue).await;
-    eprintln!(
-        "{interrupted:?}, state={state:?}, completed={completed}, send={next:?}, pending={pending}"
+    assert_eq!(pending, json!({"permissions": []}));
+    assert_eq!(
+        send_to_codex(&h, &agent.id, AFTER_INTERRUPT_PROMPT, SendBehavior::Queue).await,
+        SendOutcome::Sent
     );
-    if next == SendOutcome::Sent {
-        // This receiver still contains the Idle event from interrupt.
-        wait_for_state_event(&mut live, AgentState::Idle).await;
-        wait_for_state_event(&mut live, AgentState::Idle).await;
-    }
+    wait_for_state_event(&mut live, AgentState::Idle).await;
     h.manager.shutdown_all(EVENT_WAIT).await;
 
-    interrupted.expect("the turn already completed");
-    assert_eq!(state, AgentState::Idle);
-    assert_eq!(completed, 1);
-    assert_eq!(next, SendOutcome::Sent);
-    assert_eq!(pending, json!({"permissions": []}));
     assert_eq!(completion_count(&h.events(&agent.id)), 2);
 }
 
@@ -1457,9 +1518,6 @@ async fn codex_interrupt_error_while_turn_still_running_recovers() {
     let pending = handlers::permission_list(&h.manager, json!({"agent_id": agent.id}))
         .expect("permission.list");
     let queued = send_to_codex(&h, &agent.id, AFTER_INTERRUPT_PROMPT, SendBehavior::Queue).await;
-    eprintln!(
-        "{interrupted:?}, state={state:?}, errors={errors:?}, send={queued:?}, pending={pending}"
-    );
 
     // The fake emits turn/completed only after this steer reaches it.
     let steered = send_to_codex(&h, &agent.id, CONTINUE_TURN, SendBehavior::Steer).await;
@@ -1510,13 +1568,6 @@ async fn codex_interrupt_error_with_pending_approval_resolves_it() {
     .await;
     // The fake expects exactly one cancel before the interrupt, then this steer.
     let steered = send_to_codex(&h, &agent.id, CONTINUE_TURN, SendBehavior::Steer).await;
-    eprintln!(
-        "{interrupted:?}, state={state:?}, send_before={queued:?}, send_after={steered:?}, pending_count={}, cancelled={cancelled}, respond={response:?}",
-        pending["permissions"]
-            .as_array()
-            .expect("permissions array")
-            .len()
-    );
 
     wait_for_state_event(&mut live, AgentState::Idle).await;
     h.manager.shutdown_all(EVENT_WAIT).await;
@@ -1530,6 +1581,80 @@ async fn codex_interrupt_error_with_pending_approval_resolves_it() {
     assert_eq!(queued, SendOutcome::Queued);
     assert_eq!(steered, SendOutcome::Steered);
     assert_eq!(completion_count(&h.events(&agent.id)), 2);
+}
+
+#[tokio::test]
+async fn codex_interrupt_error_drops_buffered_cancelled_approval() {
+    let h = Harness::new(ApprovalDuringInterruptAdapter(fake_adapter(
+        "interrupt_error_with_buffered_approval",
+    )));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(Some(MODEL), PONG).await;
+    wait_for_state_event(&mut live, AgentState::Running).await;
+
+    let interrupted = handlers::agent_interrupt(&h.manager, json!({"id": agent.id})).await;
+    let fresh = timeout(EVENT_WAIT, async {
+        loop {
+            let event = live.recv().await.expect("agent event");
+            if let EventKind::PermissionRequested { permission } = event.kind
+                && permission.summary == "ls"
+            {
+                break permission;
+            }
+        }
+    })
+    .await
+    .expect("approval after the interrupt error");
+    let pending = handlers::permission_list(&h.manager, json!({"agent_id": agent.id}))
+        .expect("permission.list");
+    handlers::permission_respond(&h.manager, json!({"id": fresh.id, "decision": "deny"}))
+        .await
+        .expect("deny the new approval");
+    wait_for_state_event(&mut live, AgentState::Idle).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
+
+    let error = interrupted.expect_err("the turn was still active");
+    assert!(error.message.contains("-32603"), "{error:?}");
+    assert_eq!(pending, json!({"permissions": [fresh]}));
+    let events = h.events(&agent.id);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, EventKind::PermissionRequested { .. }))
+            .count(),
+        1,
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_interrupt_success_replies_discard_an_earlier_completion() {
+    let h = Harness::new(fake_adapter("interrupt_replies_after_turn_completed"));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(Some(MODEL), PONG).await;
+    wait_for_state_event(&mut live, AgentState::Running).await;
+
+    // The same sequence runs for an empty success and then a -32600 reply.
+    for _ in 0..2 {
+        handlers::agent_interrupt(&h.manager, json!({"id": agent.id}))
+            .await
+            .expect("interrupt succeeded");
+        wait_for_state_event(&mut live, AgentState::Idle).await;
+        assert_eq!(completion_count(&h.events(&agent.id)), 0);
+        assert_eq!(
+            send_to_codex(&h, &agent.id, AFTER_INTERRUPT_PROMPT, SendBehavior::Queue).await,
+            SendOutcome::Sent
+        );
+        assert_eq!(completion_count(&h.events(&agent.id)), 0);
+        assert_eq!(
+            send_to_codex(&h, &agent.id, CONTINUE_TURN, SendBehavior::Steer).await,
+            SendOutcome::Steered
+        );
+    }
+
+    wait_for_state_event(&mut live, AgentState::Idle).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
+    assert_eq!(completion_count(&h.events(&agent.id)), 1);
 }
 
 /// Synthetic (see `codex_steer_rejected_on_ended_turn_returns_false`): a
