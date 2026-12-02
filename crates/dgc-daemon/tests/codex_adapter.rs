@@ -12,24 +12,27 @@ use std::time::Duration;
 
 use dgc_daemon::agent::AgentManager;
 use dgc_daemon::config::DaemonConfig;
+use dgc_daemon::handlers;
 use dgc_daemon::paths::DaemonPaths;
 use dgc_daemon::provider::codex::CodexAdapter;
 use dgc_daemon::provider::{
     AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
 };
 use dgc_daemon::store::Store;
-use dgc_protocol::event::EventKind;
+use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, ProjectId, WorkspaceId};
 use dgc_protocol::methods::{
     AgentCreateParams, AgentEventsParams, AgentSendParams, PermissionRespondParams,
 };
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, SendBehavior,
+    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, Resolution, SendBehavior,
     SendOutcome, Workspace, WorkspaceState,
 };
+use dgc_protocol::rpc::NOT_FOUND;
 use dgc_protocol::{MAX_PERMISSION_RAW_BYTES, MAX_SUMMARY_BYTES};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
+use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 #[path = "support/provider_args.rs"]
@@ -1366,6 +1369,167 @@ async fn codex_manager_simple_turn() {
         .expect("archive did not finish")
         .expect("archive");
     assert_eq!(archived.state, AgentState::Archived);
+}
+
+const AFTER_INTERRUPT_PROMPT: &str = "Reply with exactly the word: ready";
+const CONTINUE_TURN: &str = "Continue the current turn";
+
+async fn wait_for_state_event(events: &mut broadcast::Receiver<AgentEvent>, state: AgentState) {
+    timeout(EVENT_WAIT, async {
+        loop {
+            let event = events.recv().await.expect("agent event");
+            if event.kind == (EventKind::StateChanged { state }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("agent did not reach {state:?}"));
+}
+
+fn completion_count(events: &[EventKind]) -> usize {
+    events
+        .iter()
+        .filter(|kind| matches!(kind, EventKind::TurnCompleted { .. }))
+        .count()
+}
+
+async fn send_to_codex(
+    h: &Harness,
+    id: &AgentId,
+    text: &str,
+    behavior: SendBehavior,
+) -> SendOutcome {
+    timeout(
+        EVENT_WAIT,
+        h.manager.send(AgentSendParams {
+            agent_id: id.clone(),
+            text: text.to_owned(),
+            behavior,
+        }),
+    )
+    .await
+    .expect("send did not finish")
+    .expect("send")
+}
+
+#[tokio::test]
+async fn codex_interrupt_error_after_turn_completed_recovers() {
+    let h = Harness::new(fake_adapter("interrupt_error_after_turn_completed"));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(Some(MODEL), PONG).await;
+    wait_for_state_event(&mut live, AgentState::Running).await;
+
+    let interrupted = handlers::agent_interrupt(&h.manager, json!({"id": agent.id})).await;
+    let state = h.manager.get(&agent.id).expect("agent").state;
+    let completed = completion_count(&h.events(&agent.id));
+    let pending = handlers::permission_list(&h.manager, json!({"agent_id": agent.id}))
+        .expect("permission.list");
+    let next = send_to_codex(&h, &agent.id, AFTER_INTERRUPT_PROMPT, SendBehavior::Queue).await;
+    eprintln!(
+        "{interrupted:?}, state={state:?}, completed={completed}, send={next:?}, pending={pending}"
+    );
+    if next == SendOutcome::Sent {
+        // This receiver still contains the Idle event from interrupt.
+        wait_for_state_event(&mut live, AgentState::Idle).await;
+        wait_for_state_event(&mut live, AgentState::Idle).await;
+    }
+    h.manager.shutdown_all(EVENT_WAIT).await;
+
+    interrupted.expect("the turn already completed");
+    assert_eq!(state, AgentState::Idle);
+    assert_eq!(completed, 1);
+    assert_eq!(next, SendOutcome::Sent);
+    assert_eq!(pending, json!({"permissions": []}));
+    assert_eq!(completion_count(&h.events(&agent.id)), 2);
+}
+
+#[tokio::test]
+async fn codex_interrupt_error_while_turn_still_running_recovers() {
+    let h = Harness::new(fake_adapter("interrupt_error_while_turn_running"));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(Some(MODEL), PONG).await;
+    wait_for_state_event(&mut live, AgentState::Running).await;
+
+    let interrupted = handlers::agent_interrupt(&h.manager, json!({"id": agent.id})).await;
+    let state = h.manager.get(&agent.id).expect("agent").state;
+    let errors = h.error_messages(&agent.id);
+    let pending = handlers::permission_list(&h.manager, json!({"agent_id": agent.id}))
+        .expect("permission.list");
+    let queued = send_to_codex(&h, &agent.id, AFTER_INTERRUPT_PROMPT, SendBehavior::Queue).await;
+    eprintln!(
+        "{interrupted:?}, state={state:?}, errors={errors:?}, send={queued:?}, pending={pending}"
+    );
+
+    // The fake emits turn/completed only after this steer reaches it.
+    let steered = send_to_codex(&h, &agent.id, CONTINUE_TURN, SendBehavior::Steer).await;
+    wait_for_state_event(&mut live, AgentState::Idle).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
+
+    let error = interrupted.expect_err("the turn was still active");
+    assert!(error.message.contains("-32603"), "{error:?}");
+    assert_eq!(state, AgentState::Running);
+    assert_eq!(errors, ["interrupt_failed"]);
+    assert!(
+        !error.message.contains("synthetic private interrupt detail"),
+        "{error:?}"
+    );
+    assert_eq!(queued, SendOutcome::Queued);
+    assert_eq!(steered, SendOutcome::Steered);
+    assert_eq!(pending, json!({"permissions": []}));
+    assert_eq!(completion_count(&h.events(&agent.id)), 2);
+}
+
+#[tokio::test]
+async fn codex_interrupt_error_with_pending_approval_resolves_it() {
+    let h = Harness::new(fake_adapter("interrupt_error_with_pending_approval"));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(Some(MODEL), PONG).await;
+    wait_for_state_event(&mut live, AgentState::WaitingPermission).await;
+    let permission = h
+        .manager
+        .pending_permissions(Some(agent.id.clone()))
+        .pop()
+        .expect("pending command approval");
+    let queued = send_to_codex(&h, &agent.id, AFTER_INTERRUPT_PROMPT, SendBehavior::Queue).await;
+
+    let interrupted = handlers::agent_interrupt(&h.manager, json!({"id": agent.id})).await;
+    let state = h.manager.get(&agent.id).expect("agent").state;
+    let pending = handlers::permission_list(&h.manager, json!({"agent_id": agent.id}))
+        .expect("permission.list");
+    let cancelled = h
+        .events(&agent.id)
+        .contains(&EventKind::PermissionResolved {
+            id: permission.id.clone(),
+            resolution: Resolution::Cancelled,
+        });
+    let response = handlers::permission_respond(
+        &h.manager,
+        json!({"id": permission.id, "decision": "allow"}),
+    )
+    .await;
+    // The fake expects exactly one cancel before the interrupt, then this steer.
+    let steered = send_to_codex(&h, &agent.id, CONTINUE_TURN, SendBehavior::Steer).await;
+    eprintln!(
+        "{interrupted:?}, state={state:?}, send_before={queued:?}, send_after={steered:?}, pending_count={}, cancelled={cancelled}, respond={response:?}",
+        pending["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .len()
+    );
+
+    wait_for_state_event(&mut live, AgentState::Idle).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
+
+    let error = interrupted.expect_err("the turn was still active");
+    assert!(error.message.contains("-32603"), "{error:?}");
+    assert_eq!(state, AgentState::Running);
+    assert!(cancelled, "permission should be resolved as cancelled");
+    assert_eq!(pending, json!({"permissions": []}));
+    assert_eq!(response.expect_err("stale approval").code, NOT_FOUND);
+    assert_eq!(queued, SendOutcome::Queued);
+    assert_eq!(steered, SendOutcome::Steered);
+    assert_eq!(completion_count(&h.events(&agent.id)), 2);
 }
 
 /// Synthetic (see `codex_steer_rejected_on_ended_turn_returns_false`): a

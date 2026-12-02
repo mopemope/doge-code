@@ -365,6 +365,13 @@ dgc → `{"method":"turn/interrupt","id":4,"params":{"threadId":"..","turnId":".
 中断時に流れていた agentMessage には `item/completed` が**来ない**（delta も止まる）。
 アクティブなターンが無いときは `{"error":{"code":-32600,"message":"no active turn to interrupt"},"id":4}`。
 
+`turn/interrupt` が `-32603` を返す異常系は、Codex CLI 0.172.0 の wire 記録から組み立てた
+次の合成シナリオで確認する。
+
+- `codex/scenarios/interrupt_error_after_turn_completed.jsonl` はエラー応答より先に完了通知が届く順序を再現する。
+- `codex/scenarios/interrupt_error_while_turn_running.jsonl` はエラー応答が先に届く順序を再現し、steer を合図に完了を通知する。
+- `codex/scenarios/interrupt_error_with_pending_approval.jsonl` は中断 RPC の前に承認の `cancel` を 1 回受信することを確認する。完了通知は中断後の steer まで待つ。
+
 ### Steer
 
 dgc → `{"method":"turn/steer","id":4,"params":{"threadId":"..","expectedTurnId":"<現ターン id>","input":[{"type":"text","text":".."}]}}`

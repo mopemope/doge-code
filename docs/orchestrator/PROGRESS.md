@@ -22,7 +22,8 @@
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
 - 検証（Linux、Rust 1.99.0）: 修正前に新規 2 テストがそれぞれ誤受理で失敗。修正後は `bash scripts/verify.sh test rejects_invalid_model` が 3 件成功、`bash scripts/verify.sh rust` が fmt・Clippy・792 テスト成功、`bash scripts/verify.sh guidance` が成功。ローカル検証では実プロバイダと macOS は未実行。
 - 独立レビューで、README に明示モデルがプロファイルより優先されることを明記した。新規 2 テストはモデル検証のエラー文まで照合し、他のパラメーターエラーで通ることを防ぐ。
-- 次の開発タスク: M1 Task 12 の Codex 中断失敗を偽プロバイダで再検証する。進行中のターンに対して `turn/completed` と `turn/interrupt` のエラー（-32600 以外）が続いたとき、エージェントの状態と次の送信可否を確認する。
+- M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。
+- 次の開発タスクは Claude 中断後のイベント順序の確認。その後、actor 終了時の保留権限と live エントリの後始末を個別に確認する。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
 
@@ -30,7 +31,7 @@
 
 | 優先順 | 対象 | 判断と確認方法 |
 |---|---|---|
-| 1 | 中断・復旧（M1 Task 8、11、12） | 上記の Codex 中断失敗を先に再現する。続いて Claude の中断後のイベント順序、actor 終了時の保留権限と live エントリの後始末を個別に確認する。 |
+| 1 | 中断・復旧（M1 Task 8、11、12） | Codex 中断失敗は対応済み。次に Claude の中断後のイベント順序、続いて actor 終了時の保留権限と live エントリの後始末を個別に確認する。 |
 | 2 | 並行操作（M1 Task 13、M5 Task 2、M6 Task 2） | workspace archive と resume の競合、schedule の tick/run/remove の競合を対象に、永続状態と実行中エージェントの整合性を検査する。MCP の並行待機に上限を設けるかは、必要な接続数とキャンセル時の解放を確認して決める。 |
 | 3 | 診断・開発時の検査（M0、M1 Task 14） | 長い `DGC_STATE_ROOT` の診断、版の直書き、Clippy の検査対象が空になるテストは個別に扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
@@ -140,6 +141,8 @@
 
 - 2026-11-27 (M6 計画): ユーザー決定。MCP に出すのはサブエージェントの操作だけ（権限応答、スクリプト、スケジュール、プロジェクト、ワークスペースは出さない）。子のモードは親より緩くしない（自動承認系は親が自動承認のときだけ）。MCP は `--mcp` かプロファイルの `mcp = true` で明示したエージェントだけに付ける。子は親と同じワークスペースで動く。
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-02（M1 Task 12 の保留指摘への裁定）: Codex の中断中に対象ターンの `turn/completed` が届き、その後に `-32600` 以外のエラーが返った場合は、通常の完了イベントを届けて中断を成功として扱う。完了が未着なら中断中の抑制を解除し、プロバイダのエラーコードを本文抜きで返す。actor は回答済みの承認を `cancelled` として取り消し、固定の `interrupt_failed` を記録する。キューは保持し、ターン完了時に次の入力を送る。後続の承認は通常どおり提示する。成功応答と `-32600` には従来の中断処理を適用する。
 
 - 2026-11-27 (M6 最終レビュー裁定): プロファイル解決後もモード未指定の子は、スケジュールと共通の既定値（Claude `manual`、Codex `workspace-write`）を起動と保存に使う。モード未指定のルートは従来の起動経路を使う。`agent.create` のモデルは先頭 `-` と UTF-8 で 256 バイトを超す値を `INVALID_PARAMS` で拒否する。2026-11-27 参照。[Claude Code の権限モード](https://code.claude.com/docs/en/permissions#permission-modes) [Codex 設定リファレンス](https://learn.chatgpt.com/docs/config-file/config-reference)
 - 2026-11-27 (M6 最終レビュー裁定): Codex は有効なターンに結び付かない MCP elicitation に `cancel` を返し、フォームの `decline` と同じ固定文面の `Error` を記録する。MCP のツールタスクがパニックした場合は Tokio のタスク ID から対応するリクエスト ID を取得し、固定文面で JSON-RPC `-32603` を返す。2026-11-27 参照。[Codex App Server](https://learn.chatgpt.com/docs/app-server#mcp-server-elicitation-requests) [Tokio JoinSet](https://docs.rs/tokio/1.53.3/tokio/task/struct.JoinSet.html#method.join_next_with_id) [JSON-RPC 2.0](https://www.jsonrpc.org/specification#error_object)
@@ -771,6 +774,11 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 M1 Task 12 の Codex 中断失敗修正（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test codex_interrupt_error` は修正前に 3 件失敗、修正後に 3 件成功。完了通知とエラーの両順序、承認の取消、次の送信とキューの再開を確認した。
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider` と `cargo test --locked -p dgc-daemon --test codex_adapter --test agent_manager --test server` が成功。対象は計 129 件。
+  - `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 795 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。ログは作業フォルダに保存した。実プロバイダと macOS は未実行。
 
 - 2026-11-27 M6 最終レビュー修正（Linux、Rust 1.99.0）
   - RED/GREEN で子の起動モードと保存値、ターン外 elicitation の固定エラー、モデル検証、MCP パニック後のリクエスト ID 付き応答を確認した。対象の `agent_manager` 56 件、`claude_adapter` 24 件、`codex_adapter` 37 件、MCP の結合 20 件・単体 2 件が PASS。
@@ -1429,14 +1437,14 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 10: minor (deferred): tests hard-code sorted-key output (preserve_order unification risk); uncaptured ${name} in expect matches literally (should exit 2); capture line extra keys ignored; stdin read error treated as EOF; lossy UTF-8 on input
 - Task 11: minor (deferred): deny sent before interrupt success known (manager leaves pending on interrupt Protocol error); interrupt internal bound can exceed manager 30s with many pending permissions; full event channel blocks control_response; plan's verify.sh filter name
 - Task 11: minor (deferred, consider re-grade at final review): idle-skip in interrupt() races reader delivery — TurnCompleted can arrive after interrupt returns (contract breach, sub-µs window, affects Steer→interrupt_and_send); init-reset relies on unrecorded "result1 before init2" ordering
-- Task 12: minor (deferred, consider re-grade at final review): interrupt failing with non-32600 error leaves agent Running (TurnCompleted already dropped); untested race paths (interrupt completed-then-32600, usage correlation by turn id) — testable with fake; chunked message with empty remainder emits no final:true; deltas/approvals without turnId stored under "" never cleared; duplicated process-session plumbing between claude.rs and codex.rs (codex.rs 1187 lines); timing-dependent quiet-period drains in tests
+- Task 12: minor (deferred, consider re-grade at final review): interrupt failing with non-32600 error leaves agent Running (TurnCompleted already dropped)（2026-12-02 解消）; untested race paths (interrupt completed-then-32600, usage correlation by turn id) — testable with fake; chunked message with empty remainder emits no final:true; deltas/approvals without turnId stored under "" never cleared; duplicated process-session plumbing between claude.rs and codex.rs (codex.rs 1187 lines); timing-dependent quiet-period drains in tests
 - Task 12: minor (deferred): steer fallback logs only debug (could hide a malformed steer); per-turn usage correlation untested
 - Task 13: minor (deferred): lagged next_seq imprecise for live-only subscriptions; concurrent resume can leave an agent running in an archived workspace; --version probe buffers unbounded stdout and kills only direct child (reuse process-group kill); missing tests (unsubscribe stops delivery, all-agents subscription, follow exit 1 on Failed / WaitingPermission continues); resolve.rs ETXTBSY flake risk; idle subscription connections accumulate after lag
 - Task 13: minor (deferred): non-autostart CLI calls during daemon startup block up to 15s then HelloTimeout; connect_or_spawn worst case can exceed SPAWN_WAIT; bind→chmod umask window (mitigated by 0700 dir; umask(0o177) around bind would harden)
 - Task 14: minor (deferred): long DGC_STATE_ROOT → opaque SUN_LEN error (under() has no length check); `logs | head` panics on broken pipe; Claude final assistant_text after interrupt recorded after state idle; no TurnStarted event emitted though README lists it (M2 Task 1 で解消); idle sends print `user (queue)`; empty <repo>-<id> dir left after workspace archive; run --follow exit code not captured in acceptance
 - Task 14: minor (deferred): README lists `turn started` (never emitted; M2 Task 1 で emit するようになった) and omits `assistant (partial)` line; README socket fallback wording; systemd example lacks cgroup-stop note; C/D evidence summary-only, no-TCP check covers daemon pid only
 - Task 14: minor (deferred): README "does not log prompt text" true for daemon.log but events.jsonl stores prompts too — wording should say so
-- Final: minor (deferred): startup error loses stderr tail end when >4 KiB; restart loses pending permissions without permission_resolved{cancelled}; Claude AllowForSession recorded as allow_for_session but sent as allow; daemon stop STOP_WAIT 5s < shutdown ~7.5s; Shared::logs never evicts (M2 Task 1 で解消); Task 11 idle-skip race; Task 12 non-32600 interrupt failure leaves Running; start failure drops initial prompt（M4 Task 1 で解消）
+- Final: minor (deferred): startup error loses stderr tail end when >4 KiB; restart loses pending permissions without permission_resolved{cancelled}; Claude AllowForSession recorded as allow_for_session but sent as allow; daemon stop STOP_WAIT 5s < shutdown ~7.5s; Shared::logs never evicts (M2 Task 1 で解消); Task 11 idle-skip race; Task 12 non-32600 interrupt failure leaves Running（2026-12-02 解消）; start failure drops initial prompt（M4 Task 1 で解消）
 - Final: minor (deferred): create_workspace rollback uses branch -d (fresh branch can be left behind with --base other); structural test only matches os("--force")/os("-D") form; second archive check after agents archived can refuse (no loss); discard_queue save failure only warns; ToolCall.name / usage unbounded at source; pre-fix oversized legacy events end logs with an error; gitignored files removed by non-force archive (documented)
 
 ### コントローラの判断（Ruling）
