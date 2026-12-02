@@ -155,10 +155,12 @@ directory was deleted or moved, archiving one of its worktree workspaces (no
 `worktree kept on disk: PATH`: delete the leftover directory under
 `<worktrees>/` yourself. The project can then be removed.
 
-Agent creation, resume, and a handoff that starts an agent wait while their
-workspace is being archived. Once the archive succeeds, those requests are
-refused. Starts in other workspaces proceed independently. A handoff preview
-(`--dry-run`) can proceed during an archive while its source is available.
+Direct agent creation, resume, and a handoff that starts an agent wait
+while their workspace is being archived. Once the archive succeeds, dgc
+refuses those requests for that workspace. Direct creates, resumes, and
+handoffs in other workspaces proceed independently. Scheduled launches and
+script starts in every workspace wait for a running archive to finish. A
+handoff preview (`--dry-run`) can proceed while its source is available.
 
 ## Agents
 
