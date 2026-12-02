@@ -219,9 +219,17 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   2,048 events, dgc discards later output identified as part of the interrupted
   turn. dgc suppresses delayed completions identified as belonging to an
   interrupted Claude or Codex turn. dgc sends each Claude input with a UUID
-  so Claude can identify queued prompts in its interrupt response. Claude's
-  turn boundary can still be ambiguous when the response omits `still_queued`
-  and an unstarted prompt has no result. See the open receipt cases in
+  and keeps tracking an interrupted input whose UUID appears in
+  `still_queued`. An empty list can mean Claude cancelled the input while
+  queued or already took it and will still send its init and aborted result.
+  If the wait ends without that result, an explicit empty list lets dgc
+  treat the first `system/init` after sending a replacement as its start.
+  This is a heuristic. A slow `UserPromptSubmit` hook could delay the old init
+  until after the wait. dgc could then mistake it for the replacement's init
+  and attribute the old result to the replacement.
+  The observed old init and result arrived within the wait. The boundary can
+  also be ambiguous when the response omits `still_queued` and the old
+  unstarted input never produces a result. See the open receipt cases in
   [PROGRESS.md](docs/orchestrator/PROGRESS.md#決定事項).
 
 ### Sub-agents (MCP)

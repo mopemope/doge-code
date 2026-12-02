@@ -205,26 +205,35 @@ CLI → 次の順（`interrupt.jsonl`）:
 プロセスは生きたままで、次の `user` 入力で通常どおり次のターンが動く（同じ `session_id`）。
 中断までに完了した `assistant` 行は無かった（thinking 中に中断）。
 
-開始前の中断では、最初の入力から 0.1 ms 以内に中断を送信した。応答は UUID なしで
+Part 1 の開始前中断では、最初の入力から 0.1 ms 以内に中断を送信した。応答は UUID なしで
 `still_queued: []`、トップレベルに UUID を付けた場合はその UUID 1 件だった。
 応答直後に次の入力を送信した両試行で、旧 `system/init` → 旧 `result`（`aborted_streaming`）
 → 次の `system/init` → 次の `result`（`ok`）の順。旧 `result` は中断要求から約 54〜57 ms で届いた。
-UUID で待機中の入力を識別できた。旧ターンの `init` が応答後 1 秒の猶予を越える順序は、
-実機で観測した receipt の形を使って合成テストで再現した。
+Part 2 の dgc 経由の開始前中断では、UUID 付きでも `still_queued: []` が返った。
+中断要求から約 31 ms で旧 `system/init`、約 33 ms で旧 `aborted_streaming` の `result` が届き、
+dgc はその後に次の入力を送信した。観測した開始前中断では、旧 `init` と `result` が中断要求から
+約 31〜57 ms に収まった。UUID が実際に列挙された場合の猶予後の順序は、下記の合成テストで確認した。
 
 `--include-partial-messages` で最初の text delta から 250 ms 後に中断したときは、中断要求から
 4.633 ms で応答、6.023 ms で旧 `assistant` の text 行、12.341 ms で旧 `result` が届いた。
 応答後の旧テキストを現行の待機中に処理する経路は、下記の合成シナリオで検証している。
 
 アダプタは中断応答後、全体の 20 秒の期限内で最長 1 秒 `result` を待つ。
-送信した入力の UUID を追跡し、`still_queued` の一致する UUID は未開始の旧入力が残る証拠として扱う。
-明示的な空配列の場合だけ、未開始の旧入力を次の入力の `system/init` で区切れる。空配列でも猶予の待機は行う。
-`still_queued` が省略された場合は、未開始の旧入力を引き続き追跡する。
+`still_queued` に一致する UUID があれば、未開始の旧入力が残っている証拠として追跡を続ける。
+空配列は、キュー内で取り消された入力と、CLI が先に取り出して旧 `init` と中断結果を出す入力の
+どちらにも整合する。2.1.334 の `system/init` には `interrupt_cancel_queued_v1` と
+`interrupt_requeue_taken_v1` がある。以上の解釈は観測と能力名からの推定。
+明示的な空配列で旧結果が猶予内に来なければ、次の入力を送った後の最初の `system/init` を
+置換の開始と推定する。遅い `UserPromptSubmit` フックなどでその行が旧入力のものだった場合、
+旧結果が置換ターンに誤帰属しうる。フィールドの省略や非空配列からの UUID の欠落では、この推定を有効にしない。
 actor はイベントチャネルと reader の待ち行列をまとめて受け取り、受信順に記録する。期限を
-過ぎて処理する旧ターンの出力は、旧ターンの `result` または次の入力の `system/init`
-まで破棄する。応答後に待ち行列が上限を超えた場合も `result` 待機を打ち切り、
-超過分以降の旧出力を破棄する。連続して中断した場合は、先行ターンの `result` または
-識別できる次ターンの `system/init` で両者を区切り、今回の中断に新しい期限を適用する。
+過ぎた出力は、旧ターンを追跡している間は破棄する。応答後に待ち行列が上限を超えた場合も
+`result` 待機を打ち切り、超過分以降の旧出力を破棄する。連続して中断した場合は、先行ターンの `result` または
+次ターンの開始とみなした `system/init` で両者を区切り、今回の中断に新しい期限を適用する。
+
+今後は `--replay-user-messages` の UUID 付き入力が `system/init` より先に返り、受領と実際の開始を
+区別できるかを確認する。この順序は 2.1.334 の中断で未検証。
+[Claude Agent SDK の実装](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/client.py)
 
 合成シナリオで次の順序を検証する。
 

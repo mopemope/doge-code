@@ -39,25 +39,30 @@
 //!   then the `interrupt` control request is sent and its response awaited.
 //!   A successful response gives the reader up to one second to reach
 //!   the interrupted turn's `result`, within the same overall deadline.
-//!   The wait also covers unstarted prompts with an empty `still_queued`
-//!   receipt. Every user message carries a fresh UUID so the receipt can
-//!   identify queued prompts.
+//!   Each user message carries a fresh UUID. A matching `still_queued`
+//!   entry identifies a prompt that may still start. An empty list is
+//!   consistent with the CLI cancelling a queued prompt or already having
+//!   taken it and still emitting its init and aborted result. The wait
+//!   covers both cases.
 //!   Both successful paths invalidate the turn's
 //!   unpublished `TurnCompleted` and `PermissionRequested` events. The
 //!   actor records any completion already in the channel without changing
 //!   state. An applied but unpublished completion, including its usage,
 //!   can be discarded by the idle check.
 //!   The actor takes the channel and reader backlog together, in wire order.
-//!   A `result` that arrives after the response is swallowed, as are
-//!   permission requests (answered `deny`). After the deadline, remaining
-//!   content is dropped until the result or the next prompt's
-//!   `system/init`. After a replacement is sent, a tracked unstarted
-//!   prompt can be skipped at that boundary only with an explicit empty
-//!   receipt for its interrupt. A UUID listed by the CLI confirms that the
-//!   prompt can still start. An absent receipt is treated conservatively.
+//!   While the old turn remains tracked, its `result` is swallowed and
+//!   its permission requests are answered `deny`. After the deadline,
+//!   remaining content is dropped until the result or an inferred boundary.
+//!   With an explicit empty list, after the wait and a replacement send, dgc
+//!   can use the first `system/init` as the replacement's start. A late init
+//!   from a prompt the CLI already took can cross that boundary, causing
+//!   dgc to attribute its result to the replacement. The old init and
+//!   result arrived within the wait in the recorded runs. A slow
+//!   `UserPromptSubmit` hook could delay the init past that wait. An absent
+//!   receipt or omission from a non-empty list does not enable the heuristic.
 //!   A second interrupt gets its own wait.
 //!   Content from the previous expired window stays suppressed until its
-//!   result or an identifiable init for the replacement.
+//!   result or until an init is treated as the replacement's start.
 //! - The session owns the process group: dropping it (e.g. a manager timeout
 //!   cancelling a call) kills the group. `shutdown` closes stdin, waits briefly
 //!   and then terminates. Stdout EOF (read errors surface as EOF too) plus the
@@ -325,7 +330,7 @@ struct Settlement {
 struct InFlightPrompt {
     uuid: Uuid,
     started: bool,
-    /// An explicit empty receipt permits the replacement's init to skip this prompt.
+    /// An explicit empty receipt enables the init heuristic for this prompt.
     skip_unstarted: bool,
 }
 
@@ -374,8 +379,8 @@ impl State {
 
     fn apply_interrupt_receipt(&mut self, receipt: Option<&[Value]>) {
         match receipt {
-            // Every tracked prompt was sent with a UUID, so an empty list
-            // can provide a fallback for newly interrupted unstarted prompts.
+            // The CLI may already have taken an unlisted prompt. Keep it
+            // during settlement and allow the init fallback after the wait.
             Some([]) => {
                 for prompt in self.prompts.iter_mut().skip(self.swallow_results) {
                     if !prompt.started {
@@ -384,6 +389,7 @@ impl State {
                 }
             }
             Some(queued) => {
+                // A match is positive evidence for the specific prompt.
                 for uuid in queued
                     .iter()
                     .filter_map(Value::as_str)
@@ -1062,8 +1068,9 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
     overflow
 }
 
-/// With a replacement in flight, an init can skip the interrupted prompts
-/// that already started or had an explicit empty receipt.
+/// With a replacement in flight, infer a boundary from the next init for
+/// prompts already started or covered by an explicit empty receipt. The
+/// first init can still belong to an interrupted prompt the CLI already took.
 fn turn_started(state: &mut State) {
     // An init can identify the target of a stacked interrupt even though
     // that target is already counted among the swallowed results.

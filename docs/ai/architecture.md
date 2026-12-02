@@ -101,12 +101,17 @@ starting the replacement turn, the actor records the ordered snapshot from
   steer, so the manager falls back to interrupt-and-send. The reader can reach
   the interrupted turn's `result` while the event channel is full. The adapter
   snapshots the channel and the reader backlog under one lock. If the bounded
-  result wait expires, the reader drops later content through the interrupted
-  `result` or until it can identify the replacement prompt's `system/init`.
+  result wait expires, the reader drops later content while it tracks the
+  interrupted turn. An old `result` or an inferred replacement start ends
+  that tracking.
   Exhausting the backlog also ends that wait while keeping the session alive.
-  The result wait also covers unstarted prompts when `still_queued` is empty.
-  The receipt lists queued UUIDs and dgc sends prompts without UUIDs. An empty
-  receipt is used only to allow the `system/init` fallback boundary.
+  dgc sends a UUID with each prompt and tracks any matching `still_queued`
+  entry. An empty list can mean the CLI cancelled the queued prompt or took it
+  before interrupting it. The result wait covers both cases. If the wait ends
+  without a result, an explicit empty list enables the heuristic of treating
+  the first init after sending a replacement as its start. An old init that
+  arrives after the wait can cause dgc to attribute the old result to the
+  replacement.
 - **Codex** (`provider/codex.rs`): `codex app-server` over stdio JSON-RPC
   (`thread/start` or `thread/resume`, `turn/start`, `turn/steer`,
   `turn/interrupt`). Approval server requests become permission requests;
