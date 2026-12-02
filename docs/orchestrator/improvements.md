@@ -1,0 +1,36 @@
+# 改善候補（2026-12-02 の監査）
+
+実プロバイダ受け入れ（2026-12-02）と並行して、読み取りのみの監査を 3 本（デーモンの信頼性、CLI/TUI の使い勝手、セキュリティ・運用・保守性）行った結果。[PROGRESS](PROGRESS.md) の保留台帳に無いものだけを載せる。行番号は develop `a710dac` 時点で、着手時にコードで再確認する。確度は監査時点の評価で、「要実機確認」は未検証。
+
+## 高
+1. エージェントのレコードを削除する経路が無い（`store.rs:201` `remove_agent` は本番未使用、確認済み）。`agent.list`（`handlers.rs:230-238`）は全件を 1 行で返し、送信側のサイズ検査なし、クライアントは `MAX_MESSAGE_BYTES`（1 MiB）超を拒否。NewAgent スケジュールは実行ごとにエージェントを作る。MCP `list_agents` は `include_archived: true` で全件取得（`mcp/tools.rs:336-343`）。→ 数週間で `dgc ls`・TUI・MCP が恒久的に失敗。events.jsonl（最大 2×32 MiB）も残り続ける。方針: list のフィルタ・ページング、送信側サイズ検査、`agent purge`/保持方針、タイトル長上限。
+2. サンドボックス内の Codex（`workspace-write` は承認なしでコマンド実行）が AF_UNIX でデーモンに届くなら、`permit allow` で自己承認、`dgc.json` 書換え＋`script.trust`/`start` でサンドボックス外実行、自動承認ルートエージェント作成が可能（`server.rs:476-488` は UID のみ、`script/mod.rs:248-268`、子孫検査は `dgc mcp` 側のみ）。信頼境界=UID の範囲内だが README に Codex サンドボックスが実質無効になる点の記載なし。要実機確認（1 ターン）。対策案: SO_PEERCRED の PID 系譜で監督中プロバイダの子孫からの危険操作を拒否（多層防御）、README 明記。
+3. デーモン異常終了（SIGKILL/OOM/SIGHUP）でプロバイダ・スクリプトが孤児化（`process.rs:83-84` PDEATHSIG なし、PGID 未記録、`commands/daemon.rs:89-97` は TERM/INT のみ）。resume で二重起動、dev server がポートを保持。方針: SIGHUP を shutdown 扱い、Linux で PDEATHSIG、PGID+開始時刻を記録して起動時に回収。
+4. 権限待ち・完了の通知なし（`render.rs:427-450` は件数表示のみ）。方針: TUI のベル/OSC 9/777、明示設定時のみの `notify_command`（ID と種別だけ渡す）。
+5. 前方ページ読み出しが毎回ログ全体を JSON 解析し、std Mutex を保持（`events_log.rs:143-150,312-335`、`agent.rs:1223-1232`、`handlers.rs:268-281` は spawn_blocking なし）。`dgc logs` は O(n²)。方針: `since_seq >= last_seq` で即空、rotated の最終 seq で読み飛ばし、seq だけの軽量解析、spawn_blocking。
+
+## 中
+- ID の完全一致のみ（`ids.rs`）。末尾/一意部分一致、cwd からのワークスペース推定、project 名指定。
+- `resume --all`、stopped への send に案内（`agent.rs:1067-1083`）。
+- `workspace diff` と TUI の diff ビュー。archive の安全確認で「HEAD/統合先から到達可能」を許可（マージ済みでも `--force` が要る問題）。既存ブランチ/PR からの worktree 作成。
+- 複数行プロンプト（CLI `-`/`--file`、TUI `$EDITOR`）。`send --follow`、`dgc wait`。
+- 自動起動デーモンが起動シェルの env/cwd を継承（`dgc-client/src/lib.rs:283-314`）: `GIT_DIR`/`GIT_WORK_TREE`/`CLAUDECODE` がプロバイダへ。方針: `/` へ chdir、少数の denylist。
+- ソケット（XDG_RUNTIME_DIR）とロック（state dir）の食い違いで 15 秒後に原因不明の SpawnTimeout（`lib.rs:157-185`）。ロックに pid とソケットパスを記録して表示。
+- `git worktree add` 30 秒タイムアウト後にブランチ・ディレクトリ・`.git/worktrees` が残る（`workspace.rs:31,257-287,525-538`）。archive の削除タイムアウト後は非 force で拒否される（`workspace.rs:846-870`）。
+- `live` std Mutex を保持したまま fsync を伴う保存（`agent.rs:534-538,866-888,1033-1046,1151-1160`）。
+- イベント追記失敗時に broadcast もされず利用者に見えない（`agent.rs:426-436`）。起動時の復旧に失敗したエージェントが running のまま固まる（`server.rs:351-353`）。
+- 使用量（トークン）を保存しているが表示しない（`output.rs:470`）。
+- TUI: `?` ヘルプ、`/` 絞り込み、workspace archive・script 操作、狭い画面のズーム。権限ダイアログの読み取り専用詳細ペイン（Edit の diff。PROGRESS での明示決定が必要）。
+- 既存保留で優先度を上げるもの: `Client::call` 全体タイムアウトなし（M1 Task 6、`dgc mcp` に影響）、git タイムアウトが子孫を kill しない（Task 7）、lag 後のアイドル購読（Task 13）、biased select（Task 8）、systemd の cgroup 停止の注記（Task 14）。
+
+## 低
+- プロトコル版の完全一致でアップグレードのたびに全エージェント停止（`server.rs:596`）、`mcp_program` が旧 exe を指す（`agent.rs:667`）、README に systemd のアップグレード手順なし。
+- `daemon.log` のローテーションなし・権限締め直しなし（`lib.rs:287-302`）。
+- `StoreError::Json` の serde 文言（値を含みうる）が tracing に出る（`store.rs:37-41`、`workspace.rs:95-96`）、`load_queue` も同様（`agent.rs:207`）。
+- `config.toml` の所有者・権限未検査（`config.rs:99-116`）。`queue.json` 読み込みに O_NONBLOCK/通常ファイル判定なし（`agent.rs:197-201`）。
+- ストア形式の移行手段なし（`STORE_VERSION=1`）。`write_atomic` の `.tmp-*` が残る。queue に上限なし。ローテーションで欠けた範囲を黙って飛ばす。
+- 保守: 巨大ファイル（codex.rs 1591、claude.rs 1326、agent.rs 1301、tui/state.rs 1228、tui/update.rs 1212 行＋テスト）、アダプタの重複（startup_failure、settle_stderr、定数）、`startup_failure` が stderr 末尾を error に入れる契約のずれ、sleep ベースのテスト、CI（audit/deny、timeout-minutes、actions の SHA 固定、permissions）、PROGRESS.md 1763 行の分割。
+- シェル補完、schedule update、`dgc doctor`、`dgc open ID`（provider の resume コマンドを表示するだけ）。
+
+## フェーズ B 最小案
+SSH+tmux で `dgc tui` を正式手順化（実装不要）→ 通知フックと狭い画面のズーム → `ssh -L` のソケット転送向けに `--socket`/`DGC_SOCKET`（自動起動しない）。
