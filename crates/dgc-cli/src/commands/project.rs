@@ -10,6 +10,7 @@ use dgc_protocol::methods::{
 };
 use dgc_protocol::model::Project;
 
+use super::stdout::write_line;
 use super::{CliResult, connect};
 use crate::output;
 
@@ -34,20 +35,20 @@ pub async fn run(command: ProjectCommand, json: bool) -> CliResult<ExitCode> {
             let path = std::path::absolute(&path)?;
             let project: Project = client.call(PROJECT_ADD, &ProjectAddParams { path }).await?;
             if json {
-                println!("{}", serde_json::to_string(&project)?);
+                write_line!("{}", serde_json::to_string(&project)?)?;
             } else {
-                println!("{}", output::project_line(&project));
+                write_line!("{}", output::project_line(&project))?;
             }
         }
         ProjectCommand::Ls => {
             let result: serde_json::Value =
                 client.call(PROJECT_LIST, &serde_json::json!({})).await?;
             if json {
-                println!("{result}");
+                write_line!("{result}")?;
             } else {
                 let projects: Vec<Project> = serde_json::from_value(result["projects"].clone())?;
                 for project in &projects {
-                    println!("{}", output::project_line(project));
+                    write_line!("{}", output::project_line(project))?;
                 }
             }
         }
@@ -56,9 +57,9 @@ pub async fn run(command: ProjectCommand, json: bool) -> CliResult<ExitCode> {
                 .call(PROJECT_REMOVE, &ProjectRemoveParams { id: id.clone() })
                 .await?;
             if json {
-                println!("{}", serde_json::json!({ "removed": id }));
+                write_line!("{}", serde_json::json!({ "removed": id }))?;
             } else {
-                println!("removed {id}");
+                write_line!("removed {id}")?;
             }
         }
     }

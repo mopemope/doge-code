@@ -21,6 +21,13 @@ pub enum PathsError {
         path.display()
     )]
     SocketPathTooLong { path: PathBuf, len: usize },
+    #[error("could not resolve DGC_STATE_ROOT to an absolute path: {0}")]
+    StateRootAbsolute(#[source] io::Error),
+    #[error(
+        "DGC_STATE_ROOT gives a socket path of {len} bytes, over the \
+         {SOCKET_PATH_MAX_BYTES}-byte limit; set a shorter DGC_STATE_ROOT"
+    )]
+    StateRootSocketPathTooLong { len: usize },
 }
 
 /// Where the daemon keeps its socket, state, configuration and worktrees.
@@ -77,6 +84,17 @@ impl DaemonPaths {
         })
     }
 
+    /// Resolve an explicit state root using the same absolute path as MCP attachments.
+    pub fn from_state_root(root: &Path) -> Result<Self, PathsError> {
+        let root = std::path::absolute(root).map_err(PathsError::StateRootAbsolute)?;
+        let paths = Self::under(&root);
+        let len = paths.socket.as_os_str().as_bytes().len();
+        if len > SOCKET_PATH_MAX_BYTES {
+            return Err(PathsError::StateRootSocketPathTooLong { len });
+        }
+        Ok(paths)
+    }
+
     /// Everything under `root`; for tests. The socket length is not checked.
     pub fn under(root: &Path) -> Self {
         Self {
@@ -126,4 +144,28 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         dir.set_permissions(Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_root_checks_socket_path_byte_limit() {
+        let root_len = SOCKET_PATH_MAX_BYTES - "/run/daemon.sock".len();
+        let root = format!("/é{}", "x".repeat(root_len - "/é".len()));
+        let paths = DaemonPaths::from_state_root(Path::new(&root)).expect("exact byte limit");
+        assert_eq!(paths, DaemonPaths::under(Path::new(&root)));
+        assert_eq!(
+            paths.socket.as_os_str().as_bytes().len(),
+            SOCKET_PATH_MAX_BYTES
+        );
+
+        let too_long = format!("{root}x");
+        let error = DaemonPaths::from_state_root(Path::new(&too_long)).expect_err("one byte over");
+        assert!(matches!(
+            error,
+            PathsError::StateRootSocketPathTooLong { len } if len == SOCKET_PATH_MAX_BYTES + 1
+        ));
+    }
 }

@@ -3,7 +3,6 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener as StdListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
@@ -12,8 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use common::{CLAUDE_VERSION, TestEnv, assert_success, scenario, stdout, write_wrapper};
+use common::{
+    CLAUDE_VERSION, TestEnv, assert_success, scenario, stdout, write_script, write_wrapper,
+};
 use dgc_client::Client;
+use dgc_daemon::paths::{DaemonPaths, SOCKET_PATH_MAX_BYTES};
+use dgc_protocol::ids::AgentId;
 use dgc_protocol::rpc::{INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
@@ -302,6 +305,30 @@ fn assert_tool_error(result: &Value) {
 }
 
 #[test]
+fn mcp_reports_the_long_state_root_limit() {
+    let dir = tempfile::Builder::new()
+        .prefix(&"x".repeat(SOCKET_PATH_MAX_BYTES))
+        .tempdir()
+        .expect("long state root");
+    let env = TestEnv {
+        paths: DaemonPaths::under(dir.path()),
+        dir,
+    };
+    let mut mcp = Mcp::initialized(&env, AgentId::generate().as_str());
+    let result = mcp.call("list_agents", json!({}));
+    assert_tool_error(&result);
+    let body: Value = serde_json::from_str(tool_text(&result)).expect("tool error JSON");
+    assert_eq!(body["kind"], "daemon_paths");
+    let message = body["message"].as_str().expect("path diagnostic");
+    assert!(message.contains("DGC_STATE_ROOT"), "{message}");
+    assert!(
+        message.contains(&format!("{SOCKET_PATH_MAX_BYTES}-byte limit")),
+        "{message}"
+    );
+    assert!(!env.paths.state_dir.exists());
+}
+
+#[test]
 fn initialize_negotiates_version_and_lists_tools() {
     let daemon = Daemon::idle();
     let parent = daemon.agent(None, true);
@@ -399,18 +426,17 @@ fn create_without_mode_pins_child_modes_claude_argv() {
         let dir = env.dir.path();
         let fake = write_wrapper(dir, "claude-fake", CLAUDE_VERSION, &scenario("claude_turn"));
         let wrapper = dir.join("claude");
-        fs::write(
+        write_script(
             &wrapper,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  if [ \"$1\" != '--version' ]; then printf '%s\\0' \"$@\" > '{}' || exit 1; fi\n\
                  exec '{}' \"$@\"\n",
                 dir.join("claude.argv").display(),
                 fake.display(),
             ),
-        )
-        .expect("write argv wrapper");
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).expect("chmod wrapper");
+            0o700,
+        );
         wrapper
     });
     let permission_mode = |id: &Value| {

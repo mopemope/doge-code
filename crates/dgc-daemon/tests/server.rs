@@ -18,6 +18,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
+#[path = "support/executable.rs"]
+mod executable;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 struct Running {
@@ -559,19 +562,17 @@ fn claude_wrapper(dir: &Path, scenario: &str) -> PathBuf {
     let scenario_path = dir.join("scenario.jsonl");
     std::fs::write(&scenario_path, scenario).expect("write scenario");
     let wrapper = dir.join("claude");
-    std::fs::write(
+    executable::write_script(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; exit 0; fi\n\
              DGC_FAKE_TIMEOUT_MS=60000 exec '{}' '{}' \"$@\"\n",
             env!("CARGO_BIN_EXE_dgc-fake-provider"),
             scenario_path.display()
         ),
-    )
-    .expect("write wrapper");
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))
-        .expect("chmod wrapper");
+        0o700,
+    );
     wrapper
 }
 

@@ -169,6 +169,10 @@ pub async fn resolve_providers(
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/executable.rs"]
+mod executable;
+
+#[cfg(test)]
 mod tests {
     use std::ffi::OsString;
 
@@ -178,8 +182,7 @@ mod tests {
 
     fn script(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        super::executable::write_script(&path, &format!("#!/bin/sh\n{body}\n"), mode);
         path
     }
 

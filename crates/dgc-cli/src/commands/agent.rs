@@ -15,6 +15,7 @@ use dgc_protocol::methods::{
 use dgc_protocol::model::{Agent, AgentState, ProviderKind, SendBehavior, SendOutcome};
 use serde_json::Value;
 
+use super::stdout::write_line;
 use super::{CliResult, connect};
 use crate::output;
 
@@ -150,12 +151,12 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             let agent: Agent = client.call(AGENT_CREATE, &params).await?;
             warn_auto_approve(&agent);
             if json {
-                println!(
+                write_line!(
                     "{}",
                     output::escape_json_line(&serde_json::to_string(&agent)?)
-                );
+                )?;
             } else {
-                println!("{}", agent.id);
+                write_line!("{}", agent.id)?;
             }
             if follow {
                 drop(client);
@@ -172,23 +173,23 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
                 )
                 .await?;
             if json {
-                println!("{}", output::escape_json_line(&result.to_string()));
+                write_line!("{}", output::escape_json_line(&result.to_string()))?;
             } else {
                 let agents: Vec<Agent> = serde_json::from_value(result["agents"].clone())?;
                 for entry in output::agent_tree(&agents) {
-                    println!("{}", output::agent_tree_line(&entry));
+                    write_line!("{}", output::agent_tree_line(&entry))?;
                 }
             }
         }
         AgentCommand::Show { id } => {
             let agent: Agent = client.call(AGENT_GET, &AgentIdParams { id }).await?;
             if json {
-                println!(
+                write_line!(
                     "{}",
                     output::escape_json_line(&serde_json::to_string(&agent)?)
-                );
+                )?;
             } else {
-                println!("{}", output::agent_details(&agent));
+                write_line!("{}", output::agent_details(&agent))?;
             }
         }
         AgentCommand::Send { id, behavior, text } => {
@@ -199,15 +200,15 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             };
             let result: Value = client.call(AGENT_SEND, &params).await?;
             if json {
-                println!("{result}");
+                write_line!("{result}")?;
             } else {
                 let outcome: SendOutcome = serde_json::from_value(result["outcome"].clone())?;
-                println!("{}", output::outcome_name(outcome));
+                write_line!("{}", output::outcome_name(outcome))?;
             }
         }
         AgentCommand::Interrupt { id } => {
             let result: Value = client.call(AGENT_INTERRUPT, &AgentIdParams { id }).await?;
-            print_done(json, &result, "interrupted");
+            print_done(json, &result, "interrupted")?;
         }
         AgentCommand::Archive { id } => {
             let agent: Agent = client.call(AGENT_ARCHIVE, &AgentIdParams { id }).await?;
@@ -265,27 +266,27 @@ pub(super) fn warn_auto_approve(agent: &Agent) {
 
 fn print_agent(agent: &Agent, json: bool) -> CliResult<()> {
     if json {
-        println!("{}", serde_json::to_string(agent)?);
+        write_line!("{}", serde_json::to_string(agent)?)?;
     } else {
-        println!("{}", output::agent_line(agent));
+        write_line!("{}", output::agent_line(agent))?;
     }
     Ok(())
 }
 
 /// `{}`-result commands: the JSON result or a fixed word.
-pub fn print_done(json: bool, result: &Value, word: &str) {
+pub fn print_done(json: bool, result: &Value, word: &str) -> CliResult<()> {
     if json {
-        println!("{result}");
+        write_line!("{result}")
     } else {
-        println!("{word}");
+        write_line!("{word}")
     }
 }
 
 fn print_event(event: &AgentEvent, json: bool) -> CliResult<()> {
     if json {
-        println!("{}", serde_json::to_string(event)?);
+        write_line!("{}", serde_json::to_string(event)?)?;
     } else {
-        println!("{}", output::event_line(event));
+        write_line!("{}", output::event_line(event))?;
     }
     Ok(())
 }
@@ -394,12 +395,12 @@ impl FollowOutput {
                 _ => return Ok(()),
             };
             let reason = output::escape_line(detail["reason"].as_str().unwrap_or("unknown"));
-            println!(
+            write_line!(
                 "rate limited by {} ({reason}) — hand off with: dgc handoff {} --to {}",
                 output::provider_name(provider),
                 event.agent_id,
                 output::provider_name(provider.other()),
-            );
+            )?;
             self.suggested = true;
         }
         Ok(())

@@ -10,6 +10,7 @@ use dgc_protocol::methods::{
 };
 use dgc_protocol::model::{Isolation, Workspace};
 
+use super::stdout::write_line;
 use super::{CliResult, connect};
 use crate::output;
 
@@ -86,12 +87,12 @@ pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
                 )
                 .await?;
             if json {
-                println!("{result}");
+                write_line!("{result}")?;
             } else {
                 let workspaces: Vec<Workspace> =
                     serde_json::from_value(result["workspaces"].clone())?;
                 for workspace in &workspaces {
-                    println!("{}", output::workspace_line(workspace));
+                    write_line!("{}", output::workspace_line(workspace))?;
                 }
             }
         }
@@ -100,9 +101,9 @@ pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
                 .call(WORKSPACE_ARCHIVE, &WorkspaceArchiveParams { id, force })
                 .await?;
             if json {
-                println!("{}", serde_json::to_string(&result)?);
+                write_line!("{}", serde_json::to_string(&result)?)?;
             } else {
-                println!("{}", output::archive_text(&result));
+                write_line!("{}", output::archive_text(&result))?;
             }
         }
     }
@@ -111,9 +112,9 @@ pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
 
 fn print_workspace(workspace: &Workspace, json: bool) -> CliResult<()> {
     if json {
-        println!("{}", serde_json::to_string(workspace)?);
+        write_line!("{}", serde_json::to_string(workspace)?)?;
     } else {
-        println!("{}", output::workspace_line(workspace));
+        write_line!("{}", output::workspace_line(workspace))?;
     }
     Ok(())
 }

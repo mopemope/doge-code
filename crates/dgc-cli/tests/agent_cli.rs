@@ -8,15 +8,15 @@
 mod common;
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Write, pipe};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::{
-    CLAUDE_VERSION, CODEX_VERSION, TestEnv, assert_success, scenario, stdout, write_wrapper,
+    CLAUDE_VERSION, CODEX_VERSION, TestEnv, assert_success, scenario, stdout, write_script,
+    write_wrapper,
 };
 use serde_json::Value;
 
@@ -554,6 +554,27 @@ fn logs_since_replays_history() {
 }
 
 #[test]
+fn logs_exits_quietly_when_stdout_pipe_is_closed() {
+    let a = AgentEnv::new("claude_turn", None).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["--follow", "Say pong"]));
+    assert!(a.logs_json(&[&id]).len() > 3, "history to write");
+
+    for args in [vec!["logs", &id], vec!["--json", "logs", &id]] {
+        let (reader, writer) = pipe().expect("stdout pipe");
+        drop(reader);
+        let output = a
+            .env
+            .command(&args)
+            .stdout(writer)
+            .output()
+            .expect("dgc should start");
+        assert!(output.stderr.is_empty(), "{args:?}: {}", stderr(&output));
+        assert_success(&output);
+    }
+    assert_eq!(a.agent(&id)["state"], "idle");
+}
+
+#[test]
 fn logs_tail_prints_the_most_recent_events() {
     let a = AgentEnv::new("claude_turn", None).with_workspace(None);
     let id = created_id(&a.run_agent("claude", &["--follow", "Say pong"]));
@@ -879,8 +900,7 @@ fn slow_provider_probe_does_not_break_autostart() {
         .find(|p| Path::new(p).is_file())
         .expect("a sleep binary");
     let claude = bin.join("claude");
-    fs::write(&claude, format!("#!/bin/sh\nexec {sleep_bin} 6\n")).expect("write wrapper");
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).expect("chmod");
+    write_script(&claude, &format!("#!/bin/sh\nexec {sleep_bin} 6\n"), 0o700);
     let config_dir = env.paths.config_file.parent().expect("config dir");
     fs::create_dir_all(config_dir).expect("mkdir config");
     fs::write(

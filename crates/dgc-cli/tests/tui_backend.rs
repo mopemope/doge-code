@@ -17,13 +17,13 @@ mod tui;
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
 
 use common::{
-    CLAUDE_VERSION, CODEX_VERSION, TestEnv, assert_success, scenario, stdout, write_wrapper,
+    CLAUDE_VERSION, CODEX_VERSION, TestEnv, assert_success, scenario, stdout, write_script,
+    write_wrapper,
 };
 use dgc_client::Client;
 use dgc_daemon::paths::DaemonPaths;
@@ -85,16 +85,15 @@ impl Harness {
         )
         .expect("write config");
         let exe = bin.join("dgc");
-        fs::write(
+        write_script(
             &exe,
-            format!(
+            &format!(
                 "#!/bin/sh\nunset DGC_LOG\nDGC_STATE_ROOT='{}' exec '{}' \"$@\"\n",
                 env.dir.path().display(),
                 env!("CARGO_BIN_EXE_dgc")
             ),
-        )
-        .expect("write dgc wrapper");
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).expect("chmod");
+            0o700,
+        );
         Self { env, exe }
     }
 

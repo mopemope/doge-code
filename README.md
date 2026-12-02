@@ -80,6 +80,9 @@ preserving the values in valid JSON. Among workspace script commands,
 interactive terminal output. The CLI starts the daemon on demand, so you rarely
 need the daemon commands.
 
+If a pipe reader closes stdout early, for example with `dgc logs ID | head`,
+the CLI stops writing and exits quietly with status 0 in both output formats.
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
@@ -728,8 +731,10 @@ experiments).
 | Managed worktrees | `$XDG_DATA_HOME/dgc/worktrees` (`~/.local/share/dgc/worktrees`) |
 
 Each agent's events are in `agents/<id>/events.jsonl` under the state
-directory, rotated at `events_max_bytes` (default 32 MiB). The socket path must
-stay under 100 bytes (`sockaddr_un` limit), so keep `DGC_STATE_ROOT` short.
+directory, rotated at `events_max_bytes` (default 32 MiB). The absolute socket
+path may be at most 100 bytes. If `DGC_STATE_ROOT` makes it longer, dgc reports
+the limit and asks for a shorter `DGC_STATE_ROOT` before trying to connect or
+start the daemon.
 The top-level `max_agent_depth` setting defaults to 3 and accepts 1 through 8.
 Root agents have depth 0.
 
