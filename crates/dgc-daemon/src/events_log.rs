@@ -4,13 +4,14 @@
 //! Files are created 0600 and never opened through symlinks. Corrupt lines are
 //! skipped on read; warnings carry only the file name and line position.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use dgc_protocol::event::{AgentEvent, EventKind};
-use dgc_protocol::ids::AgentId;
+use dgc_protocol::ids::{AgentId, PermissionId};
 use dgc_protocol::methods::MAX_EVENTS_PAGE_BYTES;
 
 use crate::paths::ensure_private_dir;
@@ -175,6 +176,38 @@ impl EventLog {
             .map(|(events, _)| events)
     }
 
+    /// Find unanswered requests since the latest turn marker. Read at most
+    /// `MAX_EVENTS_PAGE_BYTES` of file data across both retained generations,
+    /// including malformed lines, and return requests in log order.
+    pub(crate) fn unresolved_permissions(&self) -> Result<Vec<PermissionId>, EventLogError> {
+        let mut remaining = MAX_EVENTS_PAGE_BYTES as u64;
+        let mut reached_turn = false;
+        let mut resolved = HashSet::new();
+        let mut unanswered = Vec::new();
+        for path in [&self.current_path, &self.rotated_path] {
+            remaining -= for_each_event_reverse(path, remaining, |event, _| {
+                match event.kind {
+                    EventKind::TurnStarted => reached_turn = true,
+                    EventKind::PermissionResolved { id, .. } => {
+                        resolved.insert(id);
+                    }
+                    EventKind::PermissionRequested { permission }
+                        if !resolved.contains(&permission.id) =>
+                    {
+                        unanswered.push(permission.id);
+                    }
+                    _ => {}
+                }
+                !reached_turn
+            })?;
+            if reached_turn || remaining == 0 {
+                break;
+            }
+        }
+        unanswered.reverse();
+        Ok(unanswered)
+    }
+
     /// Rotate the current file away and reopen a fresh one with `open`. State
     /// changes only after each step succeeds, so a failed reopen is retried by
     /// the next call without renaming again.
@@ -314,7 +347,7 @@ fn read_tail_from(
     let mut page_bytes = 2;
     let mut full = false;
     for path in paths {
-        bytes_read += for_each_event_reverse(path, |event, line_len| {
+        bytes_read += for_each_event_reverse(path, u64::MAX, |event, line_len| {
             if before.is_some_and(|seq| event.seq >= seq) {
                 return true;
             }
@@ -359,7 +392,7 @@ fn ends_with_newline(file: &mut File, size: u64, path: &Path) -> Result<bool, Ev
 /// Sequence number of the last valid line in `path`, if the file exists and has one.
 fn last_seq_in(path: &Path) -> Result<Option<u64>, EventLogError> {
     let mut last = None;
-    for_each_event_reverse(path, |event, _| {
+    for_each_event_reverse(path, u64::MAX, |event, _| {
         last = Some(event.seq);
         false
     })?;
@@ -379,8 +412,10 @@ fn open_read(path: &Path) -> Result<Option<File>, EventLogError> {
 }
 
 /// Visit valid events from the end of one file, returning the bytes read.
+/// Ignore a line cut off when the byte limit is reached.
 fn for_each_event_reverse(
     path: &Path,
+    byte_limit: u64,
     mut f: impl FnMut(AgentEvent, usize) -> bool,
 ) -> Result<u64, EventLogError> {
     let Some(mut file) = open_read(path)? else {
@@ -388,13 +423,14 @@ fn for_each_event_reverse(
     };
     let mut offset = file.seek(SeekFrom::End(0)).map_err(|e| io_error(path, e))?;
     let end = offset;
+    let lower = end.saturating_sub(byte_limit);
     let mut block = vec![0; TAIL_BLOCK_BYTES];
     // Keep a line spanning blocks in reverse byte order until its start is
     // found. Each fragment is appended once, even for very long lines.
     let mut suffix = Vec::new();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    while offset > 0 {
-        let block_start = offset.saturating_sub(TAIL_BLOCK_BYTES as u64);
+    while offset > lower {
+        let block_start = offset.saturating_sub(TAIL_BLOCK_BYTES as u64).max(lower);
         let bytes = &mut block[..(offset - block_start) as usize];
         file.seek(SeekFrom::Start(block_start))
             .and_then(|_| file.read_exact(bytes))
@@ -431,7 +467,7 @@ fn for_each_event_reverse(
             line_end = start.saturating_sub(1);
         }
     }
-    Ok(end)
+    Ok(end - offset)
 }
 
 /// Call `f` for each valid event in `path` (with the byte length of its

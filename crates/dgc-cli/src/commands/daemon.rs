@@ -1,5 +1,6 @@
 //! `dgc daemon {run|start|stop|status}`.
 
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -63,12 +64,24 @@ fn log_level() -> LevelFilter {
     }
 }
 
-async fn run_foreground(paths: &DaemonPaths) -> CliResult<ExitCode> {
+fn init_logging() {
     tracing_subscriber::fmt()
         .with_max_level(log_level())
         .with_writer(std::io::stderr)
         .init();
+    // Detached daemons write stderr to daemon.log. The default panic hook
+    // would print the payload even when Tokio catches an actor's panic.
+    std::panic::set_hook(Box::new(|info| {
+        let mut stderr = io::stderr().lock();
+        let _ = match info.location() {
+            Some(location) => writeln!(stderr, "daemon panicked at {location}"),
+            None => writeln!(stderr, "daemon panicked"),
+        };
+    }));
+}
 
+async fn run_foreground(paths: &DaemonPaths) -> CliResult<ExitCode> {
+    init_logging();
     let config = DaemonConfig::load(&paths.config_file)?;
     let (shutdown, _keepalive) = watch::channel(false);
 
@@ -152,5 +165,45 @@ fn lock_free(state_dir: &Path) -> bool {
         Err(LockError::AlreadyRunning) => false,
         // No state directory or unreadable lock file: nothing is holding it.
         Err(LockError::Io(_)) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[track_caller]
+    fn panic_probe(payload: &str) {
+        println!("panic location: {}", std::panic::Location::caller());
+        panic!("{payload}");
+    }
+
+    #[test]
+    fn daemon_panic_does_not_print_payload() {
+        const PROBE: &str = "DGC_TEST_DAEMON_PANIC_HOOK";
+        const PAYLOAD: &str = "synthetic-private-panic-payload";
+        if std::env::var_os(PROBE).is_some() {
+            super::init_logging();
+            assert!(std::panic::catch_unwind(|| panic_probe(PAYLOAD)).is_err());
+            return;
+        }
+
+        // The hook and tracing subscriber are process-global.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        let test = format!("{module}::daemon_panic_does_not_print_payload");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", &test, "--nocapture"])
+            .env(PROBE, "1")
+            .env("DGC_STATE_ROOT", dir.path())
+            .output()
+            .expect("run panic probe");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains(PAYLOAD), "{stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let location = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("panic location: "))
+            .expect("probe prints the call site");
+        assert_eq!(stderr.trim(), format!("daemon panicked at {location}"));
     }
 }

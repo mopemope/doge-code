@@ -1,13 +1,13 @@
 //! Per-agent actor: owns one live agent's provider session and queue, and
 //! applies commands and provider events to the agent's state.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dgc_protocol::event::EventKind;
-use dgc_protocol::ids::{AgentId, PermissionId};
+use dgc_protocol::ids::PermissionId;
 use dgc_protocol::model::{
     Agent, AgentState, Decision, PendingPermission, PermissionKind, Resolution, SendBehavior,
     SendOutcome,
@@ -27,8 +27,6 @@ use crate::provider::{
     AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
 };
 use crate::time::now_rfc3339;
-
-const COMMAND_CHANNEL_CAPACITY: usize = 64;
 
 /// A request from the manager to a live agent's actor.
 pub(super) enum Command {
@@ -53,16 +51,6 @@ pub(super) enum Command {
         grace: Duration,
         reply: oneshot::Sender<()>,
     },
-}
-
-/// Add a live agent to `live` and return its command receiver.
-pub(super) fn register(
-    live: &mut HashMap<AgentId, mpsc::Sender<Command>>,
-    id: &AgentId,
-) -> mpsc::Receiver<Command> {
-    let (sender, receiver) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
-    live.insert(id.clone(), sender);
-    receiver
 }
 
 pub(super) enum Start {
@@ -294,28 +282,6 @@ impl Actor {
             .any(|entry| entry.permission.agent_id == self.agent.id)
     }
 
-    /// Resolve every pending permission of this agent as cancelled.
-    fn cancel_pending(&mut self) {
-        let mut cancelled = Vec::new();
-        lock(&self.shared.permissions).retain(|id, entry| {
-            let mine = entry.permission.agent_id == self.agent.id;
-            if mine {
-                cancelled.push(id.clone());
-            }
-            !mine
-        });
-        cancelled.sort();
-        for id in cancelled {
-            self.shared.emit_or_warn(
-                &self.agent.id,
-                EventKind::PermissionResolved {
-                    id,
-                    resolution: Resolution::Cancelled,
-                },
-            );
-        }
-    }
-
     async fn shutdown_session(&mut self, grace: Duration) {
         match timeout(grace, self.session.shutdown()).await {
             Ok(Ok(())) => {}
@@ -335,7 +301,7 @@ impl Actor {
             },
         );
         self.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
-        self.cancel_pending();
+        self.shared.cancel_pending(&self.agent.id);
         self.agent.last_error = Some(message);
         self.shared.finish(&mut self.agent, AgentState::Failed);
         Flow::Stop
@@ -416,14 +382,14 @@ impl Actor {
             }
             Command::Archive { reply } => {
                 self.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
-                self.cancel_pending();
+                self.shared.cancel_pending(&self.agent.id);
                 self.shared.finish(&mut self.agent, AgentState::Archived);
                 let _ = reply.send(Ok(self.agent.clone()));
                 Flow::Stop
             }
             Command::Shutdown { grace, reply } => {
                 self.shutdown_session(grace).await;
-                self.cancel_pending();
+                self.shared.cancel_pending(&self.agent.id);
                 self.shared.finish(&mut self.agent, AgentState::Stopped);
                 let _ = reply.send(());
                 Flow::Stop
@@ -480,7 +446,7 @@ impl Actor {
         behavior: SendBehavior,
     ) -> Result<SendOutcome, AgentError> {
         self.interrupt_session().await?;
-        self.cancel_pending();
+        self.shared.cancel_pending(&self.agent.id);
         self.discard_queue();
         if self.deferred_exit.is_some() {
             self.set_state(AgentState::Idle);
@@ -509,7 +475,7 @@ impl Actor {
     async fn interrupt_session(&mut self) -> Result<(), AgentError> {
         let interrupted = bounded(self.timeouts.call, "interrupt", self.session.interrupt()).await;
         if let Err(err) = self.note(interrupted) {
-            self.cancel_pending();
+            self.shared.cancel_pending(&self.agent.id);
             self.shared.emit_or_warn(
                 &self.agent.id,
                 EventKind::Error {
@@ -551,7 +517,7 @@ impl Actor {
         match self.agent.state {
             AgentState::Running | AgentState::WaitingPermission => {
                 self.interrupt_session().await?;
-                self.cancel_pending();
+                self.shared.cancel_pending(&self.agent.id);
                 self.discard_queue();
                 self.set_state(AgentState::Idle);
                 Ok(())
@@ -669,7 +635,7 @@ impl Actor {
             return Flow::Continue;
         }
         // The turn is over; whatever it was waiting for no longer applies.
-        self.cancel_pending();
+        self.shared.cancel_pending(&self.agent.id);
         match self.send_next_queued().await {
             Ok(true) => {
                 self.set_state(AgentState::Running);

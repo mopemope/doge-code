@@ -25,7 +25,7 @@
 - M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。レビュー対応で、中断時に取り消された承認の通知がバッファに残っていても、一覧に再登録されないようにした。
 - M1 Task 11 の Claude 中断後のイベント順序を修正した。遅れて届く完了が次のターンを終了させず、取り消した権限を再提示しない。イベントチャネルが満杯でも中断応答を処理し、deny から応答待ちまで 20 秒の期限を共有する。
 - PR #192 の CI で判明した Claude 出力の問題に対応した。通常時は reader の待ち行列が満杯になると読み取りを一時停止し、初期化と中断では専用の上限まで読み進める。中断時は最初の権限拒否を書き込む前に読み取りを再開する。中断対象ターンのテキストが中断後に届く M1 Task 14 の指摘は保留中。
-- 次の優先度 1 の開発タスクは、actor 終了時の保留権限と live エントリの後始末を個別に確認すること。
+- 優先度 1 の actor 終了・再起動時の後始末を修正した。次の開発タスクは優先度 2 の並行操作で、workspace archive と resume、schedule の tick/run/remove の競合を確認する。
 - Codex のターン開始・スレッド開始・steer の失敗では、エラー文がクライアントと 0600 の `events.jsonl` に残る（`daemon.log` には出ない、保留）。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
@@ -34,7 +34,7 @@
 
 | 優先順 | 対象 | 判断と確認方法 |
 |---|---|---|
-| 1 | 中断・復旧（M1 Task 8、11、12） | Codex 中断失敗と Claude 中断後のイベント順序は対応済み。次に actor 終了時の保留権限と live エントリの後始末を個別に確認する。 |
+| 1 | 中断・復旧（M1 Task 8、11、12） | Codex 中断失敗、Claude 中断後のイベント順序、actor 終了時と再起動時の保留権限および live エントリの後始末は対応済み。 |
 | 2 | 並行操作（M1 Task 13、M5 Task 2、M6 Task 2） | workspace archive と resume の競合、schedule の tick/run/remove の競合を対象に、永続状態と実行中エージェントの整合性を検査する。MCP の並行待機に上限を設けるかは、必要な接続数とキャンセル時の解放を確認して決める。 |
 | 3 | 診断・開発時の検査（M0、M1 Task 14） | 長い `DGC_STATE_ROOT` の診断、版の直書き、Clippy の検査対象が空になるテストは個別に扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
@@ -142,8 +142,11 @@
 
 ## 決定事項
 
-- 2026-11-27 (M6 計画): ユーザー決定。MCP に出すのはサブエージェントの操作だけ（権限応答、スクリプト、スケジュール、プロジェクト、ワークスペースは出さない）。子のモードは親より緩くしない（自動承認系は親が自動承認のときだけ）。MCP は `--mcp` かプロファイルの `mcp = true` で明示したエージェントだけに付ける。子は親と同じワークスペースで動く。
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-02（actor 終了時の後始末）: create と resume の actor を監督し、終了時にコマンドチャネルが同じ live 登録を残している場合に限って、保留権限を取り消して `Failed` とする。デーモンの panic フックは固定文言と発生箇所だけを表示する。
+  プロバイダーにユーザーの判断を書き込んだ直後、actor が解決を記録する前に panic した場合、履歴には `cancelled` が残る。取消は履歴上の記録で、プロバイダーのプロセスグループは終了し、追加の承認は送られない。
+  再起動時は `Running`、`WaitingPermission`、`Idle` のログを最新の `TurnStarted` または両世代で合計 768 KiB まで末尾から読み、未回答の取消を記録してから `Stopped` を保存する。`Idle` は要求の記録後、`WaitingPermission` の保存前に終了した場合を含む。`Starting` は権限の走査を省いて `Stopped` を保存する。
 
 - 2026-12-02（M1 Task 11 の保留指摘への裁定、PR #192 の CI 失敗とレビューを受けて更新）: Claude の中断成功時は、アイドル判定と制御応答の両経路で未発行の完了・権限通知を失効させる。発行との順序は共有状態のロックで確定する。actor が受け取った権限通知は既存の保留マップと照合する。中断全体に 20 秒の共通期限を設け、制御エラーは固定文面で返す。通常時は reader の待ち行列が `EVENT_BACKLOG_LIMIT`（1,024 件）に達すると、actor がイベントを受け取るまで次の行を読まない。初期化と中断では期限内かつ `CONTROL_WAIT_BACKLOG_LIMIT`（2,048 件）まで読み進める。中断は最初の権限拒否前に読み取りを再開し、通常時に 1 行で上限をまたいだ分も含めて保留件数を数える。応答処理後は通常の制御に戻る。制御待ちの上限を超えた場合はプロセスグループを終了し、受理済みのイベントを受信順に送ってから固定診断付きの `Exited` を 1 件発行する。
 
@@ -199,6 +202,8 @@
 - 2026-11-27 (M6 Task 1): MCP には起動時に解決したデーモンの実行ファイルを使う。
   スケジュールと引き継ぎで作るエージェントは、プロファイルを指定した場合も `mcp = false`、`depth = 0`、`parent_id = None`。
   旧エージェントレコードに MCP と深さのフィールドがなければ `false` と `0` で読み込む。
+
+- 2026-11-27 (M6 計画): ユーザー決定。MCP に出すのはサブエージェントの操作だけ（権限応答、スクリプト、スケジュール、プロジェクト、ワークスペースは出さない）。子のモードは親より緩くしない（自動承認系は親が自動承認のときだけ）。MCP は `--mcp` かプロファイルの `mcp = true` で明示したエージェントだけに付ける。子は親と同じワークスペースで動く。
 
 - 2026-11-27 (M5 最終修正): Script trust covers only the exact bytes of `dgc.json`. An agent with
   workspace write access (for example, Codex in `workspace-write` mode or
@@ -781,6 +786,16 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 actor 終了時の後始末へのレビュー対応（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test <名前>` で発生箇所の欠落、`Starting` の走査、復旧警告のエラー欠落をそれぞれ再現し、修正後に成功した。破損行を含むログで取消済みの要求に追記されず、未解決の要求だけに取消が 1 件付くことも確認した。追加・更新した 5 件のテストは分離実行で各 20 回成功。
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider`、`cargo test --locked -p dgc-daemon --test agent_manager --test server`（96 件）、`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 815 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。macOS と実プロバイダーは未検証。
+
+- 2026-12-02 actor 終了時の後始末（Linux、Rust 1.99.0）
+  - 個別の `bash scripts/verify.sh test <名前>` で panic 後に残る live 登録・保留 2 件と、再起動時に欠ける取消 2 件を再現した。修正後は保留の取消が各 1 回、fake provider のプロセスグループ消滅、再開とアーカイブを確認した。Idle 中の終了と権限待ち中のアーカイブは修正前から成功。旧 actor と新しい live 登録の競合はチャネル照合を外すと失敗した。
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider`、`cargo test --locked -p dgc-daemon --test agent_manager --test server --test claude_adapter --test codex_adapter`（168 件）、`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 812 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。
+  - actor panic、再起動時の取消と走査上限、Idle 中の終了、権限待ち中のアーカイブ、panic の標準エラー出力の各テストを分離実行し、各 20 回成功した。
+  - 全体検証の初回は既報の `configured_path_wins_and_version_decides_tested` がバージョンを取得できず失敗。対象の単独実行と全体の再実行は成功した。macOS と実プロバイダーは未検証。
 
 - 2026-12-02 PR #192 の CI 修正へのレビュー対応（Linux、Rust 1.99.0）
   - 終了処理を外すと上限超過後の `kill(pid, 0)` が `0` になりテストが失敗。終了処理を復元すると、`Exited` とチャネル閉鎖の後に `ESRCH` を確認できた。上限を `>=` で比較した負例ではちょうど 2,048 件のケースが失敗し、`>` で成功。最初の権限拒否を満杯の stdout に連動させたテストは、待ち手の登録を前に移すと成功した。
@@ -1462,7 +1477,7 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 6: minor (deferred): test guard may miss a still-booting daemon after a failed run; VersionMismatch after spawn reported as SpawnTimeout; Client::call has no overall timeout (wedged daemon hangs CLI); dgc-cli uses tokio::sync without declaring `sync` feature (unification); missing tests (symlinked daemon.log, log 0600, id-0 error path, pending-notification overflow); pre-existing daemon.log mode not tightened; stop's lock probe can make a concurrent autostart lose
 - Task 7: minor (deferred): missing project dir leaves workspace un-archivable → project never removable (consider re-grade at final review); worktree_requires_a_git_repository can't distinguish non-repo vs subdir and manager git inherits global config/hooks in tests; git timeout kills only git not its descendants; failed branch delete only warns (no response field)
 - Task 7: minor (deferred): `git worktree list -z` needs git >= 2.36 (no fallback/doc; fails closed); locked worktree with missing dir makes archive fail permanently; lib test name says prefix but checks suffix
-- Task 8: minor (deferred, consider re-grade at final review): unsupervised actor panic leaves live entry + leaked pending permissions until restart (adapter panics land here); queued items stall after interrupt; possible double send if save_queue fails after send; swallowed put_agent error in create cleanup; Shared::logs never evicts (fd growth; M2 Task 1 で解消); start failure drops initial prompt（M4 Task 1 で解消）; AGENTS_DIR duplicates Store constant; test gaps (race paths, failed queue-head send, archive during WaitingPermission, Exited while Idle, futures Send check missing interrupt/respond, slow_subscriber asserts page clamp only)
+- Task 8: minor (deferred, consider re-grade at final review): unsupervised actor panic leaves live entry + leaked pending permissions until restart (adapter panics land here)（2026-12-02 解消）; queued items stall after interrupt; possible double send if save_queue fails after send; swallowed put_agent error in create cleanup; Shared::logs never evicts (fd growth; M2 Task 1 で解消); start failure drops initial prompt（M4 Task 1 で解消）; AGENTS_DIR duplicates Store constant; test gaps (race paths, failed queue-head send, archive during WaitingPermission（2026-12-02 解消）, Exited while Idle（2026-12-02 解消）, futures Send check missing interrupt/respond, slow_subscriber asserts page clamp only)
 - Task 8: minor (deferred): biased select can starve commands under a flooding provider (fairness cap suggested); drain loop has no yield/bound (use len snapshot); no test for Exited during drain; caller gets timeout error before stored state flips (≤5s)
 - Task 9: minor (deferred): Codex command deny never recorded — Deny mapping on commands unexercised (ruling: cancel when decline not offered)
 - Task 10: minor (deferred): tests hard-code sorted-key output (preserve_order unification risk); uncaptured ${name} in expect matches literally (should exit 2); capture line extra keys ignored; stdin read error treated as EOF; lossy UTF-8 on input
@@ -1476,7 +1491,7 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 14: minor (deferred): long DGC_STATE_ROOT → opaque SUN_LEN error (under() has no length check); `logs | head` panics on broken pipe; Claude final assistant_text after interrupt recorded after state idle; no TurnStarted event emitted though README lists it (M2 Task 1 で解消); idle sends print `user (queue)`; empty <repo>-<id> dir left after workspace archive; run --follow exit code not captured in acceptance
 - Task 14: minor (deferred): README lists `turn started` (never emitted; M2 Task 1 で emit するようになった) and omits `assistant (partial)` line; README socket fallback wording; systemd example lacks cgroup-stop note; C/D evidence summary-only, no-TCP check covers daemon pid only
 - Task 14: minor (deferred): README "does not log prompt text" true for daemon.log but events.jsonl stores prompts too — wording should say so
-- Final: minor (deferred): startup error loses stderr tail end when >4 KiB; restart loses pending permissions without permission_resolved{cancelled}; Claude AllowForSession recorded as allow_for_session but sent as allow; daemon stop STOP_WAIT 5s < shutdown ~7.5s; Shared::logs never evicts (M2 Task 1 で解消); Task 11 idle-skip race（2026-12-02 解消）; Task 12 non-32600 interrupt failure leaves Running（2026-12-02 解消）; start failure drops initial prompt（M4 Task 1 で解消）
+- Final: minor (deferred): startup error loses stderr tail end when >4 KiB; restart loses pending permissions without permission_resolved{cancelled}（2026-12-02 解消）; Claude AllowForSession recorded as allow_for_session but sent as allow; daemon stop STOP_WAIT 5s < shutdown ~7.5s; Shared::logs never evicts (M2 Task 1 で解消); Task 11 idle-skip race（2026-12-02 解消）; Task 12 non-32600 interrupt failure leaves Running（2026-12-02 解消）; start failure drops initial prompt（M4 Task 1 で解消）
 - Final: minor (deferred): create_workspace rollback uses branch -d (fresh branch can be left behind with --base other); structural test only matches os("--force")/os("-D") form; second archive check after agents archived can refuse (no loss); discard_queue save failure only warns; ToolCall.name / usage unbounded at source; pre-fix oversized legacy events end logs with an error; gitignored files removed by non-force archive (documented)
 
 ### コントローラの判断（Ruling）
