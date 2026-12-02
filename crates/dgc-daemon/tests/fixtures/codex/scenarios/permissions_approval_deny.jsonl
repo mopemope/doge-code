@@ -1,4 +1,4 @@
-// SYNTHETIC: ../simple_turn.jsonl with an `item/permissions/requestApproval` server request
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl with an `item/permissions/requestApproval` server request
 // injected after turn/started, answered with Deny: nothing is granted (`permissions: {}`, scope `turn`; the exact empty object is checked by a unit test, since `expect` matches subsets).
 // Shapes from codex-cli 0.172.0 `codex app-server generate-json-schema`
 // (PermissionsRequestApprovalParams / PermissionsRequestApprovalResponse); not recorded.

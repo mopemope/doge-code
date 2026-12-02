@@ -1,4 +1,4 @@
-// Synthetic; derived from ../error.jsonl and ../simple_turn.jsonl (Codex CLI 0.172.0).
+// Synthetic; derived from a710dac:crates/dgc-daemon/tests/fixtures/codex/error.jsonl and a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl (Codex CLI 0.172.0).
 // Turn 2 retries and succeeds, with one malformed willRetry. Terminal errors use willRetry false or absent.
 {"expect_args":["app-server"]}
 {"expect":{"method":"initialize","id":"${ANY}","params":{"clientInfo":{"name":"dgc","title":"dgc","version":"0.1.0"}}}}

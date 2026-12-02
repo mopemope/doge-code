@@ -1,4 +1,4 @@
-// SYNTHETIC: shaped from interrupt_error_with_pending_approval.jsonl and ../steer.jsonl.
+// SYNTHETIC: shaped from interrupt_error_with_pending_approval.jsonl and a710dac:crates/dgc-daemon/tests/fixtures/codex/steer.jsonl.
 // A test-only steer gates the first approval inside the actor interrupt command.
 // The steer reply follows the approval so it is buffered before adapter interrupt.
 // The second approval arrives after the interrupt error and must still be relayed.

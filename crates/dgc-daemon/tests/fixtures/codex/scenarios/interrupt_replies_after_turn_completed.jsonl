@@ -1,4 +1,4 @@
-// SYNTHETIC: shaped from ../interrupt.jsonl, ../steer.jsonl and ../simple_turn.jsonl.
+// SYNTHETIC: shaped from a710dac:crates/dgc-daemon/tests/fixtures/codex/interrupt.jsonl, a710dac:crates/dgc-daemon/tests/fixtures/codex/steer.jsonl and a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl.
 // The first two turns complete before their interrupt replies: {} then -32600.
 // Steers prove both subsequent turns are active before their real completions.
 {"expect_args":["app-server"]}

@@ -1,4 +1,4 @@
-// SYNTHETIC: ../simple_turn.jsonl with an `item/tool/requestUserInput` server request
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl with an `item/tool/requestUserInput` server request
 // (a method from the 0.172.0 schema that dgc does not handle) injected after turn/started.
 // dgc must answer it with a JSON-RPC error -32601; the turn then continues as recorded.
 // `in` lines are `expect`s, `out` lines are `send`s. Request ids chosen by dgc are

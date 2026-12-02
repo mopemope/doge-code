@@ -14,8 +14,8 @@ use tempfile::{TempDir, tempdir};
 mod executable;
 pub use executable::write_script;
 
-pub const CLAUDE_VERSION: &str = "2.1.332 (Claude Code)";
-pub const CODEX_VERSION: &str = "codex-cli 0.172.0";
+pub const CLAUDE_VERSION: &str = "2.1.334 (Claude Code)";
+pub const CODEX_VERSION: &str = "codex-cli 0.173.0";
 
 /// The fake provider is built next to `dgc` by a workspace build.
 pub fn fake_provider() -> PathBuf {

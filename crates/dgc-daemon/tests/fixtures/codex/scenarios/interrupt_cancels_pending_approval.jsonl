@@ -1,8 +1,8 @@
-// SYNTHETIC: ../command_approval_accept.jsonl up to the approval request, then dgc
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/codex/command_approval_accept.jsonl up to the approval request, then dgc
 // interrupts: the pending approval is answered `cancel` (offered in availableDecisions),
 // then turn/interrupt names the turn. The answer, the resolved/idle notifications and the
 // interrupted turn/completed (the recorded one with status interrupted) are not recorded.
-// Then ../simple_turn.jsonl's turn moved onto this thread.
+// Then a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl's turn moved onto this thread.
 // `in` lines are `expect`s, `out` lines are `send`s. Request ids chosen by dgc are
 // matched with ${ANY} and captured as r<recorded id>; the server's responses echo the
 // capture. Server-request ids (0, ...) are the recorded ones. turn/start's recorded

@@ -1,5 +1,5 @@
-// SYNTHETIC: ../interrupt.jsonl up to the turn/interrupt response, then the next
-// turn/start (../simple_turn.jsonl's turn moved onto this thread) is answered before the
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/codex/interrupt.jsonl up to the turn/interrupt response, then the next
+// turn/start (a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl's turn moved onto this thread) is answered before the
 // interrupted turn's recorded turn/completed (status interrupted) arrives. Only the
 // second turn's turn/completed may surface.
 // `in` lines are `expect`s, `out` lines are `send`s. Request ids chosen by dgc are

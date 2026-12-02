@@ -1,4 +1,4 @@
-// SYNTHETIC: ../simple_turn.jsonl up to turn/started, then the process writes to stderr
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl up to turn/started, then the process writes to stderr
 // and exits 1 (an unexpected exit).
 // `in` lines are `expect`s, `out` lines are `send`s. Request ids chosen by dgc are
 // matched with ${ANY} and captured as r<recorded id>; the server's responses echo the

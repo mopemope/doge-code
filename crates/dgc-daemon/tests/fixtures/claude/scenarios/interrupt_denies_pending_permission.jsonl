@@ -1,6 +1,6 @@
-// SYNTHETIC: ../permission_allow.jsonl up to the can_use_tool request (line 13), then
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/claude/permission_allow.jsonl up to the can_use_tool request (line 13), then
 // dgc must deny that request before sending interrupt; the interrupt reply, marker and
-// result plus the follow-up turn are ../interrupt.jsonl lines 11-22 with the session id
+// result plus the follow-up turn are a710dac:crates/dgc-daemon/tests/fixtures/claude/interrupt.jsonl lines 11-22 with the session id
 // replaced. The order of deny and interrupt was not recorded.
 {"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}
 {"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}

@@ -265,6 +265,22 @@ fn script_start_untrusted_fails_with_hint() {
 }
 
 #[test]
+fn script_start_rejects_changed_file_with_review_hint() {
+    let env = ScriptEnv::new(COMMAND);
+    assert_success(&env.run(&["trust", "--yes"]));
+    let path = env.project_path.join("dgc.json");
+    let old = fs::read_to_string(&path).expect("read configuration");
+    fs::write(&path, format!("{old}\n")).expect("change configuration");
+
+    let error = failure(&env.run(&["start", "hello"]));
+    assert!(error.contains("script_file_changed"), "{error}");
+    assert!(
+        error.contains(&format!("dgc script trust --workspace {}", env.workspace)),
+        "{error}"
+    );
+}
+
+#[test]
 fn script_logs_escapes_control_and_bidi() {
     let env = ScriptEnv::new(r"printf 'hello\t\033[2J\r\007\302\233\342\200\256\nlast'");
     env.start();

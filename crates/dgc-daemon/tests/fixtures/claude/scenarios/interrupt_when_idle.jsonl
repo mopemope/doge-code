@@ -1,4 +1,4 @@
-// SYNTHETIC: ../simple_turn.jsonl, then a second identical user message answered with
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/claude/simple_turn.jsonl, then a second identical user message answered with
 // the recorded system/init (a sync point). An interrupt sent while idle would arrive
 // where the user message is expected and fail the match.
 {"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}

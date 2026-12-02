@@ -23,9 +23,9 @@ use tracing::{info, warn};
 use crate::config::DaemonConfig;
 
 /// Claude Code version the adapter was recorded and tested against.
-pub const CLAUDE_TESTED_VERSION: &str = "2.1.332";
+pub const CLAUDE_TESTED_VERSION: &str = "2.1.334";
 /// codex-cli version the adapter was recorded and tested against.
-pub const CODEX_TESTED_VERSION: &str = "0.172.0";
+pub const CODEX_TESTED_VERSION: &str = "0.173.0";
 /// Bound on `<provider> --version`. The daemon probes before it accepts
 /// connections (the socket is already bound), so this plus the rest of
 /// startup must stay well below the client's `SPAWN_WAIT` and
@@ -62,8 +62,8 @@ pub fn find_in_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 /// The version in `--version` output: the first whitespace-separated token
-/// that starts with a digit and contains a dot (`2.1.332 (Claude Code)`,
-/// `codex-cli 0.172.0`).
+/// that starts with a digit and contains a dot (`2.1.334 (Claude Code)`,
+/// `codex-cli 0.173.0`).
 pub fn parse_version(output: &str) -> Option<String> {
     output
         .split_whitespace()
@@ -189,12 +189,12 @@ mod tests {
     #[test]
     fn parses_both_version_formats() {
         assert_eq!(
-            parse_version("2.1.332 (Claude Code)\n").as_deref(),
-            Some("2.1.332")
+            parse_version("2.1.334 (Claude Code)\n").as_deref(),
+            Some("2.1.334")
         );
         assert_eq!(
-            parse_version("codex-cli 0.172.0\n").as_deref(),
-            Some("0.172.0")
+            parse_version("codex-cli 0.173.0\n").as_deref(),
+            Some("0.173.0")
         );
         assert_eq!(parse_version("no version here"), None);
     }
@@ -217,10 +217,10 @@ mod tests {
     #[tokio::test]
     async fn configured_path_wins_and_version_decides_tested() {
         let tmp = tempdir().expect("tempdir");
-        let tested = script(tmp.path(), "c1", "echo '2.1.332 (Claude Code)'", 0o700);
+        let tested = script(tmp.path(), "c1", "echo '2.1.334 (Claude Code)'", 0o700);
         let status = resolve_provider(ProviderKind::Claude, Some(&tested), None).await;
         assert_eq!(status.path.as_deref(), Some(tested.as_path()));
-        assert_eq!(status.version.as_deref(), Some("2.1.332"));
+        assert_eq!(status.version.as_deref(), Some("2.1.334"));
         assert!(status.tested);
 
         let other = script(tmp.path(), "c2", "echo 'codex-cli 0.171.0'", 0o700);
@@ -241,7 +241,7 @@ mod tests {
     async fn relative_or_missing_configured_path_means_unavailable() {
         let tmp = tempdir().expect("tempdir");
         // A PATH hit must not be used when a path is configured.
-        script(tmp.path(), "claude", "echo '2.1.332 (Claude Code)'", 0o700);
+        script(tmp.path(), "claude", "echo '2.1.334 (Claude Code)'", 0o700);
         let path_env = OsString::from(tmp.path());
         for configured in [PathBuf::from("claude"), tmp.path().join("missing")] {
             let status =

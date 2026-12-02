@@ -1,4 +1,4 @@
-// Generated from ../file_change_decline.jsonl (codex-cli 0.172.0, recorded 2026-11-25).
+// Generated from a710dac:crates/dgc-daemon/tests/fixtures/codex/file_change_decline.jsonl (codex-cli 0.172.0, recorded 2026-11-25).
 // `in` lines are `expect`s, `out` lines are `send`s. Request ids chosen by dgc are
 // matched with ${ANY} and captured as r<recorded id>; the server's responses echo the
 // capture. Server-request ids (0, ...) are the recorded ones. turn/start's recorded

@@ -1745,7 +1745,7 @@ async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
         &dir,
         "interrupt_before_init",
         &[
-            ("__STILL_QUEUED__", "old-id"),
+            ("__STILL_QUEUED__", "${first_uuid}"),
             ("// __SURVIVING_PROMPT__", &old),
         ],
     );
@@ -1758,6 +1758,65 @@ async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
             ProviderEvent::TurnCompleted { usage: None },
         ]
     );
+}
+
+#[tokio::test]
+async fn claude_interrupt_queued_prompt_after_grace_preserves_replacement() {
+    let dir = tempdir().expect("tempdir");
+    let events =
+        interrupt_before_init_events(&dir, &scenario("interrupt_queued_prompt_after_grace"), &[])
+            .await;
+    assert_eq!(
+        events,
+        [
+            session_started("session"),
+            session_started("session"),
+            text("next text"),
+            ProviderEvent::TurnCompleted { usage: None },
+        ],
+        "the old aborted result must not complete the replacement turn"
+    );
+}
+
+#[tokio::test]
+async fn claude_interrupt_receipt_without_queue_does_not_skip_unstarted_prompt() {
+    let dir = tempdir().expect("tempdir");
+    let path = expanded_scenario(
+        &dir,
+        "interrupt_queued_prompt_after_grace",
+        &[(r#"{"still_queued":"${queued}"}"#, "{}")],
+    );
+    assert_eq!(
+        interrupt_before_init_events(&dir, &path, &[]).await,
+        [
+            session_started("session"),
+            session_started("session"),
+            text("next text"),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn claude_resume_startup_failure_returns_spawn_error() {
+    let dir = tempdir().expect("tempdir");
+    let adapter = fake_adapter("resume_startup_failure");
+    let result = timeout(
+        EVENT_WAIT,
+        adapter.start(spec(&dir, Some("haiku"), Some(RESUME_SESSION))),
+    )
+    .await
+    .expect("startup is bounded");
+    match result {
+        Err(ProviderError::Spawn(message)) => {
+            assert!(message.contains("No conversation found with session ID"));
+        }
+        Err(error) => panic!("expected a startup Spawn error, got {error}"),
+        Ok(session) => {
+            shutdown_quietly(session).await;
+            panic!("startup succeeded despite missing resume target");
+        }
+    }
 }
 
 async fn interrupt_before_init_events(

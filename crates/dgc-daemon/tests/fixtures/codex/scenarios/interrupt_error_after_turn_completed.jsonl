@@ -1,4 +1,4 @@
-// SYNTHETIC: shaped from ../interrupt.jsonl and ../simple_turn.jsonl.
+// SYNTHETIC: shaped from a710dac:crates/dgc-daemon/tests/fixtures/codex/interrupt.jsonl and a710dac:crates/dgc-daemon/tests/fixtures/codex/simple_turn.jsonl.
 // The first turn finishes normally while turn/interrupt is in flight.
 {"expect_args":["app-server"]}
 {"expect":{"method":"initialize","id":"${ANY}","params":{"clientInfo":{"name":"dgc"}}}}

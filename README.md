@@ -42,7 +42,7 @@ Status and decisions: [PROGRESS](docs/orchestrator/PROGRESS.md).
 - Rust 1.94 or newer to build. The repository pins 1.99.0 in
   `rust-toolchain.toml`, which rustup uses automatically.
 - The `claude` and/or `codex` CLI, installed and logged in. Tested versions:
-  Claude Code 2.1.332 and codex-cli 0.172.0. Other versions work but the daemon
+  Claude Code 2.1.334 and codex-cli 0.173.0. Other versions work but the daemon
   logs a warning and `dgc daemon status` marks them `untested`.
 
 ## Install
@@ -218,8 +218,18 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   If the wait expires or the reader's control-wait backlog would exceed
   2,048 events, dgc discards later output identified as part of the interrupted
   turn. dgc suppresses delayed completions identified as belonging to an
-  interrupted Claude or Codex turn. Claude's turn boundary can be ambiguous
-  when no result arrives for an unstarted prompt. See the open receipt cases in
+  interrupted Claude or Codex turn. dgc sends each Claude input with a UUID
+  and keeps tracking an interrupted input whose UUID appears in
+  `still_queued`. An empty list can mean Claude cancelled the input while
+  queued or already took it and will still send its init and aborted result.
+  If the wait ends without that result, an explicit empty list lets dgc
+  treat the first `system/init` after sending a replacement as its start.
+  This is a heuristic. A slow `UserPromptSubmit` hook could delay the old init
+  until after the wait. dgc could then mistake it for the replacement's init
+  and attribute the old result to the replacement.
+  The observed old init and result arrived within the wait. The boundary can
+  also be ambiguous when the response omits `still_queued` and the old
+  unstarted input never produces a result. See the open receipt cases in
   [PROGRESS.md](docs/orchestrator/PROGRESS.md#決定事項).
 
 ### Sub-agents (MCP)
@@ -560,9 +570,12 @@ against the changed files with the daemon's environment, outside any sandbox.
 
 All worktrees of a project share its trust history, which keeps the 16 most
 recently trusted contents. Any byte change requires confirmation again
-unless that exact content is still in the project's trust history. If the
-file changes while you review it, the trust command asks you to review the
-new content.
+unless that exact content is still in the project's trust history. Starting
+a script before the first trust confirmation returns `script_untrusted`.
+If a project has trusted contents and the current file is outside that
+history, starting a script returns `script_file_changed` and asks you to
+review the file again. If the file changes during a trust confirmation, the
+trust command asks you to review the new content.
 
 The daemon launches `/bin/sh -c` in a dedicated process group with standard
 input redirected from `/dev/null`. Scripts inherit the daemon's environment

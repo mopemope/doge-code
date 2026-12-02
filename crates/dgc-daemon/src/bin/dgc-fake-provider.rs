@@ -22,7 +22,11 @@ enum Step {
     ExpectArgs(Vec<String>),
     Expect(Value),
     Send(Value),
-    Capture { name: String, path: String },
+    Capture {
+        name: String,
+        path: String,
+        as_array: bool,
+    },
     Stderr(String),
     SleepMs(u64),
     Exit(i32),
@@ -89,14 +93,23 @@ fn run(args: &[String]) -> Result<(), Fail> {
                 let io = writeln!(stdout, "{value}").and_then(|()| stdout.flush());
                 io.map_err(|e| fail(5, format!("cannot write stdout: {e}")))?;
             }
-            Step::Capture { name, path } => {
+            Step::Capture {
+                name,
+                path,
+                as_array,
+            } => {
                 let source = last_expected
                     .as_ref()
                     .ok_or_else(|| fail(2, "capture before any expect"))?;
-                let value = source
-                    .pointer(&path)
-                    .ok_or_else(|| fail(3, format!("capture path {path} not found in {source}")))?;
-                captures.insert(name, value.clone());
+                let value = source.pointer(&path);
+                let captured = if as_array {
+                    Value::Array(value.cloned().into_iter().collect())
+                } else {
+                    value.cloned().ok_or_else(|| {
+                        fail(3, format!("capture path {path} not found in {source}"))
+                    })?
+                };
+                captures.insert(name, captured);
             }
             Step::Stderr(text) => eprintln!("{text}"),
             Step::SleepMs(ms) => std::thread::sleep(Duration::from_millis(ms)),
@@ -143,6 +156,11 @@ fn parse_scenario(text: &str) -> Result<Vec<Step>, Fail> {
             Step::Capture {
                 name: name.to_owned(),
                 path: path.to_owned(),
+                as_array: obj
+                    .get("as_array")
+                    .map(|v| v.as_bool().ok_or_else(|| err("as_array must be a boolean")))
+                    .transpose()?
+                    .unwrap_or(false),
             }
         } else if obj.len() != 1 {
             return Err(err("expected exactly one action key"));

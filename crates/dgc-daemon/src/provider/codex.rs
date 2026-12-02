@@ -1,6 +1,6 @@
 //! CodexAdapter: drives `codex app-server` over stdio JSON-RPC.
 //!
-//! The wire format is the one recorded from codex-cli 0.172.0
+//! The wire format is the one recorded from codex-cli 0.173.0
 //! (`tests/fixtures/README.md`, "Wire notes: Codex app-server"). One process
 //! serves one thread for many turns; stdin closes it. Messages carry no
 //! `jsonrpc` field.
@@ -20,8 +20,8 @@
 //!   The policy and sandbox of the agent's mode (the default
 //!   `workspace-write` / `on-request` when none is given) are always sent on
 //!   resume, so the thread never keeps a stored policy the agent does not
-//!   show (in the 0.172.0 schema, not recorded). The thread id is reported as
-//!   `SessionStarted`. If the server
+//!   show. A 0.173.0 recording verified a turn after this resume request. The
+//!   thread id is reported as `SessionStarted`. If the server
 //!   exits during startup the error carries its stderr tail.
 //!   MCP-enabled launches require the dgc server to start. Modes with user
 //!   approval also prompt for dgc MCP tool calls.

@@ -289,8 +289,14 @@ impl ScriptManager {
             .remove(name)
             .ok_or(ScriptError::InvalidParams("unknown script name"))?;
         let history = self.store.get_script_trust(&workspace.project_id)?;
-        if history.state(Some(&file.bytes)) != ScriptTrustState::Trusted {
-            return Err(ScriptError::InvalidState("script_untrusted"));
+        match history.state(Some(&file.bytes)) {
+            ScriptTrustState::Trusted => {}
+            ScriptTrustState::Untrusted => {
+                return Err(ScriptError::InvalidState("script_untrusted"));
+            }
+            ScriptTrustState::Changed => {
+                return Err(ScriptError::InvalidState("script_file_changed"));
+            }
         }
         if let Some(hook) = &self.before_spawn {
             hook(&workspace.path);

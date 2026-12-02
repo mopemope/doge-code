@@ -1,4 +1,4 @@
-// SYNTHETIC: ../interrupt.jsonl with lines 13-14 (the interrupt marker and the
+// SYNTHETIC: a710dac:crates/dgc-daemon/tests/fixtures/claude/interrupt.jsonl with lines 13-14 (the interrupt marker and the
 // interrupted turn's result) removed. Models a CLI that answers the interrupt but never
 // ends the interrupted turn with a result; the next turn must still complete.
 {"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}

@@ -1,0 +1,17 @@
+// Synthetic timing. Claude 2.1.334 lists the early prompt only if it carried a UUID.
+// Delay the old init and result until dgc's grace has expired and it sends the replacement.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"capture":"queued","path":"/uuid","as_array":true}
+{"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}
+{"capture":"interrupt","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${interrupt}","subtype":"success","response":{"still_queued":"${queued}"}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"next"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"session"}}
+{"send":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}}
+{"send":{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","result":null}}
+{"send":{"type":"system","subtype":"init","session_id":"session"}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"next text"}]}}}
+{"send":{"type":"result","subtype":"success","is_error":false}}
