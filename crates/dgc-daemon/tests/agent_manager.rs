@@ -7,11 +7,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
+use std::future::{Future, poll_fn};
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
+use std::pin::{Pin, pin};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use dgc_daemon::agent::{AgentError, AgentManager, CreateOptions, ProviderTimeouts};
@@ -22,7 +25,9 @@ use dgc_daemon::process::{ChildIo, ChildProcess, ChildSpec, LineEvent};
 use dgc_daemon::provider::{
     AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
 };
+use dgc_daemon::script::ScriptManager;
 use dgc_daemon::store::Store;
+use dgc_daemon::workspace::WorkspaceManager;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, PermissionId, ProjectId, WorkspaceId};
 use dgc_protocol::methods::{
@@ -1557,6 +1562,248 @@ async fn send_to_failed_agent_is_invalid_state() {
         .await
         .expect_err("unknown agent");
     assert!(matches!(err, AgentError::NotFound(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn workspace_archive_allows_create_and_resume_in_another_workspace() {
+    let mut h = Harness::new(DEFAULT);
+    let agent = h.create("synthetic archive target").await;
+    let mut session = h.next_session().await;
+    assert_eq!(
+        session.next_call().await,
+        Call::SendUser("synthetic archive target".into())
+    );
+
+    let other_path = h._dir.path().join("other-workspace");
+    std::fs::create_dir(&other_path).expect("other workspace directory");
+    let other_workspace = Workspace {
+        id: WorkspaceId::generate(),
+        path: other_path,
+        ..h.workspace.clone()
+    };
+    h.store
+        .put_workspace(&other_workspace)
+        .expect("other workspace");
+    let stopped = Agent {
+        id: AgentId::generate(),
+        workspace_id: other_workspace.id.clone(),
+        state: AgentState::Stopped,
+        ..agent
+    };
+    h.store
+        .put_agent(&stopped)
+        .expect("stopped agent in other workspace");
+
+    let (workspaces, scripts) = workspace_archive_managers(&h);
+    let mut archive = pin!(dgc_daemon::handlers::workspace_archive(
+        &workspaces,
+        &h.manager,
+        &scripts,
+        serde_json::json!({"id": h.workspace.id}),
+    ));
+    assert!(poll_once(archive.as_mut()).await.is_pending());
+    assert_eq!(session.next_call().await, Call::Shutdown);
+
+    let params = AgentCreateParams {
+        workspace_id: other_workspace.id.clone(),
+        ..h.create_params("synthetic independent start")
+    };
+    let mut create = pin!(h.manager.create(params));
+    let mut resume = pin!(h.manager.resume(&stopped.id));
+    let created = poll_once(create.as_mut()).await;
+    let resumed = poll_once(resume.as_mut()).await;
+    // Until this poll the archive cannot consume its actor reply and commit.
+    timeout(WAIT, archive)
+        .await
+        .expect("archive completes")
+        .expect("archive workspace");
+    h.manager.shutdown_all(WAIT).await;
+
+    let created =
+        matches!(created, Poll::Ready(Ok(agent)) if agent.workspace_id == other_workspace.id);
+    let resumed = matches!(resumed, Poll::Ready(Ok(agent)) if agent.id == stopped.id);
+    assert_eq!(
+        (created, resumed),
+        (true, true),
+        "create and resume must finish before archive"
+    );
+}
+
+#[tokio::test]
+async fn workspace_archive_allows_handoff_dry_run_in_the_same_workspace() {
+    let mut h = Harness::new(DEFAULT);
+    let agent = h.create("synthetic handoff source").await;
+    let mut session = h.next_session().await;
+    assert_eq!(
+        session.next_call().await,
+        Call::SendUser("synthetic handoff source".into())
+    );
+    let (workspaces, scripts) = workspace_archive_managers(&h);
+    let mut events = h.manager.subscribe(Some(agent.id.clone()));
+    session
+        .emit(ProviderEvent::Exited {
+            success: false,
+            stderr_tail: String::new(),
+        })
+        .await;
+    let mut archive = pin!(dgc_daemon::handlers::workspace_archive(
+        &workspaces,
+        &h.manager,
+        &scripts,
+        serde_json::json!({"id": h.workspace.id}),
+    ));
+    assert!(poll_once(archive.as_mut()).await.is_pending());
+    timeout(
+        WAIT,
+        wait_for_state_event(&mut events, &agent.id, AgentState::Failed),
+    )
+    .await
+    .expect("source exits while archive is suspended");
+
+    // The source stays failed and the workspace stays active until the
+    // archive future is polled again. Preview must work during this window.
+    let preview = timeout(
+        WAIT,
+        handoff_rpc(
+            &h,
+            serde_json::json!({
+                "agent_id": agent.id, "provider": "codex", "dry_run": true,
+            }),
+        ),
+    )
+    .await;
+    timeout(WAIT, archive)
+        .await
+        .expect("archive completes")
+        .expect("archive workspace");
+    h.manager.shutdown_all(WAIT).await;
+
+    let preview = preview
+        .expect("dry-run waited for the archive")
+        .expect("preview available during archive");
+    assert!(preview["agent"].is_null());
+    assert!(
+        preview["prompt"]
+            .as_str()
+            .expect("handoff prompt")
+            .contains("synthetic handoff source")
+    );
+}
+
+fn workspace_archive_managers(h: &Harness) -> (Arc<WorkspaceManager>, ScriptManager) {
+    let workspaces = Arc::new(WorkspaceManager::new(
+        Arc::clone(&h.store),
+        h.paths.worktrees_dir.clone(),
+    ));
+    let scripts =
+        ScriptManager::new(&h.paths.state_dir, Arc::clone(&workspaces)).expect("script manager");
+    (workspaces, scripts)
+}
+
+#[tokio::test]
+async fn resume_racing_workspace_archive_never_runs_in_archived_workspace() {
+    let mut h = Harness::new(DEFAULT);
+    let agent = h.create("synthetic initial turn").await;
+    let mut session = h.next_session().await;
+    assert_eq!(
+        session.next_call().await,
+        Call::SendUser("synthetic initial turn".into())
+    );
+    h.send(&agent.id, "synthetic queued turn", SendBehavior::Queue)
+        .await;
+    let (workspaces, scripts) = workspace_archive_managers(&h);
+    let mut events = h.manager.subscribe(Some(agent.id.clone()));
+    // Synthetic provider exit takes precedence over the queued archive command.
+    // Poll archive only up to its actor reply, after it has listed the agents.
+    session
+        .emit(ProviderEvent::Exited {
+            success: false,
+            stderr_tail: String::new(),
+        })
+        .await;
+    let mut archive = pin!(dgc_daemon::handlers::workspace_archive(
+        &workspaces,
+        &h.manager,
+        &scripts,
+        serde_json::json!({"id": h.workspace.id}),
+    ));
+    assert!(poll_once(archive.as_mut()).await.is_pending());
+    timeout(
+        WAIT,
+        wait_for_state_event(&mut events, &agent.id, AgentState::Failed),
+    )
+    .await
+    .expect("original actor exits while archive is suspended");
+
+    let handoff_params = serde_json::json!({
+        "agent_id": agent.id, "provider": "codex", "dry_run": false,
+    });
+    let mut handoff = pin!(handoff_rpc(&h, handoff_params.clone()));
+    let mut resume = pin!(h.manager.resume(&agent.id));
+    let create_params = h.create_params("synthetic concurrent start");
+    let mut create = pin!(h.manager.create(create_params.clone()));
+    // The dispatcher excludes scheduled launches with its schedule gate.
+    // This handler-level test starts agents through the direct paths.
+    assert!(poll_once(handoff.as_mut()).await.is_pending());
+    assert!(poll_once(resume.as_mut()).await.is_pending());
+    assert!(poll_once(create.as_mut()).await.is_pending());
+
+    let archived = timeout(WAIT, archive)
+        .await
+        .expect("archive completes")
+        .expect("archive workspace");
+    assert_eq!(archived["state"], "archived");
+    let (handoff, resume, create) = timeout(WAIT, async { tokio::join!(handoff, resume, create) })
+        .await
+        .expect("archive released the pending starts");
+    let states: Vec<_> = h
+        .manager
+        .list()
+        .expect("list workspace agents")
+        .into_iter()
+        .map(|agent| agent.state)
+        .collect();
+    h.manager.shutdown_all(WAIT).await;
+    assert_eq!(
+        states,
+        [AgentState::Archived],
+        "admitted during archive (resume, create, handoff): {:?}",
+        (resume.is_ok(), create.is_ok(), handoff.is_ok())
+    );
+
+    let workspace_archived = |err: AgentError| matches!(err, AgentError::InvalidState { state } if state == "workspace_archived");
+    assert!(workspace_archived(
+        resume.expect_err("resume must wait for archive")
+    ));
+    assert!(workspace_archived(
+        create.expect_err("create must wait for archive")
+    ));
+    let handoff = handoff.expect_err("handoff must wait for archive");
+    assert_eq!(handoff.code, dgc_protocol::rpc::INVALID_STATE);
+    assert!(handoff.message.contains("workspace_archived"));
+
+    assert!(workspace_archived(
+        h.manager
+            .resume(&agent.id)
+            .await
+            .expect_err("archived workspace")
+    ));
+    assert!(workspace_archived(
+        h.manager
+            .create(create_params)
+            .await
+            .expect_err("archived workspace")
+    ));
+    assert_eq!(
+        handoff_rpc(&h, handoff_params)
+            .await
+            .expect_err("archived workspace"),
+        handoff
+    );
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
 #[tokio::test]

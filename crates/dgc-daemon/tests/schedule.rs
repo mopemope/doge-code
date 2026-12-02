@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
+use std::future::{Future, poll_fn};
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use dgc_daemon::agent::AgentManager;
 use dgc_daemon::config::{DaemonConfig, ProfileConfig};
 use dgc_daemon::paths::DaemonPaths;
-use dgc_daemon::provider::ProviderAdapter;
 use dgc_daemon::provider::claude::ClaudeAdapter;
+use dgc_daemon::provider::{AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderSession};
 use dgc_daemon::schedule::ScheduleManager;
 use dgc_daemon::schedule::localtime::{LocalClock, LocalDateTime};
 use dgc_daemon::store::Store;
@@ -22,8 +25,9 @@ use dgc_protocol::model::{
     Agent, AgentState, Isolation, ProviderKind, RunOutcome, Schedule, ScheduleState,
     ScheduleTarget, SendBehavior, SendOutcome, Workspace, WorkspaceState,
 };
-use dgc_protocol::rpc::{INVALID_PARAMS, INVALID_STATE};
+use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE, NOT_FOUND};
 use tempfile::{TempDir, tempdir};
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
 const NOW: i64 = 1_800_000_015;
@@ -123,6 +127,15 @@ impl Harness {
             PathBuf::from(env!("CARGO_BIN_EXE_dgc-fake-provider")),
             vec![format!("{FIXTURES}/{scenario}.jsonl")],
         ));
+        Self::managers_with_adapter(paths, store, config, adapter)
+    }
+
+    fn managers_with_adapter(
+        paths: &DaemonPaths,
+        store: &Arc<Store>,
+        config: DaemonConfig,
+        adapter: Arc<dyn ProviderAdapter>,
+    ) -> (Arc<AgentManager>, ScheduleManager) {
         let agents = Arc::new(AgentManager::new(
             Arc::clone(store),
             paths.clone(),
@@ -216,6 +229,60 @@ impl Harness {
     async fn shutdown(&self) {
         self.agents.shutdown_all(WAIT).await;
     }
+
+    fn gate_first_launch(&mut self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, entered) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let adapter = FirstLaunchGate {
+            provider: ClaudeAdapter::with_program(
+                PathBuf::from(env!("CARGO_BIN_EXE_dgc-fake-provider")),
+                vec![format!("{FIXTURES}/complete.jsonl")],
+            ),
+            gate: Mutex::new(Some((started, released))),
+        };
+        (self.agents, self.manager) = Self::managers_with_adapter(
+            &self.paths,
+            &self.store,
+            DaemonConfig::default(),
+            Arc::new(adapter),
+        );
+        (entered, release)
+    }
+}
+
+/// Synthetic start barrier. Only the first start waits, so an erroneous
+/// second launch still completes and is visible in the agent records.
+struct FirstLaunchGate {
+    provider: ClaudeAdapter,
+    gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+}
+
+impl ProviderAdapter for FirstLaunchGate {
+    fn kind(&self) -> ProviderKind {
+        self.provider.kind()
+    }
+
+    fn validate_mode(&self, mode: Option<&str>) -> Result<bool, String> {
+        self.provider.validate_mode(mode)
+    }
+
+    fn start(
+        &self,
+        spec: AgentSpec,
+    ) -> BoxFut<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
+        Box::pin(async move {
+            let gate = self.gate.lock().expect("start gate lock").take();
+            if let Some((started, release)) = gate {
+                started.send(()).expect("observe start");
+                release.await.expect("release start");
+            }
+            self.provider.start(spec).await
+        })
+    }
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
 impl Default for Harness {
@@ -902,6 +969,160 @@ async fn schedule_defaults_to_manual_provider_policy() {
     };
     assert_eq!(mode.as_deref(), Some("manual"));
     assert!(!auto_approve);
+}
+
+#[tokio::test]
+async fn schedule_tick_run_remove_race_keeps_state_consistent() {
+    let mut h = Harness::default();
+    let (entered, release) = h.gate_first_launch();
+    let schedule = h.create().await;
+    let mut run = pin!(h.manager.run_at(&schedule.id, NOW));
+    assert!(poll_once(run.as_mut()).await.is_pending());
+    timeout(WAIT, entered)
+        .await
+        .expect("launch entered")
+        .expect("start signal");
+
+    let mut remove = pin!(h.manager.remove(&schedule.id));
+    assert!(poll_once(remove.as_mut()).await.is_pending());
+    let mut later_run = pin!(h.manager.run_at(&schedule.id, NOW + 1));
+    assert!(poll_once(later_run.as_mut()).await.is_pending());
+    timeout(WAIT, h.manager.tick(DUE))
+        .await
+        .expect("tick skips the locked entry");
+    assert_eq!(h.read(&schedule).runs, 0);
+
+    release.send(()).expect("release launch");
+    let run = timeout(WAIT, run)
+        .await
+        .expect("run completed")
+        .expect("run persisted");
+    assert!(matches!(run.outcome, RunOutcome::Started { .. }));
+    let stored = h.read(&schedule);
+    assert_eq!(stored.runs, 1);
+    assert_eq!(stored.recent_runs, [run]);
+    timeout(WAIT, remove)
+        .await
+        .expect("remove completed")
+        .expect("remove succeeded");
+    assert_eq!(
+        timeout(WAIT, later_run)
+            .await
+            .expect("later run completed")
+            .expect_err("remove wins")
+            .code(),
+        NOT_FOUND
+    );
+    h.manager.tick(DUE).await;
+    h.shutdown().await;
+    assert!(
+        h.store
+            .get_schedule(&schedule.id)
+            .expect("check disk")
+            .is_none()
+    );
+    assert_eq!(
+        h.manager
+            .get(&schedule.id)
+            .expect_err("schedule removed")
+            .code(),
+        NOT_FOUND
+    );
+    assert!(h.manager.list(None).expect("list schedules").is_empty());
+    assert_eq!(h.agents.list().expect("only one launch").len(), 1);
+}
+
+#[tokio::test]
+async fn schedule_remove_waits_for_a_launching_tick() {
+    let mut h = Harness::default();
+    let (entered, release) = h.gate_first_launch();
+    let schedule = h.create().await;
+    let mut tick = pin!(h.manager.tick(DUE));
+    assert!(poll_once(tick.as_mut()).await.is_pending());
+    timeout(WAIT, entered)
+        .await
+        .expect("launch entered")
+        .expect("start signal");
+    let mut remove = pin!(h.manager.remove(&schedule.id));
+    assert!(poll_once(remove.as_mut()).await.is_pending());
+    assert_eq!(h.read(&schedule).runs, 0);
+
+    release.send(()).expect("release tick launch");
+    timeout(WAIT, tick).await.expect("tick finishes");
+    let stored = h.read(&schedule);
+    assert_eq!(stored.runs, 1);
+    assert!(
+        matches!(stored.recent_runs.as_slice(), [run] if matches!(run.outcome, RunOutcome::Started { .. }))
+    );
+    timeout(WAIT, remove)
+        .await
+        .expect("remove finishes")
+        .expect("remove succeeds");
+    h.manager.tick(DUE + 60).await;
+    h.shutdown().await;
+    assert!(
+        h.store
+            .get_schedule(&schedule.id)
+            .expect("check disk")
+            .is_none()
+    );
+    assert!(h.manager.list(None).expect("list schedules").is_empty());
+    assert_eq!(h.agents.list().expect("only one launch").len(), 1);
+}
+
+#[tokio::test]
+async fn schedule_get_list_reflect_memory_after_failed_persist() {
+    let mut h = Harness::default();
+    let (entered, release) = h.gate_first_launch();
+    let schedule = h.create().await;
+    let mut run = pin!(h.manager.run_at(&schedule.id, NOW));
+    assert!(poll_once(run.as_mut()).await.is_pending());
+    timeout(WAIT, entered)
+        .await
+        .expect("launch entered")
+        .expect("start signal");
+    let file = h
+        .paths
+        .state_dir
+        .join("schedules")
+        .join(format!("{}.json", schedule.id));
+    let backup = h.dir.path().join("schedule-backup.json");
+    std::fs::rename(&file, &backup).expect("move original schedule");
+    std::os::unix::fs::symlink(&backup, &file).expect("block writes");
+    release.send(()).expect("release launch");
+    assert_eq!(
+        timeout(WAIT, run)
+            .await
+            .expect("run completed")
+            .expect_err("persist fails")
+            .code(),
+        INTERNAL
+    );
+
+    std::fs::rename(&backup, &file).expect("restore original schedule");
+    h.shutdown().await;
+    assert_eq!(h.read(&schedule).runs, 0, "disk is still stale");
+    assert_eq!(
+        h.agents.list().expect("provider accepted the launch").len(),
+        1
+    );
+    let current = h.manager.get(&schedule.id).expect("get schedule");
+    let listed = h.manager.list(None).expect("list schedules");
+    assert_eq!(
+        (current.runs, listed[0].runs),
+        (1, 1),
+        "get and list must show the in-memory run"
+    );
+    assert!(matches!(
+        current.recent_runs[0].outcome,
+        RunOutcome::Started { .. }
+    ));
+    h.manager.tick(NOW).await;
+    assert_eq!(
+        h.read(&schedule),
+        current,
+        "the next tick flushes the same run"
+    );
 }
 
 #[tokio::test]

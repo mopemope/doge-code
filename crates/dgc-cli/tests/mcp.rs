@@ -7,6 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener as StdListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -571,6 +573,7 @@ fn wait_agent_times_out() {
 struct WaitProbe {
     env: TestEnv,
     observations: Receiver<Observation>,
+    connections: Arc<AtomicUsize>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -587,6 +590,8 @@ impl WaitProbe {
         let daemon_socket = daemon_socket.to_owned();
         let (observed, observations) = mpsc::channel();
         let (stop, stopped) = oneshot::channel();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
         let thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -598,6 +603,8 @@ impl WaitProbe {
                         result = async {
                             loop {
                                 let (client, _) = listener.accept().await?;
+                                accepted.fetch_add(1, Ordering::Relaxed);
+                                let _ = observed.send(Observation::Connected);
                                 tokio::spawn(relay(client, daemon_socket.clone(), observed.clone()));
                             }
                         } => { let _: std::io::Result<()> = result; }
@@ -608,6 +615,7 @@ impl WaitProbe {
         Self {
             env,
             observations,
+            connections,
             stop: Some(stop),
             thread: Some(thread),
         }
@@ -658,6 +666,7 @@ impl Drop for WaitProbe {
 }
 
 enum Observation {
+    Connected,
     Request(Value),
     Running(Value),
     SubscriptionClosed(Value),
@@ -923,6 +932,92 @@ fn mcp_wait_is_concurrent_and_can_be_cancelled() {
         "archived"
     );
     assert_eq!(mcp.request("ping", json!({}))["result"], json!({}));
+}
+
+#[test]
+fn mcp_concurrent_calls_are_capped() {
+    let daemon = Daemon::running();
+    let parent = daemon.agent(None, true);
+    let child = daemon.agent(Some(&parent), false);
+    daemon.wait_for_event(&child, json!({"type":"state_changed","state":"running"}));
+    let probe = WaitProbe::new(&daemon.env.paths.socket);
+    let mut mcp = Mcp::initialized(&probe.env, parent.as_str().expect("agent id"));
+    let params = json!({
+        "name": "wait_agent",
+        "arguments": {"agent_id": child, "timeout_secs": 300}
+    });
+    let waits: Vec<_> = (0..16)
+        .map(|_| mcp.begin("tools/call", params.clone()))
+        .collect();
+    let deadline = Instant::now() + WAIT;
+    let mut subscriptions = 0;
+    let mut connections = 0;
+    while subscriptions < waits.len() {
+        match probe
+            .observations
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("all admitted waits subscribe")
+        {
+            Observation::Connected => connections += 1,
+            Observation::Request(request) if request["method"] == "subscribe" => subscriptions += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(connections, 32);
+
+    let excess: Vec<_> = (0..8)
+        .map(|_| mcp.begin("tools/call", params.clone()))
+        .collect();
+    let ping = mcp.begin("ping", json!({}));
+    let first_response = mcp.read();
+    if first_response["id"] == ping {
+        let deadline = Instant::now() + WAIT;
+        while let Ok(observation) = probe
+            .observations
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if matches!(observation, Observation::Connected) {
+                connections += 1;
+                if connections == 2 * (waits.len() + excess.len()) {
+                    break;
+                }
+            }
+        }
+    }
+    for (index, id) in excess.into_iter().enumerate() {
+        let response = if index == 0 {
+            first_response.clone()
+        } else {
+            mcp.read()
+        };
+        assert_eq!(
+            response,
+            json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32000, "message": "too many concurrent tool calls"}
+            }),
+            "observed daemon connections: {connections}"
+        );
+    }
+    assert_eq!(mcp.finish(ping)["result"], json!({}));
+    assert_eq!(mcp.request("ping", json!({}))["result"], json!({}));
+    assert_eq!(probe.connections.load(Ordering::Relaxed), 32);
+
+    mcp.write(
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{
+            "requestId": waits[0]
+        }}),
+    );
+    probe.wait_for_subscription_close(&child);
+    let result = tool_json(&mcp.call("get_agent", json!({"agent_id": child})));
+    assert_eq!(result["state"], "running");
+    // This round-trip uses the daemon, and only its own connection is new.
+    assert_eq!(probe.connections.load(Ordering::Relaxed), 33);
+    for _ in 0..2 {
+        let result =
+            tool_json(&mcp.call("wait_agent", json!({"agent_id": child,"timeout_secs": 0})));
+        assert_eq!(result["timed_out"], true);
+    }
 }
 
 #[test]

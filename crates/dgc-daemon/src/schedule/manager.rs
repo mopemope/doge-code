@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock as SyncRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dgc_protocol::ids::{ScheduleId, WorkspaceId};
@@ -74,13 +74,14 @@ enum TargetStatus {
 }
 
 struct Entry {
-    schedule: Option<Schedule>,
+    schedule: Option<Arc<Schedule>>,
     // A run cannot be rolled back if the provider accepted it. Retry its
     // write before attempting another run in this daemon.
     dirty: bool,
 }
 
 type Entries = BTreeMap<ScheduleId, Arc<Mutex<Entry>>>;
+type ScheduleView = BTreeMap<ScheduleId, Arc<Schedule>>;
 
 /// Owns schedule mutations and serializes work per schedule.
 #[derive(Clone)]
@@ -90,6 +91,9 @@ pub struct ScheduleManager {
     workspaces: Arc<WorkspaceManager>,
     clock: Arc<dyn LocalClock>,
     entries: Arc<RwLock<Entries>>,
+    // Mutations publish under the entry lock. RPC reads use these snapshots
+    // so a slow provider launch never holds up get/list.
+    view: Arc<SyncRwLock<ScheduleView>>,
     run_gate: Arc<RwLock<()>>,
 }
 
@@ -100,10 +104,14 @@ impl ScheduleManager {
         workspaces: Arc<WorkspaceManager>,
         clock: Arc<dyn LocalClock>,
     ) -> Result<Self, StoreError> {
-        let entries = store
+        let view: ScheduleView = store
             .list_schedules()?
             .into_iter()
-            .map(|schedule| (schedule.id.clone(), new_entry(schedule)))
+            .map(|schedule| (schedule.id.clone(), Arc::new(schedule)))
+            .collect();
+        let entries = view
+            .iter()
+            .map(|(id, schedule)| (id.clone(), new_entry(Arc::clone(schedule))))
             .collect();
         Ok(Self {
             store,
@@ -111,6 +119,7 @@ impl ScheduleManager {
             workspaces,
             clock,
             entries: Arc::new(RwLock::new(entries)),
+            view: Arc::new(SyncRwLock::new(view)),
             run_gate: Arc::new(RwLock::new(())),
         })
     }
@@ -162,12 +171,19 @@ impl ScheduleManager {
             created_at: format_rfc3339(now.max(0) as u128 * 1000),
         };
         self.store.put_schedule(&schedule)?;
-        entries.insert(schedule.id.clone(), new_entry(schedule.clone()));
+        let snapshot = Arc::new(schedule.clone());
+        entries.insert(schedule.id.clone(), new_entry(Arc::clone(&snapshot)));
+        self.publish(&snapshot);
         Ok(schedule)
     }
 
     pub fn get(&self, id: &ScheduleId) -> Result<Schedule, ScheduleError> {
-        self.store.get_schedule(id)?.ok_or(ScheduleError::NotFound)
+        self.view
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .map(|schedule| (**schedule).clone())
+            .ok_or(ScheduleError::NotFound)
     }
 
     pub fn list(
@@ -175,9 +191,10 @@ impl ScheduleManager {
         kind: Option<ScheduleKind>,
     ) -> Result<Vec<ScheduleListEntry>, ScheduleError> {
         Ok(self
-            .store
-            .list_schedules()?
-            .into_iter()
+            .view
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
             .filter(|schedule| {
                 kind.is_none_or(|kind| {
                     matches!(
@@ -188,9 +205,9 @@ impl ScheduleManager {
                 })
             })
             .map(|schedule| ScheduleListEntry {
-                id: schedule.id,
-                name: schedule.name,
-                target: schedule.target,
+                id: schedule.id.clone(),
+                name: schedule.name.clone(),
+                target: schedule.target.clone(),
                 // Cron separators can expand to six bytes each in JSON.
                 // A single space per separator keeps the whole list bounded.
                 cron: schedule
@@ -209,13 +226,19 @@ impl ScheduleManager {
     pub async fn pause(&self, id: &ScheduleId) -> Result<Schedule, ScheduleError> {
         let entry = self.entry(id).await?;
         let mut entry = entry.lock().await;
-        let mut schedule = entry.schedule.clone().ok_or(ScheduleError::NotFound)?;
+        let mut schedule = entry
+            .schedule
+            .as_deref()
+            .cloned()
+            .ok_or(ScheduleError::NotFound)?;
         if schedule.state == ScheduleState::Ended {
             return Err(ScheduleError::InvalidState("ended"));
         }
         schedule.state = ScheduleState::Paused;
         self.store.put_schedule(&schedule)?;
-        entry.schedule = Some(schedule.clone());
+        let snapshot = Arc::new(schedule.clone());
+        self.publish(&snapshot);
+        entry.schedule = Some(snapshot);
         entry.dirty = false;
         Ok(schedule)
     }
@@ -227,7 +250,11 @@ impl ScheduleManager {
     pub async fn resume_at(&self, id: &ScheduleId, now: i64) -> Result<Schedule, ScheduleError> {
         let entry = self.entry(id).await?;
         let mut entry = entry.lock().await;
-        let mut schedule = entry.schedule.clone().ok_or(ScheduleError::NotFound)?;
+        let mut schedule = entry
+            .schedule
+            .as_deref()
+            .cloned()
+            .ok_or(ScheduleError::NotFound)?;
         match schedule.state {
             ScheduleState::Ended => return Err(ScheduleError::InvalidState("ended")),
             ScheduleState::Active => return Err(ScheduleError::InvalidState("active")),
@@ -241,7 +268,9 @@ impl ScheduleManager {
         }
         self.store.put_schedule(&schedule)?;
         let ended = schedule.state == ScheduleState::Ended;
-        entry.schedule = Some(schedule.clone());
+        let snapshot = Arc::new(schedule.clone());
+        self.publish(&snapshot);
+        entry.schedule = Some(snapshot);
         entry.dirty = false;
         if ended {
             return Err(ScheduleError::InvalidState("ended"));
@@ -257,6 +286,10 @@ impl ScheduleManager {
         }
         self.store.remove_schedule(id)?;
         entry.schedule = None;
+        self.view
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
         self.entries.write().await.remove(id);
         Ok(())
     }
@@ -291,7 +324,7 @@ impl ScheduleManager {
             return Err(ScheduleError::InvalidState("daemon_shutting_down"));
         }
         self.flush(&mut entry)?;
-        let schedule = entry.schedule.as_mut().ok_or(ScheduleError::NotFound)?;
+        let schedule = Arc::make_mut(entry.schedule.as_mut().ok_or(ScheduleError::NotFound)?);
         let now = now.unwrap_or_else(now_unix);
         if schedule.state == ScheduleState::Ended {
             return Err(ScheduleError::InvalidState("ended"));
@@ -378,6 +411,7 @@ impl ScheduleManager {
         let Some(schedule) = entry.schedule.as_mut() else {
             return Ok(());
         };
+        let schedule = Arc::make_mut(schedule);
         if schedule.state == ScheduleState::Ended {
             return Ok(());
         }
@@ -419,6 +453,7 @@ impl ScheduleManager {
                 schedule.next_run_at = Some(due);
                 return Err(err.into());
             }
+            self.publish(&Arc::new(schedule.clone()));
             self.try_run(schedule, target, false).await?
         };
         record(schedule, due, now, outcome);
@@ -611,8 +646,18 @@ impl ScheduleManager {
     }
 
     fn persist(&self, entry: &mut Entry) -> Result<(), ScheduleError> {
+        if let Some(schedule) = &entry.schedule {
+            self.publish(schedule);
+        }
         entry.dirty = true;
         self.flush(entry)
+    }
+
+    fn publish(&self, schedule: &Arc<Schedule>) {
+        self.view
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(schedule.id.clone(), Arc::clone(schedule));
     }
 
     fn flush(&self, entry: &mut Entry) -> Result<(), ScheduleError> {
@@ -626,7 +671,7 @@ impl ScheduleManager {
     }
 }
 
-fn new_entry(schedule: Schedule) -> Arc<Mutex<Entry>> {
+fn new_entry(schedule: Arc<Schedule>) -> Arc<Mutex<Entry>> {
     Arc::new(Mutex::new(Entry {
         schedule: Some(schedule),
         dirty: false,
@@ -765,5 +810,123 @@ fn log_join(result: Option<Result<(), tokio::task::JoinError>>) {
 async fn drain(runs: &mut JoinSet<()>) {
     while let Some(result) = runs.join_next().await {
         log_join(Some(result));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use dgc_protocol::ids::ProjectId;
+    use dgc_protocol::model::{Isolation, Workspace};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::config::DaemonConfig;
+    use crate::paths::DaemonPaths;
+    use crate::schedule::localtime::tests::FixedOffsetClock;
+
+    #[tokio::test]
+    async fn schedule_tick_waits_for_a_removal_holding_the_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let workspace = Workspace {
+            id: WorkspaceId::generate(),
+            project_id: ProjectId::generate(),
+            isolation: Isolation::Local,
+            path: dir.path().to_owned(),
+            branch: None,
+            base_ref: None,
+            state: WorkspaceState::Active,
+            owned: false,
+            created_at: String::new(),
+        };
+        store.put_workspace(&workspace).expect("workspace");
+        let workspaces = Arc::new(WorkspaceManager::new(
+            Arc::clone(&store),
+            paths.worktrees_dir.clone(),
+        ));
+        let agents = Arc::new(AgentManager::new(
+            Arc::clone(&store),
+            paths,
+            DaemonConfig::default(),
+            Default::default(),
+        ));
+        let manager = ScheduleManager::new(
+            Arc::clone(&store),
+            Arc::clone(&agents),
+            workspaces,
+            Arc::new(FixedOffsetClock(0)),
+        )
+        .expect("schedule manager");
+        let schedule = manager
+            .create_at(
+                ScheduleCreateParams {
+                    name: None,
+                    target: ScheduleTargetParams::NewAgent {
+                        workspace_id: workspace.id,
+                        provider: Some(ProviderKind::Codex),
+                        profile: None,
+                        model: None,
+                        mode: None,
+                    },
+                    prompt: "synthetic scheduled turn".to_owned(),
+                    cron: "* * * * *".to_owned(),
+                    max_runs: None,
+                    expires_at: None,
+                },
+                1_800_000_015,
+            )
+            .await
+            .expect("schedule");
+
+        // Hold the registry open after remove has locked and tombstoned its
+        // entry. The due tick must pass the queued registry write first.
+        let registry = manager.entries.read().await;
+        let entry = registry.get(&schedule.id).expect("registered schedule");
+        let mut remove = pin!(manager.remove(&schedule.id));
+        assert!(
+            poll_fn(|cx| Poll::Ready(remove.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(entry.try_lock().is_err(), "remove holds the entry");
+        assert!(
+            store
+                .get_schedule(&schedule.id)
+                .expect("check disk")
+                .is_none()
+        );
+        let mut tick = pin!(manager.tick(schedule.next_run_at.expect("due time")));
+        assert!(
+            poll_fn(|cx| Poll::Ready(tick.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        drop(registry);
+        timeout(Duration::from_secs(5), async {
+            remove.await.expect("remove completes");
+            tick.await;
+        })
+        .await
+        .expect("removal releases the tick");
+
+        assert_eq!(
+            manager
+                .get(&schedule.id)
+                .expect_err("no resurrection")
+                .code(),
+            NOT_FOUND
+        );
+        assert!(
+            store
+                .get_schedule(&schedule.id)
+                .expect("check disk")
+                .is_none()
+        );
+        assert!(agents.list().expect("list agents").is_empty());
     }
 }
