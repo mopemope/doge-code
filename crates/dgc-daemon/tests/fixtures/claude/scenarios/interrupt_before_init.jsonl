@@ -1,0 +1,14 @@
+// Synthetic. Vary the receipt and when the unstarted prompt's output arrives.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}
+{"capture":"interrupt","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${interrupt}","subtype":"success","response":{"still_queued":["__STILL_QUEUED__"]}}}}
+// __AFTER_RESPONSE__
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"next"}]}}}
+// __SURVIVING_PROMPT__
+{"send":{"type":"system","subtype":"init","session_id":"session"}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"next text"}]}}}
+{"send":{"type":"result","subtype":"success","is_error":false}}

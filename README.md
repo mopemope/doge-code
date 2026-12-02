@@ -211,9 +211,16 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   falls back to one) discards queued messages on success. Each discarded message
   shows in `logs` as `queued message discarded: TEXT`. If the provider rejects
   an interrupt while the turn is still running, pending approvals are cancelled
-  and queued messages are sent when the turn finishes. After a successful
-  Claude interrupt-and-send, a delayed completion from the interrupted turn
-  cannot end the replacement turn.
+  and queued messages are sent when the turn finishes. For Claude, dgc waits
+  up to one second after a successful interrupt response, within the overall
+  20-second interrupt deadline. The history records the interrupted turn's
+  available output before the agent becomes idle or starts the replacement.
+  If the wait expires or the reader's control-wait backlog would exceed
+  2,048 events, dgc discards later output identified as part of the interrupted
+  turn. dgc suppresses delayed completions identified as belonging to an
+  interrupted Claude or Codex turn. Claude's turn boundary can be ambiguous
+  when no result arrives for an unstarted prompt. See the open receipt cases in
+  [PROGRESS.md](docs/orchestrator/PROGRESS.md#決定事項).
 
 ### Sub-agents (MCP)
 

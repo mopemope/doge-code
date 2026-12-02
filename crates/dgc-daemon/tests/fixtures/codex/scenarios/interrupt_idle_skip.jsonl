@@ -1,0 +1,24 @@
+// Synthetic: the first failed turn's Error fills the last channel slot.
+{"expect":{"method":"initialize","id":"${ANY}"}}
+{"capture":"init","path":"/id"}
+{"send":{"id":"${init}","result":{}}}
+{"expect":{"method":"initialized"}}
+{"expect":{"method":"thread/start","id":"${ANY}"}}
+{"capture":"thread","path":"/id"}
+{"send":{"id":"${thread}","result":{"thread":{"id":"thread"}}}}
+{"expect":{"method":"turn/start","id":"${ANY}","params":{"input":[{"type":"text","text":"Reply with exactly the word: pong"}]}}}
+{"capture":"first","path":"/id"}
+{"send":{"id":"${first}","result":{"turn":{"id":"first","status":"inProgress"}}}}
+{"expect":{"method":"turn/steer","id":"${ANY}","params":{"expectedTurnId":"first"}}}
+{"capture":"gate","path":"/id"}
+{"send":{"id":"${gate}","result":{"turnId":"first"}}}
+// __FILL_CHANNEL__
+{"send":{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"first","status":"failed","error":{"message":"synthetic failure"}}}}}
+{"expect":{"method":"turn/start","id":"${ANY}","params":{"input":[{"type":"text","text":"Reply with exactly the word: ready"}]}}}
+{"capture":"next","path":"/id"}
+{"send":{"id":"${next}","result":{"turn":{"id":"next","status":"inProgress"}}}}
+{"send":{"method":"item/completed","params":{"threadId":"thread","turnId":"next","item":{"id":"next-text","type":"agentMessage","text":"B started"}}}}
+{"expect":{"method":"turn/steer","id":"${ANY}","params":{"expectedTurnId":"next"}}}
+{"capture":"finish","path":"/id"}
+{"send":{"id":"${finish}","result":{"turnId":"next"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"next","status":"completed"}}}}

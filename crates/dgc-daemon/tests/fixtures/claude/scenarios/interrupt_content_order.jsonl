@@ -1,0 +1,18 @@
+// Synthetic. Tests insert output on either side of the interrupt response.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"session"}}
+{"send":{"type":"control_request","request_id":"ready","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo ready"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"ready","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}
+{"capture":"interrupt","path":"/request_id"}
+// __BEFORE_ACK__
+{"send":{"type":"control_response","response":{"request_id":"${interrupt}","subtype":"success","response":{}}}}
+// __AFTER_ACK__
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"next"}]}}}
+// __BEFORE_NEXT_INIT__
+{"send":{"type":"system","subtype":"init","session_id":"session"}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"next text"}]}}}
+{"send":{"type":"result","subtype":"success","is_error":false}}

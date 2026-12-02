@@ -189,9 +189,18 @@ CLI → 次の順（`interrupt.jsonl`）:
 
 プロセスは生きたままで、次の `user` 入力で通常どおり次のターンが動く（同じ `session_id`）。
 中断までに完了した `assistant` 行は無かった（thinking 中に中断）。
+アダプタは中断応答後、全体の 20 秒の期限内で最長 1 秒 `result` を待つ。未開始の入力でも、
+`still_queued: []` は UUID の一覧なので待機を省略しない。dgc の入力には UUID がない。
+actor はイベントチャネルと reader の待ち行列をまとめて受け取り、受信順に記録する。期限を
+過ぎて処理する旧ターンの出力は、旧ターンの `result` または次の入力の `system/init`
+まで破棄する。応答後に待ち行列が上限を超えた場合も `result` 待機を打ち切り、
+超過分以降の旧出力を破棄する。連続して中断した場合は、先行ターンの `result` または
+識別できる次ターンの `system/init` で両者を区切り、今回の中断に新しい期限を適用する。
 
 合成シナリオで次の順序を検証する。
 
+- `claude/scenarios/interrupt_content_order.jsonl` は中断応答前の大量出力、応答後から `result` までの出力、`result` が来ない場合の遅延出力を生成し、actor の履歴上の順序を確認する。応答後の上限超過でも受理済みの出力を記録して次のターンを実行できる。連続中断では、先行ターンの `result` が遅れる場合と省略される場合を試し、今回の中断の出力が次の入力より前に並ぶことを確認する。
+- `claude/scenarios/interrupt_before_init.jsonl` は未開始の入力を中断する。空の `still_queued` でも、遅れて届く旧 `system/init` と `result` を次の入力前に処理する。旧 `result` が来ず待機が切れる場合と、`still_queued` に残った旧入力が次の入力後に動く場合にも、次のターンが自身の `result` で完了することを確認する。
 - `claude/scenarios/interrupt_idle_skip.jsonl` は、`result` の適用後にイベントチャネルが満杯になり、`TurnCompleted` の発行前に中断がアイドル判定されるケースを再現する。中断要求は送られず、次のターンは自身の `result` で完了する。
 - `claude/scenarios/output_flood.jsonl` は、通常ターンの出力でチャネルと reader の待ち行列を満たす。滞留中も fake が動き続け、読み出し再開後に全出力が順番どおりに届いてターンが完了し、次のターンも実行できることを確認する。
 - `claude/scenarios/interrupt_full_event_channel.jsonl` は、チャネルと通常の待ち行列が満杯になった後の `result` と中断成功応答を再現する。応答は actor がチャネルを空ける前に処理され、残りの出力は順番どおりに届く。
@@ -372,6 +381,8 @@ dgc と別の MCP サーバーの承認、ユーザーによる拒否、中断�
 dgc → `{"method":"turn/interrupt","id":4,"params":{"threadId":"..","turnId":".."}}`
 → `{"id":4,"result":{}}` → `thread/status/changed {idle}` → `turn/completed {turn:{status:"interrupted","items":[],"error":null,...}}`。
 中断時に流れていた agentMessage には `item/completed` が**来ない**（delta も止まる）。
+アダプタは応答を適用する際に受信済みの delta を部分テキストとして発行する。
+`turn/completed` までの後続通知は対象の `turnId` で抑制される。
 アクティブなターンが無いときは `{"error":{"code":-32600,"message":"no active turn to interrupt"},"id":4}`。
 
 `turn/interrupt` 前後のイベント順序は、Codex CLI 0.172.0 の wire 記録から組み立てた
@@ -382,6 +393,7 @@ dgc → `{"method":"turn/interrupt","id":4,"params":{"threadId":"..","turnId":".
 - `codex/scenarios/interrupt_error_with_pending_approval.jsonl` は中断 RPC の前に承認の `cancel` を 1 回受信することを確認する。完了通知は中断後の steer まで待つ。
 - `codex/scenarios/interrupt_error_with_buffered_approval.jsonl` は actor が中断処理中に受け取った承認が、取り消された後に一覧へ出ないことを確認する。中断エラー後の新規承認は通常どおり提示される。
 - `codex/scenarios/interrupt_replies_after_turn_completed.jsonl` は完了通知が `{}` と `-32600` の応答に先行する順序を再現する。中断したターンの完了は記録せず、次のターンは実際の完了まで続く。
+- `codex/scenarios/interrupt_idle_skip.jsonl` は、自然完了を適用した行のエラーがチャネルの最後の枠を使い、完了の発行が止まるケースを再現する。割り込み送信で旧完了を失効させ、次のターンが自身の完了で `Idle` になることを確認する。
 
 ### Steer
 

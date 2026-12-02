@@ -89,20 +89,31 @@ the newest page and is incompatible with `reverse: true`.
 ## Provider adapters
 
 `provider/mod.rs` defines `ProviderAdapter` / `ProviderSession` and the contract
-every adapter keeps (no text in errors, one `Exited`, nothing for an interrupted
-turn after `interrupt` returns, bounded calls). Adapters translate a CLI's wire
-format into normalized `ProviderEvent`s; the manager turns those into
-`AgentEvent`s and state changes.
+every adapter keeps. Calls are bounded, errors omit provider text, unexpected
+exit emits `Exited` once, and a successful `interrupt` prevents new completion
+and permission events for the interrupted turn. Before changing state or
+starting the replacement turn, the actor records the ordered snapshot from
+`drain_interrupt_events`.
 
 - **Claude** (`provider/claude.rs`): `claude -p` with stream-json input and
   output and `--permission-prompt-tool stdio`, so tool permission requests
   arrive as control requests on stdout and are answered on stdin. Claude cannot
-  steer; the manager falls back to interrupt-and-send.
+  steer, so the manager falls back to interrupt-and-send. The reader can reach
+  the interrupted turn's `result` while the event channel is full. The adapter
+  snapshots the channel and the reader backlog under one lock. If the bounded
+  result wait expires, the reader drops later content through the interrupted
+  `result` or until it can identify the replacement prompt's `system/init`.
+  Exhausting the backlog also ends that wait while keeping the session alive.
+  The result wait also covers unstarted prompts when `still_queued` is empty.
+  The receipt lists queued UUIDs and dgc sends prompts without UUIDs. An empty
+  receipt is used only to allow the `system/init` fallback boundary.
 - **Codex** (`provider/codex.rs`): `codex app-server` over stdio JSON-RPC
   (`thread/start` or `thread/resume`, `turn/start`, `turn/steer`,
   `turn/interrupt`). Approval server requests become permission requests;
   unknown server requests are refused with an `error` event. The `--mode` maps
-  to an approval policy and sandbox.
+  to an approval policy and sandbox. If an interrupt finds that the reader
+  already applied the turn's completion, it invalidates any unpublished
+  completion under the same lock used to publish it.
 
 Wire shapes come from recordings of the tested CLI versions in
 `crates/dgc-daemon/tests/fixtures/` (see its README). Tests replay recorded or

@@ -14,7 +14,6 @@ use dgc_protocol::model::{
 };
 use dgc_protocol::{chunk_text, truncate_summary};
 use serde_json::Value;
-use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -485,32 +484,30 @@ impl Actor {
             self.set_state(AgentState::Running);
             return Err(provider(err));
         }
-        loop {
-            match self.session.events().try_recv() {
-                Ok(ProviderEvent::TurnCompleted { usage }) => self
+        for event in self.session.drain_interrupt_events() {
+            match event {
+                ProviderEvent::TurnCompleted { usage } => self
                     .shared
                     .emit_or_warn(&self.agent.id, EventKind::TurnCompleted { usage }),
-                Ok(ProviderEvent::PermissionRequested { .. }) => {
+                ProviderEvent::PermissionRequested { .. } => {
                     debug!(agent_id = %self.agent.id, "dropped permission request of interrupted turn");
                 }
-                Ok(ProviderEvent::SessionStarted { session_id }) => {
-                    self.session_started(session_id)
-                }
-                Ok(ProviderEvent::Event(kind)) => self.shared.emit_or_warn(&self.agent.id, kind),
-                Ok(ProviderEvent::Exited {
+                ProviderEvent::SessionStarted { session_id } => self.session_started(session_id),
+                ProviderEvent::Event(kind) => self.shared.emit_or_warn(&self.agent.id, kind),
+                ProviderEvent::Exited {
                     success,
                     stderr_tail,
-                }) => {
+                } => {
                     self.deferred_exit = Some((success, stderr_tail));
-                    return Ok(());
-                }
-                Err(TryRecvError::Empty) => return Ok(()),
-                Err(TryRecvError::Disconnected) => {
-                    self.deferred_exit = Some((false, String::new()));
                     return Ok(());
                 }
             }
         }
+        let events = self.session.events();
+        if events.is_closed() && events.is_empty() {
+            self.deferred_exit = Some((false, String::new()));
+        }
+        Ok(())
     }
 
     async fn interrupt(&mut self) -> Result<(), AgentError> {

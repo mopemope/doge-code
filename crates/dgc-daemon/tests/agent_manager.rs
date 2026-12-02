@@ -2444,6 +2444,36 @@ async fn stale_permission_request_after_interrupt_is_dropped() {
 }
 
 #[tokio::test]
+async fn interrupt_defers_buffered_exit_and_does_not_send_replacement() {
+    let mut h = Harness::new(DEFAULT);
+    let (agent, mut session) = h.running("first").await;
+    session
+        .interrupt_emits
+        .lock()
+        .expect("emits lock")
+        .push(ProviderEvent::Exited {
+            success: false,
+            stderr_tail: "synthetic exit".to_owned(),
+        });
+
+    let error = h
+        .manager
+        .send(AgentSendParams {
+            agent_id: agent.id.clone(),
+            text: "replacement".to_owned(),
+            behavior: SendBehavior::Interrupt,
+        })
+        .await
+        .expect_err("provider exited");
+    assert!(error.to_string().contains("provider session has exited"));
+    assert_eq!(session.next_call().await, Call::Interrupt);
+    h.wait_state(&agent.id, AgentState::Failed).await;
+    assert!(!h.events(&agent.id).iter().any(|event| matches!(
+        event, EventKind::UserMessage { text, .. } if text == "replacement"
+    )));
+}
+
+#[tokio::test]
 async fn wedged_interrupt_fails_agent_and_archive_succeeds() {
     let mut h = Harness::new(Options {
         interrupt_hangs: true,

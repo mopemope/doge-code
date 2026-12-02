@@ -15,10 +15,12 @@
 //!   unexpected exit.
 //! - After [`ProviderSession::interrupt`] returns `Ok`, the adapter must not emit
 //!   `TurnCompleted` or `PermissionRequested` for the interrupted turn: the
-//!   manager treats the agent as idle (or already running the next turn) at
-//!   that point. Such events buffered before `interrupt` returned are
-//!   discarded by the manager (`TurnCompleted` is recorded without a state
-//!   change, `PermissionRequested` is dropped). Permission requests
+//!   manager is about to mark the agent idle or start another turn. It first
+//!   takes the snapshot from [`ProviderSession::drain_interrupt_events`].
+//!   The manager records `TurnCompleted` from the snapshot without a state
+//!   change and discards buffered `PermissionRequested`. An idle-skip
+//!   interrupt can invalidate an applied completion that the reader has yet
+//!   to publish. Permission requests
 //!   outstanding at interrupt are treated as cancelled; the adapter answers
 //!   them to the provider if its protocol needs that.
 //!   On `Err` the turn continues and later events, including its completion
@@ -170,6 +172,16 @@ pub trait ProviderSession: Send {
     /// Stop the running turn (see the module contract).
     fn interrupt(&mut self) -> BoxFut<'_, Result<(), ProviderError>>;
 
+    /// Take the buffered events in order immediately after a successful
+    /// interrupt. Adapters that settle interrupted output in a reader backlog
+    /// must include that backlog in the snapshot and prevent later output
+    /// from the interrupted turn from being recorded in the next turn.
+    /// Session wrappers must forward this method to the wrapped session.
+    /// The default only takes a snapshot of the event channel.
+    fn drain_interrupt_events(&mut self) -> Vec<ProviderEvent> {
+        drain_ready_events(self.events())
+    }
+
     /// Whether a buffered permission request still needs a response. Adapters
     /// may override this when their reader can queue events for requests that
     /// are cleared before the actor sees them.
@@ -188,4 +200,10 @@ pub trait ProviderSession: Send {
 
     /// End the session and its process; no `Exited` event is expected after.
     fn shutdown(&mut self) -> BoxFut<'_, Result<(), ProviderError>>;
+}
+
+fn drain_ready_events(events: &mut mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    (0..events.len())
+        .map_while(|_| events.try_recv().ok())
+        .collect()
 }
