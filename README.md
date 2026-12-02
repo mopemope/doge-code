@@ -103,6 +103,12 @@ agents. Providers inherit the daemon's environment, and a daemon started on
 demand inherits the environment of the command that started it; to change the
 environment, restart the daemon.
 
+If Claude exceeds the event backlog limit while dgc waits for a control
+response such as an interrupt acknowledgement, dgc ends the provider session
+and marks the agent failed with `Claude event backlog exceeded the limit`.
+During normal output, dgc pauses reads when the backlog fills and resumes
+them as events are delivered.
+
 When the daemon stops it ends every agent's provider process; after a restart
 those agents show as `stopped` and `dgc resume` continues them from their
 provider session. Permission requests pending at shutdown are lost.
@@ -169,8 +175,6 @@ directory was deleted or moved, archiving one of its worktree workspaces (no
   failed agent, reusing its provider session when available). If the provider
   failed to start, resume sends the original prompt from the queue. A resumed
   agent created by a schedule stays available for follow-up input.
-  If Claude exceeds the event backlog limit, dgc ends the provider session and
-  marks the agent failed with `Claude event backlog exceeded the limit`.
   In the human-readable `ls` output, children are indented under their
   parent and `mcp` marks enabled agents. If a parent is hidden, its child
   keeps its indentation and shows `↳ parent <short id>`. Each row now

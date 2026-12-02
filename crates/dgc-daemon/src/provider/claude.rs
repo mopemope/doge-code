@@ -54,8 +54,10 @@
 //! - Logs carry message types and ids only, never prompt or output text.
 //!
 //! The reader applies stdout lines in order and forwards events in FIFO order.
-//! An event backlog lets the reader handle control responses while the actor
-//! is busy. If it grows past its limit, the session fails with an exit event.
+//! Normally the backlog applies backpressure to stdout. While a control
+//! response is pending, the reader keeps reading so it can apply the response
+//! even when the actor is busy. Exceeding the control-wait cap ends the
+//! session after forwarding the buffered events.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
@@ -70,7 +72,7 @@ use dgc_protocol::{chunk_text, truncate_summary};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::ChildStdin;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{debug, warn};
@@ -125,10 +127,12 @@ const SHUTDOWN_TERMINATE_GRACE: Duration = Duration::from_secs(2);
 /// Bound on stopping the reader task during `shutdown`.
 const READER_STOP_WAIT: Duration = Duration::from_secs(1);
 pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
-/// The actor prefers events, so this backlog absorbs output while it is busy
-/// with one bounded provider call. Claude normally emits one line per content
-/// block. A burst past the limit fails closed by terminating the session.
+/// Stop reading more lines at this backlog size during normal operation.
+/// A single decoded line can emit multiple events.
 pub const EVENT_BACKLOG_LIMIT: usize = 1024;
+/// Hard cap on buffered events while a control response is outstanding.
+/// The control deadline also bounds the time spent in this mode.
+pub const CONTROL_WAIT_BACKLOG_LIMIT: usize = 2 * EVENT_BACKLOG_LIMIT;
 
 /// Outbound message shapes, as recorded.
 mod wire {
@@ -335,6 +339,7 @@ impl State {
 struct Shared {
     stdin: Mutex<Option<ChildStdin>>,
     state: StdMutex<State>,
+    control_changed: Notify,
 }
 
 impl Shared {
@@ -377,6 +382,29 @@ fn io_error(err: io::Error) -> ProviderError {
     }
 }
 
+/// Remove the waiter if its call fails or is cancelled before the reader can
+/// handle the response.
+struct ControlWait<'a> {
+    shared: &'a Shared,
+    request_id: &'a str,
+}
+
+impl Drop for ControlWait<'_> {
+    fn drop(&mut self) {
+        let removed = {
+            let mut state = self.shared.state();
+            let waiter = state.controls.remove(self.request_id);
+            if matches!(&waiter, Some((Control::Interrupt, _))) {
+                state.interrupting = false;
+            }
+            waiter.is_some()
+        };
+        if removed {
+            self.shared.control_changed.notify_one();
+        }
+    }
+}
+
 struct ClaudeSession {
     shared: Arc<Shared>,
     process: Arc<Mutex<ChildProcess>>,
@@ -396,6 +424,7 @@ impl ClaudeSession {
         let shared = Arc::new(Shared {
             stdin: Mutex::new(Some(stdin)),
             state: StdMutex::new(State::default()),
+            control_changed: Notify::new(),
         });
         let process = Arc::new(Mutex::new(process));
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -478,25 +507,19 @@ impl ClaudeSession {
             }
             state.controls.insert(request_id.clone(), (kind, tx));
         }
-        let forget = |shared: &Shared| {
-            shared.state().controls.remove(&request_id);
+        let _wait = ControlWait {
+            shared: &self.shared,
+            request_id: &request_id,
         };
-        if let Err(err) = self
-            .shared
+        self.shared.control_changed.notify_one();
+        self.shared
             .write_before(&wire::control_request(&request_id, request), deadline)
-            .await
-        {
-            forget(&self.shared);
-            return Err(err);
-        }
+            .await?;
         let response = match timeout_at(deadline.min(Instant::now() + CONTROL_TIMEOUT), rx).await {
             Ok(Ok(response)) => response,
             // The reader dropped the waiter: stdout ended.
             Ok(Err(_)) => return Err(ProviderError::Exited),
-            Err(_) => {
-                forget(&self.shared);
-                return Err(ProviderError::TimedOut(kind.name()));
-            }
+            Err(_) => return Err(ProviderError::TimedOut(kind.name())),
         };
         if response["subtype"] == "success" {
             Ok(response.get("response").cloned().unwrap_or(Value::Null))
@@ -675,6 +698,8 @@ impl BufferedEvent {
 async fn read_loop(mut reader: Reader) {
     let mut pending: VecDeque<BufferedEvent> = VecDeque::new();
     let overflow = loop {
+        let at_backpressure_limit = pending.len() >= EVENT_BACKLOG_LIMIT;
+        let can_read = !at_backpressure_limit || !reader.shared.state().controls.is_empty();
         let line = tokio::select! {
             biased;
             permit = reader.events.reserve(), if !pending.is_empty() => {
@@ -684,7 +709,10 @@ async fn read_loop(mut reader: Reader) {
                 }
                 continue;
             }
-            line = reader.lines.recv() => line,
+            // notify_one keeps a permit if the control changes before this
+            // branch starts waiting. Recheck the state before reading again.
+            () = reader.shared.control_changed.notified(), if at_backpressure_limit => continue,
+            line = reader.lines.recv(), if can_read => line,
         };
         // Capture the generation before handling the line. In particular,
         // applying a result may let interrupt take the idle path immediately.
@@ -699,16 +727,20 @@ async fn read_loop(mut reader: Reader) {
             }
             Some(LineEvent::Eof) | None => break false,
         };
-        // Allow one decoded line to cross the limit. Even then, a control
-        // response can be applied without allocating another event batch.
-        if !events.is_empty() && pending.len() >= EVENT_BACKLOG_LIMIT {
-            break true;
-        }
+        // Check the current waiter after decoding: it may have timed out.
+        // If a line crosses the cap, keep its prefix up to the available room.
+        let room = CONTROL_WAIT_BACKLOG_LIMIT.saturating_sub(pending.len());
+        let overflow = events.len() > room && !reader.shared.state().controls.is_empty();
+        let accepted = if overflow { room } else { events.len() };
         pending.extend(
             events
                 .into_iter()
+                .take(accepted)
                 .map(|event| BufferedEvent { event, generation }),
         );
+        if overflow {
+            break true;
+        }
     };
     {
         let mut state = reader.shared.state();
