@@ -14,7 +14,7 @@ use dgc_daemon::agent::AgentManager;
 use dgc_daemon::config::DaemonConfig;
 use dgc_daemon::handlers;
 use dgc_daemon::paths::DaemonPaths;
-use dgc_daemon::provider::codex::CodexAdapter;
+use dgc_daemon::provider::codex::{CodexAdapter, EVENT_CHANNEL_CAPACITY};
 use dgc_daemon::provider::{
     AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
 };
@@ -1374,9 +1374,9 @@ async fn codex_manager_simple_turn() {
 const AFTER_INTERRUPT_PROMPT: &str = "Reply with exactly the word: ready";
 const CONTINUE_TURN: &str = "Continue the current turn";
 
-struct ApprovalDuringInterruptAdapter(CodexAdapter);
+struct SteerBeforeInterruptAdapter(CodexAdapter, usize);
 
-impl ProviderAdapter for ApprovalDuringInterruptAdapter {
+impl ProviderAdapter for SteerBeforeInterruptAdapter {
     fn kind(&self) -> ProviderKind {
         self.0.kind()
     }
@@ -1391,14 +1391,14 @@ impl ProviderAdapter for ApprovalDuringInterruptAdapter {
     ) -> BoxFut<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
         Box::pin(async move {
             let session = self.0.start(spec).await?;
-            Ok(Box::new(ApprovalDuringInterruptSession(session)) as Box<dyn ProviderSession>)
+            Ok(Box::new(SteerBeforeInterruptSession(session, self.1)) as Box<dyn ProviderSession>)
         })
     }
 }
 
-struct ApprovalDuringInterruptSession(Box<dyn ProviderSession>);
+struct SteerBeforeInterruptSession(Box<dyn ProviderSession>, usize);
 
-impl ProviderSession for ApprovalDuringInterruptSession {
+impl ProviderSession for SteerBeforeInterruptSession {
     fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
         self.0.send_user(text)
     }
@@ -1409,11 +1409,23 @@ impl ProviderSession for ApprovalDuringInterruptSession {
 
     fn interrupt(&mut self) -> BoxFut<'_, Result<(), ProviderError>> {
         Box::pin(async {
-            // The reader has enqueued the approval by the time it handles
-            // the steer reply. The actor is already inside its interrupt.
-            assert!(self.0.steer(CONTINUE_TURN).await.expect("gate approval"));
+            // The steer releases fake output while the actor is inside
+            // interrupt and cannot consume any provider events.
+            assert!(self.0.steer(CONTINUE_TURN).await.expect("release output"));
+            timeout(EVENT_WAIT, async {
+                while self.0.events().len() < self.1 {
+                    assert!(!self.0.events().is_closed());
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("provider did not fill the expected slots");
             self.0.interrupt().await
         })
+    }
+
+    fn drain_interrupt_events(&mut self) -> Vec<ProviderEvent> {
+        self.0.drain_interrupt_events()
     }
 
     fn permission_is_pending(&self, request_id: &str) -> bool {
@@ -1585,9 +1597,10 @@ async fn codex_interrupt_error_with_pending_approval_resolves_it() {
 
 #[tokio::test]
 async fn codex_interrupt_error_drops_buffered_cancelled_approval() {
-    let h = Harness::new(ApprovalDuringInterruptAdapter(fake_adapter(
-        "interrupt_error_with_buffered_approval",
-    )));
+    let h = Harness::new(SteerBeforeInterruptAdapter(
+        fake_adapter("interrupt_error_with_buffered_approval"),
+        1,
+    ));
     let mut live = h.manager.subscribe(None);
     let agent = h.create(Some(MODEL), PONG).await;
     wait_for_state_event(&mut live, AgentState::Running).await;
@@ -1625,6 +1638,66 @@ async fn codex_interrupt_error_drops_buffered_cancelled_approval() {
         1,
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn codex_interrupt_review_idle_skip_keeps_replacement_running() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("interrupt_idle_skip.jsonl");
+    let template = std::fs::read_to_string(scenario("interrupt_idle_skip")).expect("template");
+    let fillers = (0..EVENT_CHANNEL_CAPACITY - 1)
+        .map(|n| {
+            json!({"send":{"method":"item/started","params":{
+                "threadId":"thread","turnId":"first",
+                "item":{"id":format!("item-{n}"),"type":"commandExecution","command":"echo test"}
+            }}})
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, template.replace("// __FILL_CHANNEL__", &fillers)).expect("scenario");
+    let adapter = CodexAdapter::with_program(
+        PathBuf::from(env!("CARGO_BIN_EXE_dgc-fake-provider")),
+        vec![path.display().to_string()],
+    );
+    let h = Harness::new(SteerBeforeInterruptAdapter(adapter, EVENT_CHANNEL_CAPACITY));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(Some(MODEL), PONG).await;
+    wait_for_state_event(&mut live, AgentState::Running).await;
+    assert_eq!(
+        send_to_codex(
+            &h,
+            &agent.id,
+            AFTER_INTERRUPT_PROMPT,
+            SendBehavior::Interrupt
+        )
+        .await,
+        SendOutcome::InterruptedAndSent
+    );
+    // The last channel slot held the old completion's Error. The reader
+    // processed that same wire line before the interrupt, and B's text
+    // follows it in both the channel and the actor's history.
+    timeout(EVENT_WAIT, async {
+        loop {
+            match live.recv().await {
+                Ok(event) if matches!(event.kind, EventKind::AssistantText { ref text, .. } if text == "B started") => break,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(error) => panic!("agent events unavailable: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("replacement output");
+    assert_eq!(
+        h.manager.get(&agent.id).expect("agent").state,
+        AgentState::Running
+    );
+    assert_eq!(
+        send_to_codex(&h, &agent.id, CONTINUE_TURN, SendBehavior::Steer).await,
+        SendOutcome::Steered
+    );
+    wait_for_state_event(&mut live, AgentState::Idle).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
 }
 
 #[tokio::test]

@@ -1434,7 +1434,11 @@ async fn interrupt_history(path: &Path, replacement: Option<SendBehavior>) -> Ve
     }
     h.wait_state(&agent.id, AgentState::Idle, EVENT_WAIT).await;
     h.manager.shutdown_all(EVENT_WAIT).await;
-    h.events(&agent.id)
+    content_history(&h, &agent.id)
+}
+
+fn content_history(h: &Harness, id: &AgentId) -> Vec<String> {
+    h.events(id)
         .into_iter()
         .filter_map(|event| match event {
             EventKind::AssistantText { text, final_: true } => Some(text),
@@ -1449,6 +1453,120 @@ async fn interrupt_history(path: &Path, replacement: Option<SendBehavior>) -> Ve
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn claude_interrupt_review_post_response_cap_keeps_session_live() {
+    let dir = tempdir().expect("tempdir");
+    let before_count = EVENT_CHANNEL_CAPACITY + EVENT_BACKLOG_LIMIT;
+    let after_count = 1_100;
+    let before = assistant_step(burst_blocks(0..before_count));
+    let after = format!(
+        "{}\n{}\n{INTERRUPTED_RESULT}",
+        assistant_step(burst_blocks(before_count..before_count + after_count)),
+        text_step("after the cap"),
+    );
+    let path = interrupt_order_scenario(&dir, &before, &after, "");
+    let h = Harness::new(fake_adapter_at(&path));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(None, "first").await;
+    wait_for_state_event(&mut live, AgentState::WaitingPermission).await;
+
+    timeout(Duration::from_secs(5), h.manager.interrupt(&agent.id))
+        .await
+        .expect("interrupt is bounded")
+        .expect("interrupt");
+    assert_eq!(
+        h.manager.get(&agent.id).expect("agent").state,
+        AgentState::Idle
+    );
+    assert_eq!(
+        send_next(&h, &agent, SendBehavior::Queue).await,
+        SendOutcome::Sent
+    );
+    h.wait_state(&agent.id, AgentState::Idle, EVENT_WAIT).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
+
+    let events = content_history(&h, &agent.id);
+    let accepted = EVENT_CHANNEL_CAPACITY + CONTROL_WAIT_BACKLOG_LIMIT;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|text| text.starts_with("chunk "))
+            .count(),
+        accepted
+    );
+    assert_eq!(events[2 + accepted - 1], format!("chunk {}", accepted - 1));
+    assert_eq!(
+        &events[2 + accepted..],
+        ["idle", "user next", "turn started", "next text", "idle"]
+    );
+}
+
+#[tokio::test]
+async fn claude_interrupt_review_stacked_wait_preserves_replacement_output() {
+    for first_result in ["", INTERRUPTED_RESULT] {
+        let dir = tempdir().expect("tempdir");
+        let second_interrupt = format!(
+            r#"{{"expect":{{"type":"control_request","request":{{"subtype":"interrupt"}}}}}}
+{{"capture":"second","path":"/request_id"}}
+{{"send":{{"type":"control_response","response":{{"request_id":"${{second}}","subtype":"success","response":{{}}}}}}}}
+{{"sleep_ms":50}}
+{}
+{first_result}
+{{"send":{{"type":"system","subtype":"init","session_id":"session"}}}}
+{}
+{INTERRUPTED_RESULT}
+{{"expect":{{"type":"user","message":{{"content":[{{"type":"text","text":"third"}}]}}}}}}"#,
+            text_step("late first text"),
+            text_step("interrupted second text")
+        );
+        let path = interrupt_order_scenario(&dir, "", "", &second_interrupt);
+        let h = Harness::new(fake_adapter_at(&path));
+        let mut live = h.manager.subscribe(None);
+        let agent = h.create(None, "first").await;
+        wait_for_state_event(&mut live, AgentState::WaitingPermission).await;
+        h.manager
+            .interrupt(&agent.id)
+            .await
+            .expect("interrupt first");
+        assert_eq!(
+            send_next(&h, &agent, SendBehavior::Queue).await,
+            SendOutcome::Sent
+        );
+        assert_eq!(
+            timeout(
+                Duration::from_secs(5),
+                h.manager.send(AgentSendParams {
+                    agent_id: agent.id.clone(),
+                    text: "third".to_owned(),
+                    behavior: SendBehavior::Interrupt,
+                }),
+            )
+            .await
+            .expect("second interrupt is bounded")
+            .expect("interrupt second"),
+            SendOutcome::InterruptedAndSent
+        );
+        h.wait_state(&agent.id, AgentState::Idle, Duration::from_secs(3))
+            .await;
+        h.manager.shutdown_all(EVENT_WAIT).await;
+        assert_eq!(
+            content_history(&h, &agent.id),
+            [
+                "user first",
+                "turn started",
+                "idle",
+                "user next",
+                "turn started",
+                "interrupted second text",
+                "user third",
+                "turn started",
+                "next text",
+                "idle",
+            ]
+        );
+    }
 }
 
 #[tokio::test]
@@ -1578,7 +1696,7 @@ async fn claude_interrupt_content_order_when_first_turn_never_started() {
         &[(r#"["__STILL_QUEUED__"]"#, "[]")],
     );
     assert_eq!(
-        interrupt_before_init_events(&dir, &path).await,
+        interrupt_before_init_events(&dir, &path, Duration::from_millis(500)).await,
         [
             session_started("session"),
             text("next text"),
@@ -1604,7 +1722,7 @@ async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
         ],
     );
     assert_eq!(
-        interrupt_before_init_events(&dir, &path).await,
+        interrupt_before_init_events(&dir, &path, Duration::from_secs(5)).await,
         [
             session_started("session"),
             session_started("session"),
@@ -1614,11 +1732,15 @@ async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
     );
 }
 
-async fn interrupt_before_init_events(dir: &TempDir, path: &Path) -> Vec<ProviderEvent> {
+async fn interrupt_before_init_events(
+    dir: &TempDir,
+    path: &Path,
+    interrupt_bound: Duration,
+) -> Vec<ProviderEvent> {
     let adapter = fake_adapter_at(path);
     let mut session = start(&adapter, spec(dir, None, None)).await;
     session.send_user("first").await.expect("send first");
-    timeout(Duration::from_secs(5), session.interrupt())
+    timeout(interrupt_bound, session.interrupt())
         .await
         .expect("interrupt is bounded")
         .expect("interrupt");

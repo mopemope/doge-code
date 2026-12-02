@@ -17,8 +17,10 @@
 //!   `TurnCompleted` or `PermissionRequested` for the interrupted turn: the
 //!   manager is about to mark the agent idle or start another turn. It first
 //!   takes the snapshot from [`ProviderSession::drain_interrupt_events`].
-//!   The manager records buffered `TurnCompleted` without a state change
-//!   and discards buffered `PermissionRequested`. Permission requests
+//!   The manager records `TurnCompleted` from the snapshot without a state
+//!   change and discards buffered `PermissionRequested`. An idle-skip
+//!   interrupt can invalidate an applied completion that the reader has yet
+//!   to publish. Permission requests
 //!   outstanding at interrupt are treated as cancelled; the adapter answers
 //!   them to the provider if its protocol needs that.
 //!   On `Err` the turn continues and later events, including its completion
@@ -174,6 +176,8 @@ pub trait ProviderSession: Send {
     /// interrupt. Adapters that settle interrupted output in a reader backlog
     /// must include that backlog in the snapshot and prevent later output
     /// from the interrupted turn from being recorded in the next turn.
+    /// Session wrappers must forward this method to the wrapped session.
+    /// The default only takes a snapshot of the event channel.
     fn drain_interrupt_events(&mut self) -> Vec<ProviderEvent> {
         drain_ready_events(self.events())
     }

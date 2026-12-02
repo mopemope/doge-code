@@ -215,7 +215,9 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   up to one second after a successful interrupt response, within the overall
   20-second interrupt deadline. The history records the interrupted turn's
   available output before the agent becomes idle or starts the replacement.
-  If the wait expires, dgc discards later output from the interrupted turn.
+  If the wait expires or its backlog would exceed the limit, dgc discards later
+  output from the interrupted turn. A delayed completion from an interrupted
+  Claude or Codex turn cannot end the replacement turn.
 
 ### Sub-agents (MCP)
 

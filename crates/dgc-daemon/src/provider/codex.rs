@@ -39,7 +39,10 @@
 //!     `turn/completed` already arrived, or the error is -32600 ("no active
 //!     turn to steer", which can precede `turn/completed`). The manager then
 //!     interrupts, which retires the turn (see below).
-//!   - `interrupt` → nothing without a running turn. Otherwise approvals of
+//!   - `interrupt` → nothing on the wire without a running turn. This path
+//!     invalidates a completion that the reader has applied but has yet to
+//!     publish. The actor can drain any already-published completion without
+//!     changing state. Otherwise approvals of
 //!     that turn still pending are answered with the Deny mapping (`decline`
 //!     where offered, else `cancel`; a permission-profile request grants
 //!     nothing; MCP tool approvals answer `cancel`; the manager counts them
@@ -465,6 +468,8 @@ struct State {
     rpcs: HashMap<u64, (Rpc, oneshot::Sender<RpcReply>)>,
     /// The running turn.
     current_turn: Option<String>,
+    /// Idle-skip interrupts invalidate older, unpublished completions.
+    completion_generation: u64,
     rate_limit_emitted: bool,
     /// The turn an `interrupt` call is stopping.
     interrupting: Option<Interrupt>,
@@ -793,7 +798,7 @@ impl ProviderSession for CodexSession {
             let (turn_id, outstanding) = {
                 let mut state = self.shared.state();
                 let Some(turn_id) = state.current_turn.clone() else {
-                    // The turn already ended; its TurnCompleted is buffered.
+                    state.completion_generation += 1;
                     debug!("codex interrupt skipped: no turn running");
                     return Ok(());
                 };
@@ -955,13 +960,14 @@ struct Reader {
 struct Handled {
     events: Vec<ProviderEvent>,
     reply: Option<(oneshot::Sender<RpcReply>, RpcReply)>,
+    completion_generation: u64,
 }
 
 impl From<Vec<ProviderEvent>> for Handled {
     fn from(events: Vec<ProviderEvent>) -> Self {
         Self {
             events,
-            reply: None,
+            ..Self::default()
         }
     }
 }
@@ -981,8 +987,24 @@ async fn read_loop(mut reader: Reader) {
             LineEvent::Eof => break,
         };
         for event in handled.events {
-            if reader.events.send(event).await.is_err() {
-                return; // The session is gone.
+            let Ok(permit) = reader.events.reserve().await else {
+                return;
+            };
+            // Reserve before locking, then publish under the same lock that
+            // invalidates completions and removes cancelled approvals.
+            let state = reader.shared.state();
+            let current = match &event {
+                ProviderEvent::TurnCompleted { .. } => {
+                    handled.completion_generation == state.completion_generation
+                }
+                ProviderEvent::PermissionRequested {
+                    provider_request_id,
+                    ..
+                } => state.approvals.contains_key(provider_request_id),
+                _ => true,
+            };
+            if current {
+                permit.send(event);
             }
         }
         if let Some((waiter, reply)) = handled.reply {
@@ -1055,7 +1077,12 @@ async fn handle_line(shared: &Shared, text: &str) -> Handled {
             .await
             .into(),
         (Some(method), None) => {
-            notification(&mut shared.state(), method, &message["params"]).into()
+            let mut state = shared.state();
+            Handled {
+                events: notification(&mut state, method, &message["params"]),
+                completion_generation: state.completion_generation,
+                ..Handled::default()
+            }
         }
         (None, Some(_)) if message.get("result").is_some() || message.get("error").is_some() => {
             response(&mut shared.state(), &message)
@@ -1127,6 +1154,7 @@ fn response(state: &mut State, message: &Value) -> Handled {
     Handled {
         events,
         reply: Some((waiter, reply)),
+        completion_generation: state.completion_generation,
     }
 }
 
