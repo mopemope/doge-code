@@ -16,6 +16,8 @@ use tokio::task::{AbortHandle, JoinSet};
 use crate::commands::CliResult;
 
 const SUPPORTED_VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
+/// Bound concurrent tool work. A waiting `wait_agent` holds two daemon connections.
+const MAX_CONCURRENT_TOOL_CALLS: usize = 16;
 
 pub async fn run(caller: AgentId) -> CliResult<ExitCode> {
     // This subcommand owns the process. Keep panic payloads out of stderr.
@@ -55,6 +57,31 @@ async fn serve(
     let mut pending: HashMap<Value, AbortHandle> = HashMap::new();
     loop {
         let response = tokio::select! {
+            biased;
+            // Reap finished calls before checking admission. An aborted call
+            // occupies its slot until its task has dropped its resources.
+            completed = calls.join_next_with_id(), if !calls.is_empty() => {
+                match completed {
+                    Some(Ok((task, (id, result)))) => {
+                        if !pending.get(&id).is_some_and(|call| call.id() == task) {
+                            continue;
+                        }
+                        pending.remove(&id);
+                        respond(id, result)
+                    }
+                    Some(Err(error)) => {
+                        // A cancelled request is already gone, even if its ID was reused.
+                        let request = pending.extract_if(|_, call| call.id() == error.id()).next();
+                        match request {
+                            Some((id, _)) if error.is_panic() => {
+                                rpc::Error::new(INTERNAL, "Internal error").response(id)
+                            }
+                            _ => continue,
+                        }
+                    }
+                    None => continue,
+                }
+            }
             message = input.recv() => {
                 let Some(message) = message else { break };
                 match message? {
@@ -64,6 +91,10 @@ async fn serve(
                                 INVALID_REQUEST,
                                 "Request ID in use",
                             ).response(request.id),
+                            Entry::Vacant(_) if calls.len() >= MAX_CONCURRENT_TOOL_CALLS => {
+                                rpc::Error::new(-32000, "too many concurrent tool calls")
+                                    .response(request.id)
+                            }
                             Entry::Vacant(entry) => {
                                 let caller = caller.clone();
                                 let task = calls.spawn(async move {
@@ -90,28 +121,6 @@ async fn serve(
                     }
                     Ok(None) => continue,
                     Err(response) => response,
-                }
-            }
-            completed = calls.join_next_with_id(), if !calls.is_empty() => {
-                match completed {
-                    Some(Ok((task, (id, result)))) => {
-                        if !pending.get(&id).is_some_and(|call| call.id() == task) {
-                            continue;
-                        }
-                        pending.remove(&id);
-                        respond(id, result)
-                    }
-                    Some(Err(error)) => {
-                        // A cancelled request is already gone, even if its ID was reused.
-                        let request = pending.extract_if(|_, call| call.id() == error.id()).next();
-                        match request {
-                            Some((id, _)) if error.is_panic() => {
-                                rpc::Error::new(INTERNAL, "Internal error").response(id)
-                            }
-                            _ => continue,
-                        }
-                    }
-                    None => continue,
                 }
             }
         };

@@ -155,6 +155,9 @@ directory was deleted or moved, archiving one of its worktree workspaces (no
 `worktree kept on disk: PATH`: delete the leftover directory under
 `<worktrees>/` yourself. The project can then be removed.
 
+Agent creation, resume, and handoff wait for an ongoing workspace archive.
+Once the archive succeeds, those requests for that workspace are refused.
+
 ## Agents
 
 - `dgc run --workspace ID [--provider claude|codex] [--profile NAME] [--model M] [--mode MODE]
@@ -222,6 +225,9 @@ or `mcpServers.dgc` in Claude can merge with or override the attachment.
 or waiting for permission. It waits 60 seconds by default, with a maximum of
 300 seconds. Other MCP requests can proceed during the wait. Clients can
 cancel a pending MCP call with `notifications/cancelled`.
+Each `dgc mcp` process accepts up to 16 concurrent `tools/call` requests.
+Above that limit it immediately returns JSON-RPC error `-32000`
+(`too many concurrent tool calls`). Completion or cancellation frees a slot.
 `last_answer` is the most recent clean, completed answer found within four
 event pages, limited to 16 KiB at a UTF-8 character boundary.
 
@@ -455,6 +461,9 @@ the advanced time. A daemon crash just after a launch or send can
 leave that run absent from the history and count. If a backward clock
 adjustment puts an earlier cron match in the future, the daemon saves that
 earlier time as the next run.
+
+If saving a run fails after the provider accepted it, the daemon keeps the
+run in memory. `ls` and `show` include it while the daemon retries the save.
 
 A scheduled agent stops when it goes idle with an empty queue. If you start it
 again with `dgc resume AGENT`, that agent stays live when idle. A heartbeat

@@ -7,11 +7,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
+use std::future::{Future, poll_fn};
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
+use std::pin::{Pin, pin};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use dgc_daemon::agent::{AgentError, AgentManager, CreateOptions, ProviderTimeouts};
@@ -22,7 +26,9 @@ use dgc_daemon::process::{ChildIo, ChildProcess, ChildSpec, LineEvent};
 use dgc_daemon::provider::{
     AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
 };
+use dgc_daemon::script::ScriptManager;
 use dgc_daemon::store::Store;
+use dgc_daemon::workspace::WorkspaceManager;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, PermissionId, ProjectId, WorkspaceId};
 use dgc_protocol::methods::{
@@ -88,6 +94,7 @@ struct ScriptedAdapter {
     start_hangs: bool,
     interrupt_hangs: bool,
     fake_child: bool,
+    validations: Option<Arc<AtomicUsize>>,
     sessions: mpsc::UnboundedSender<SessionHandle>,
 }
 
@@ -97,6 +104,9 @@ impl ProviderAdapter for ScriptedAdapter {
     }
 
     fn validate_mode(&self, mode: Option<&str>) -> Result<bool, String> {
+        if let Some(validations) = &self.validations {
+            validations.fetch_add(1, Ordering::Relaxed);
+        }
         match mode {
             None | Some("workspace-write") => Ok(false),
             Some("full-access") => Ok(true),
@@ -243,6 +253,7 @@ struct Options {
     start_hangs: bool,
     interrupt_hangs: bool,
     fake_child: bool,
+    validations: Option<Arc<AtomicUsize>>,
 }
 
 const DEFAULT: Options = Options {
@@ -251,6 +262,7 @@ const DEFAULT: Options = Options {
     start_hangs: false,
     interrupt_hangs: false,
     fake_child: false,
+    validations: None,
 };
 
 impl Harness {
@@ -408,6 +420,7 @@ fn new_manager(
         start_hangs: options.start_hangs,
         interrupt_hangs: options.interrupt_hangs,
         fake_child: options.fake_child,
+        validations: options.validations,
         sessions,
     });
     let mut adapters = HashMap::new();
@@ -1557,6 +1570,155 @@ async fn send_to_failed_agent_is_invalid_state() {
         .await
         .expect_err("unknown agent");
     assert!(matches!(err, AgentError::NotFound(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn resume_racing_workspace_archive_never_runs_in_archived_workspace() {
+    let validations = Arc::new(AtomicUsize::new(0));
+    let mut h = Harness::new(Options {
+        validations: Some(Arc::clone(&validations)),
+        ..DEFAULT
+    });
+    let agent = h.create("synthetic initial turn").await;
+    let mut session = h.next_session().await;
+    assert_eq!(
+        session.next_call().await,
+        Call::SendUser("synthetic initial turn".into())
+    );
+    h.send(&agent.id, "synthetic queued turn", SendBehavior::Queue)
+        .await;
+    let workspaces = Arc::new(WorkspaceManager::new(
+        Arc::clone(&h.store),
+        h.paths.worktrees_dir.clone(),
+    ));
+    let scripts =
+        ScriptManager::new(&h.paths.state_dir, Arc::clone(&workspaces)).expect("script manager");
+    let mut events = h.manager.subscribe(Some(agent.id.clone()));
+    // Synthetic provider exit takes precedence over the queued archive command.
+    // Poll archive only up to its actor reply, after it has listed the agents.
+    session
+        .emit(ProviderEvent::Exited {
+            success: false,
+            stderr_tail: String::new(),
+        })
+        .await;
+    let mut archive = pin!(dgc_daemon::handlers::workspace_archive(
+        &workspaces,
+        &h.manager,
+        &scripts,
+        serde_json::json!({"id": h.workspace.id}),
+    ));
+    assert!(poll_once(archive.as_mut()).await.is_pending());
+    timeout(
+        WAIT,
+        wait_for_state_event(&mut events, &agent.id, AgentState::Failed),
+    )
+    .await
+    .expect("original actor exits while archive is suspended");
+
+    let handoff_params = serde_json::json!({
+        "agent_id": agent.id, "provider": "codex", "dry_run": false,
+    });
+    let mut handoff = pin!(handoff_rpc(&h, handoff_params.clone()));
+    let before = validations.load(Ordering::Relaxed);
+    let early_handoff = match poll_once(handoff.as_mut()).await {
+        Poll::Ready(result) => Some(result),
+        Poll::Pending if validations.load(Ordering::Relaxed) > before => {
+            // Validation precedes the asynchronous log read. Reaching it
+            // proves this handoff was admitted while the archive was suspended.
+            Some(
+                timeout(WAIT, handoff.as_mut())
+                    .await
+                    .expect("admitted handoff"),
+            )
+        }
+        Poll::Pending => None,
+    };
+    let mut resume = pin!(h.manager.resume(&agent.id));
+    let early_resume = poll_once(resume.as_mut()).await;
+    if matches!(&early_resume, Poll::Ready(Ok(_))) {
+        timeout(
+            WAIT,
+            wait_for_state_event(&mut events, &agent.id, AgentState::Running),
+        )
+        .await
+        .expect("resume starts the queued turn while archive is suspended");
+    }
+    let create_params = h.create_params("synthetic concurrent start");
+    let mut create = pin!(h.manager.create(create_params.clone()));
+    let early_create = poll_once(create.as_mut()).await;
+
+    let archived = timeout(WAIT, archive)
+        .await
+        .expect("archive completes")
+        .expect("archive workspace");
+    assert_eq!(archived["state"], "archived");
+    let handoff = match early_handoff {
+        Some(result) => result,
+        None => timeout(WAIT, handoff)
+            .await
+            .expect("handoff released by archive"),
+    };
+    let resume = match early_resume {
+        Poll::Ready(result) => result,
+        Poll::Pending => timeout(WAIT, resume)
+            .await
+            .expect("resume released by archive"),
+    };
+    let create = match early_create {
+        Poll::Ready(result) => result,
+        Poll::Pending => timeout(WAIT, create)
+            .await
+            .expect("create released by archive"),
+    };
+    let states: Vec<_> = h
+        .manager
+        .list()
+        .expect("list workspace agents")
+        .into_iter()
+        .map(|agent| agent.state)
+        .collect();
+    h.manager.shutdown_all(WAIT).await;
+    assert_eq!(
+        states,
+        [AgentState::Archived],
+        "admitted during archive (resume, create, handoff): {:?}",
+        (resume.is_ok(), create.is_ok(), handoff.is_ok())
+    );
+
+    let workspace_archived = |err: AgentError| matches!(err, AgentError::InvalidState { state } if state == "workspace_archived");
+    assert!(workspace_archived(
+        resume.expect_err("resume must wait for archive")
+    ));
+    assert!(workspace_archived(
+        create.expect_err("create must wait for archive")
+    ));
+    let handoff = handoff.expect_err("handoff must wait for archive");
+    assert_eq!(handoff.code, dgc_protocol::rpc::INVALID_STATE);
+    assert!(handoff.message.contains("workspace_archived"));
+
+    assert!(workspace_archived(
+        h.manager
+            .resume(&agent.id)
+            .await
+            .expect_err("archived workspace")
+    ));
+    assert!(workspace_archived(
+        h.manager
+            .create(create_params)
+            .await
+            .expect_err("archived workspace")
+    ));
+    assert_eq!(
+        handoff_rpc(&h, handoff_params)
+            .await
+            .expect_err("archived workspace"),
+        handoff
+    );
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
 #[tokio::test]

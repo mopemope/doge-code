@@ -46,7 +46,7 @@ use dgc_protocol::model::{
 };
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE, NOT_FOUND};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{RwLock, RwLockWriteGuard, broadcast, mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 use tracing::{info, warn};
 
@@ -561,6 +561,7 @@ pub struct CreateOptions {
 /// Supervises agents. Cheap to share behind an `Arc`.
 pub struct AgentManager {
     shared: Arc<Shared>,
+    workspace_starts: RwLock<()>,
     adapters: HashMap<ProviderKind, Arc<dyn ProviderAdapter>>,
     timeouts: ProviderTimeouts,
     profiles: BTreeMap<String, ProfileConfig>,
@@ -623,6 +624,7 @@ impl AgentManager {
                 logs: Mutex::new(LogCache::default()),
                 permissions: Mutex::new(HashMap::new()),
             }),
+            workspace_starts: RwLock::new(()),
             adapters,
             timeouts: ProviderTimeouts::default(),
             profiles: config.profiles,
@@ -661,6 +663,11 @@ impl AgentManager {
             });
         }
         Ok(workspace)
+    }
+
+    /// Drain in-flight starts before listing the agents to archive.
+    pub(crate) async fn exclude_workspace_starts(&self) -> RwLockWriteGuard<'_, ()> {
+        self.workspace_starts.write().await
     }
 
     fn adapter(&self, kind: ProviderKind) -> Result<Arc<dyn ProviderAdapter>, AgentError> {
@@ -786,14 +793,25 @@ impl AgentManager {
     /// so the scheduler counts only launches that actually start a turn.
     pub async fn create_with(
         &self,
+        params: AgentCreateParams,
+        options: CreateOptions,
+    ) -> Result<Agent, AgentError> {
+        let _starts = self.workspace_starts.read().await;
+        let workspace = self.active_workspace(&params.workspace_id)?;
+        self.create_in_workspace(params, options, workspace).await
+    }
+
+    /// The caller holds the start gate and has checked that the workspace is active.
+    async fn create_in_workspace(
+        &self,
         mut params: AgentCreateParams,
         options: CreateOptions,
+        workspace: Workspace,
     ) -> Result<Agent, AgentError> {
         let kind = self.resolve_target(&mut params)?;
         if params.parent_id.is_some() && params.mode.is_none() {
             params.mode = Some(non_auto_default_mode(kind).to_owned());
         }
-        let workspace = self.active_workspace(&params.workspace_id)?;
         let adapter = self.adapter(kind)?;
         let auto_approve = adapter
             .validate_mode(params.mode.as_deref())
@@ -877,8 +895,8 @@ impl AgentManager {
         &self,
         params: AgentHandoffParams,
     ) -> Result<AgentHandoffResult, AgentError> {
-        let source = self.handoff_source(&params.agent_id)?;
-        let workspace = self.active_workspace(&source.workspace_id)?;
+        let _starts = self.workspace_starts.read().await;
+        let (source, workspace) = self.handoff_source(&params.agent_id)?;
         let title = crate::handoff::strip_controls(source.title.lines().next().unwrap_or_default())
             .chars()
             .take(120)
@@ -920,9 +938,8 @@ impl AgentManager {
         .map_err(storage)?
         .map_err(storage)?;
         let (status, diff) = crate::handoff::git_state(&workspace.path).await;
-        // The source or workspace may have been archived during the Git calls.
+        // Individual agent archive can run during the Git calls.
         self.handoff_source(&source.id)?;
-        self.active_workspace(&workspace.id)?;
         let prompt =
             crate::handoff::build_prompt(&source, &first_page, &tail, &status, &diff, &log_path)
                 .ok_or_else(|| AgentError::InvalidState {
@@ -938,30 +955,35 @@ impl AgentManager {
                 return Err(AgentError::HandoffChanged);
             }
             create.initial_prompt.clone_from(&prompt);
-            Some(self.create(create).await?)
+            Some(
+                self.create_in_workspace(create, CreateOptions::default(), workspace)
+                    .await?,
+            )
         };
         Ok(AgentHandoffResult { prompt, agent })
     }
 
-    fn handoff_source(&self, id: &AgentId) -> Result<Agent, AgentError> {
+    fn handoff_source(&self, id: &AgentId) -> Result<(Agent, Workspace), AgentError> {
         let source = self.load(id)?;
+        let workspace = self.active_workspace(&source.workspace_id)?;
         if source.state == AgentState::Archived {
             return Err(AgentError::state(source.state));
         }
-        Ok(source)
+        Ok((source, workspace))
     }
 
     /// Restart a stopped or failed agent from its provider session. The first
     /// queued message, if any, is sent; otherwise the agent becomes idle.
     /// A manual resume keeps the session available for follow-up input.
     pub async fn resume(&self, id: &AgentId) -> Result<Agent, AgentError> {
+        let _starts = self.workspace_starts.read().await;
         let mut live = lock(&self.shared.live);
         let mut agent = self.load(id)?;
+        let workspace = self.active_workspace(&agent.workspace_id)?;
         if live.contains_key(id) || !matches!(agent.state, AgentState::Stopped | AgentState::Failed)
         {
             return Err(AgentError::state(agent.state));
         }
-        let workspace = self.active_workspace(&agent.workspace_id)?;
         let adapter = self.adapter(agent.provider)?;
         let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
         let queue = load_queue(&self.shared.queue_path(id))?;

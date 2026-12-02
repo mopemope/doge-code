@@ -25,7 +25,7 @@
 - M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。レビュー対応で、中断時に取り消された承認の通知がバッファに残っていても、一覧に再登録されないようにした。
 - M1 Task 11 の Claude 中断後のイベント順序を修正した。遅れて届く完了が次のターンを終了させず、取り消した権限を再提示しない。イベントチャネルが満杯でも中断応答を処理し、deny から応答待ちまで 20 秒の期限を共有する。
 - PR #192 の CI で判明した Claude 出力の問題に対応した。通常時は reader の待ち行列が満杯になると読み取りを一時停止し、初期化と中断では専用の上限まで読み進める。中断時は最初の権限拒否を書き込む前に読み取りを再開する。中断対象ターンのテキストが中断後に届く M1 Task 14 の指摘は保留中。
-- 優先度 1 の actor 終了・再起動時の後始末を修正した。次の開発タスクは優先度 2 の並行操作で、workspace archive と resume、schedule の tick/run/remove の競合を確認する。
+- 優先度 1 の actor 終了・再起動時の後始末と、優先度 2 の並行操作を修正した。次の開発タスクは優先度 3 の診断・開発時の検査。
 - Codex のターン開始・スレッド開始・steer の失敗では、エラー文がクライアントと 0600 の `events.jsonl` に残る（`daemon.log` には出ない、保留）。
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
@@ -35,7 +35,7 @@
 | 優先順 | 対象 | 判断と確認方法 |
 |---|---|---|
 | 1 | 中断・復旧（M1 Task 8、11、12） | Codex 中断失敗、Claude 中断後のイベント順序、actor 終了時と再起動時の保留権限および live エントリの後始末は対応済み。 |
-| 2 | 並行操作（M1 Task 13、M5 Task 2、M6 Task 2） | workspace archive と resume の競合、schedule の tick/run/remove の競合を対象に、永続状態と実行中エージェントの整合性を検査する。MCP の並行待機に上限を設けるかは、必要な接続数とキャンセル時の解放を確認して決める。 |
+| 2 | 並行操作（M1 Task 13、M5 Task 2、M6 Task 2） | 対応済み。workspace archive とエージェント起動を排他し、tick/run/remove の直列化をテストで確認した。保存失敗後も schedule get/list はメモリを参照する。MCP の同時ツール呼び出し上限は 16 件。 |
 | 3 | 診断・開発時の検査（M0、M1 Task 14） | 長い `DGC_STATE_ROOT` の診断、版の直書き、Clippy の検査対象が空になるテストは個別に扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
 | 実機確認待ち | M1/M6 のプロバイダ依存の挙動 | Codex resume 後のターン、必須 MCP の起動失敗は次回の実機確認候補。M6 の正常系の実機記録と失敗時の合成テストは下の検証記録を参照。 |
@@ -143,6 +143,10 @@
 ## 決定事項
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-02（優先度 2 の並行操作）: ロックの取得順はスケジュール実行、AgentManager 全体の起動、スクリプト開始。workspace archive は起動側の処理が終わってからエージェントを一覧し、ワークスペースの保存まで新しい起動を待たせる。保存後の create、resume、handoff は `INVALID_STATE`（`workspace_archived`）を返す。
+  スケジュールの tick、run、remove は既存のエントリ単位のロックで直列化する。get/list は、そのロックの下で公開したメモリ上の状態を使う。プロバイダーが起動を受理した後に保存が失敗しても、get/list はその実行を表示する。
+  `dgc mcp` は `wait_agent` 1 件につきデーモン接続を 2 本保持するため、プロセスごとの `tools/call` を 16 件に制限する。超過要求は `-32000` を即時に返し、終了済みタスクと取消処理済みタスクの枠を再利用する。
 
 - 2026-12-02（actor 終了時の後始末）: create と resume の actor を監督し、終了時にコマンドチャネルが同じ live 登録を残している場合に限って、保留権限を取り消して `Failed` とする。デーモンの panic フックは固定文言と発生箇所だけを表示する。
   プロバイダーにユーザーの判断を書き込んだ直後、actor が解決を記録する前に panic した場合、履歴には `cancelled` が残る。取消は履歴上の記録で、プロバイダーのプロセスグループは終了し、追加の承認は送られない。
@@ -786,6 +790,10 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-02 優先度 2 の並行操作（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test <名前>` で修正前に archived ワークスペースに残る稼働エージェント、保存失敗後の古い runs、24 件の MCP 待機による 48 接続を再現した。tick/run/remove の競合テストは修正前から成功し、remove 後に起動・再保存せず、先行の実行を一度だけ記録した。修正後は 4 件とも成功し、分離実行で各 20 回成功した。
+  - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider`、`cargo test --locked -p dgc-daemon --test agent_manager --test schedule --test server`（125 件）、`cargo test --locked -p dgc-cli --test mcp`（21 件）、`cargo fmt --all`、`bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 819 件）、`bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。macOS と実プロバイダーは未検証。
 
 - 2026-12-02 actor 終了時の後始末へのレビュー対応（Linux、Rust 1.99.0）
   - `bash scripts/verify.sh test <名前>` で発生箇所の欠落、`Starting` の走査、復旧警告のエラー欠落をそれぞれ再現し、修正後に成功した。破損行を含むログで取消済みの要求に追記されず、未解決の要求だけに取消が 1 件付くことも確認した。追加・更新した 5 件のテストは分離実行で各 20 回成功。
@@ -1486,7 +1494,7 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 11（#191 レビュー） Claude は中断失敗後にバッファに残った取消済み権限を再提示する（2026-12-02 解消）。
 - Task 12: minor (deferred, consider re-grade at final review): interrupt failing with non-32600 error leaves agent Running (TurnCompleted already dropped)（2026-12-02 解消）; untested race paths (interrupt completed-then-32600（2026-12-02 合成テスト追加）, usage correlation by turn id) — testable with fake; chunked message with empty remainder emits no final:true; deltas/approvals without turnId stored under "" never cleared; duplicated process-session plumbing between claude.rs and codex.rs (codex.rs 1187 lines); timing-dependent quiet-period drains in tests
 - Task 12: minor (deferred): steer fallback logs only debug (could hide a malformed steer); per-turn usage correlation untested
-- Task 13: minor (deferred): lagged next_seq imprecise for live-only subscriptions; concurrent resume can leave an agent running in an archived workspace; --version probe buffers unbounded stdout and kills only direct child (reuse process-group kill); missing tests (unsubscribe stops delivery, all-agents subscription, follow exit 1 on Failed / WaitingPermission continues); resolve.rs ETXTBSY flake risk; idle subscription connections accumulate after lag
+- Task 13: minor (deferred): lagged next_seq imprecise for live-only subscriptions; concurrent resume can leave an agent running in an archived workspace（2026-12-02 解消）; --version probe buffers unbounded stdout and kills only direct child (reuse process-group kill); missing tests (unsubscribe stops delivery, all-agents subscription, follow exit 1 on Failed / WaitingPermission continues); resolve.rs ETXTBSY flake risk; idle subscription connections accumulate after lag
 - Task 13: minor (deferred): non-autostart CLI calls during daemon startup block up to 15s then HelloTimeout; connect_or_spawn worst case can exceed SPAWN_WAIT; bind→chmod umask window (mitigated by 0700 dir; umask(0o177) around bind would harden)
 - Task 14: minor (deferred): long DGC_STATE_ROOT → opaque SUN_LEN error (under() has no length check); `logs | head` panics on broken pipe; Claude final assistant_text after interrupt recorded after state idle; no TurnStarted event emitted though README lists it (M2 Task 1 で解消); idle sends print `user (queue)`; empty <repo>-<id> dir left after workspace archive; run --follow exit code not captured in acceptance
 - Task 14: minor (deferred): README lists `turn started` (never emitted; M2 Task 1 で emit するようになった) and omits `assistant (partial)` line; README socket fallback wording; systemd example lacks cgroup-stop note; C/D evidence summary-only, no-TCP check covers daemon pid only
@@ -1627,7 +1635,7 @@ M5 はタスクごとのレビュー（修正の再レビューまで）と全�
 ### 保留した Minor 指摘
 
 - Task 1: minor (deferred): start-day next_after converts every matching wall minute before now (≤1439 from_local calls for * * * * * at 23:59); to_local month==0 sentinel instead of Option (brief-fixed signature) — Task 2 callers must check; child-process DST test detects pass via "1 passed" stdout text instead of --exact + exit status
-- Task 2: minor (deferred): pause on paused is Ok while resume on active is INVALID_STATE("active") (asymmetric, bare messages); get/list read the store while memory is authoritative (stale after a failed persist); create_with uses stop_when_idle also to wait for start (separate flag or doc); no concurrency test tick vs run vs remove; manager.rs 735 lines (split target execution if it grows); flake: provider::resolve::tests::configured_path_wins_and_version_decides_tested failed once in task-2-verify-rust-first.log, passed on rerun
+- Task 2: minor (deferred): pause on paused is Ok while resume on active is INVALID_STATE("active") (asymmetric, bare messages); get/list read the store while memory is authoritative (stale after a failed persist)（2026-12-02 解消）; create_with uses stop_when_idle also to wait for start (separate flag or doc); no concurrency test tick vs run vs remove（2026-12-02 解消）; manager.rs 735 lines (split target execution if it grows); flake: provider::resolve::tests::configured_path_wins_and_version_decides_tested failed once in task-2-verify-rust-first.log, passed on rerun
 - Task 2: minor (deferred): schedule.list at worst-case limits ~0.85 MB (margin modest); schedule.list collapses cron whitespace while get returns stored text; a command arriving during shutdown_session after the is_empty check gets 'stopped'
 - Task 3: minor (deferred): schedule rm --json prints without escape_json_line (daemon returns {}); one non-NOT_FOUND agent.get failure aborts heartbeat ls mid-output; heartbeat --json has no auto-approve marker (text only); schedule/heartbeat commands do not check kind (heartbeat rm removes either); escaping tests cover name/prompt only (not model/mode/reasons/warning mode); README storage line omits that scheduled agent title/events/queue and heartbeat target files also hold prompt text; TZ: CLI formats in its own zone with offset (optional: daemon tz in daemon.status)
 - Task 4: minor (deferred): offsets renumbered after a daemon restart if a rotation had happened (Task 5 --follow treats disconnect/backwards offset as end); blocking file I/O and fork under std mutexes (runs/oldest) on runtime threads serializes script RPCs; no test for SIGKILL escalation of a TERM-ignoring group member, the 1 s drain with an out-of-group pipe holder, or 0700 of scripts/<ws>/; script tracing warnings lack workspace id/script name; script-trust/<project_id>.json not removed by project.remove; macOS unverified (pre_exec/fchdir, openat O_NOFOLLOW)
@@ -1658,7 +1666,7 @@ M6 はタスクごとのレビュー（修正の再レビューまで）、受�
 
 - Task 1: minor (deferred): explicit mcp=false cannot override a profile's mcp=true (bool cannot express explicit false; Task 3 CLI/TUI note); resume does not re-check max_agent_depth after config lowered (harmless: creates refused)
 - Task 1: minor (deferred): StateRootUnavailable variant untested; non-UTF-8 path var now fails every MCP create (precomputed env)
-- Task 2: minor (deferred): duplicate in-flight tools/call id gets -32600 then the original result (two responses, one id); panicked tool task yields no response; no cap on concurrent calls (2 daemon connections per wait_agent); slow prep turns a full wait into daemon_timeout instead of timed_out; cancel test does not directly assert no late response; read_before reparses newer events per page (bounded by rotation)
+- Task 2: minor (deferred): duplicate in-flight tools/call id gets -32600 then the original result (two responses, one id); panicked tool task yields no response; no cap on concurrent calls (2 daemon connections per wait_agent)（2026-12-02 解消）; slow prep turns a full wait into daemon_timeout instead of timed_out; cancel test does not directly assert no late response; read_before reparses newer events per page (bounded by rotation)
 - Task 3: minor (deferred): no test of an [mcp] orphan keeping its note at 120 cols; whole-short-form note branch covered only by the existing 120/136-col tests; README 'now ends with depth=N' changelog wording; README ls bullet omits the note for invalid links
 - Task 4: minor (deferred): Claude run shows tool_call 4 vs 3 permission requests (4th unnamed); fake-check claims 'refused creates add no agents'/'parent id matches' not in saved log; daemon fixtures README lacks a link to MCP fixtures; raw Claude wire capture deleted (re-extraction kept); 'cheapest' Codex model gpt-6-luna rests on an external rate card without saved rate data
 - Task 5: minor (deferred): real-run logs do not capture the actual Codex argv/effective config (inferred from harness source + build order); fail-closed path verified only synthetically; fixtures README omits mcp_launch_full_access.jsonl; user's own Codex per-tool approval config can pre-approve dgc tools (within the provider-settings invariant)
