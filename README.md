@@ -169,6 +169,8 @@ directory was deleted or moved, archiving one of its worktree workspaces (no
   failed agent, reusing its provider session when available). If the provider
   failed to start, resume sends the original prompt from the queue. A resumed
   agent created by a schedule stays available for follow-up input.
+  If Claude exceeds the event backlog limit, dgc ends the provider session and
+  marks the agent failed with `Claude event backlog exceeded the limit`.
   In the human-readable `ls` output, children are indented under their
   parent and `mcp` marks enabled agents. If a parent is hidden, its child
   keeps its indentation and shows `↳ parent <short id>`. Each row now

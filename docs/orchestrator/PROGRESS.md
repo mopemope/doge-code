@@ -24,6 +24,7 @@
 - 独立レビューで、README に明示モデルがプロファイルより優先されることを明記した。新規 2 テストはモデル検証のエラー文まで照合し、他のパラメーターエラーで通ることを防ぐ。
 - M1 Task 12 の Codex 中断失敗を修正した。中断 RPC が失敗した場合も、ターン完了と回答済みの承認をエージェントの状態に反映する。レビュー対応で、中断時に取り消された承認の通知がバッファに残っていても、一覧に再登録されないようにした。
 - M1 Task 11 の Claude 中断後のイベント順序を修正した。遅れて届く完了が次のターンを終了させず、取り消した権限を再提示しない。イベントチャネルが満杯でも中断応答を処理し、deny から応答待ちまで 20 秒の期限を共有する。
+- Claude の出力が reader の待ち行列の上限を超えたときの終了を合成テストで確認した。中断対象ターンのテキストが中断後に届く M1 Task 14 の指摘は保留中。
 - 次の優先度 1 の開発タスクは、actor 終了時の保留権限と live エントリの後始末を個別に確認すること。
 - Codex のターン開始・スレッド開始・steer の失敗では、エラー文がクライアントと 0600 の `events.jsonl` に残る（`daemon.log` には出ない、保留）。
 
@@ -144,7 +145,7 @@
 - 2026-11-27 (M6 計画): ユーザー決定。MCP に出すのはサブエージェントの操作だけ（権限応答、スクリプト、スケジュール、プロジェクト、ワークスペースは出さない）。子のモードは親より緩くしない（自動承認系は親が自動承認のときだけ）。MCP は `--mcp` かプロファイルの `mcp = true` で明示したエージェントだけに付ける。子は親と同じワークスペースで動く。
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
-- 2026-12-02（M1 Task 11 の保留指摘への裁定） Claude の中断成功時は、アイドル判定と制御応答の両経路で未発行の完了・権限通知を失効させる。発行との順序は共有状態のロックで確定する。actor が受け取った権限通知は既存の保留マップと照合する。中断全体に 20 秒の共通期限を設け、制御エラーは固定文面で返す。reader は上限付きの待ち行列で制御応答を処理しつつイベントを受信順に送る。待ち行列の上限に達した状態でさらにイベントが発生した場合は、固定の診断を付けてセッションを終了する。
+- 2026-12-02（M1 Task 11 の保留指摘への裁定）: Claude の中断成功時は、アイドル判定と制御応答の両経路で未発行の完了・権限通知を失効させる。発行との順序は共有状態のロックで確定する。actor が受け取った権限通知は既存の保留マップと照合する。中断全体に 20 秒の共通期限を設け、制御エラーは固定文面で返す。reader は上限付きの待ち行列で制御応答を処理しつつイベントを受信順に送る。待ち行列の上限に達した状態でさらにイベントが発生した場合は、固定の診断を付けてセッションを終了する。
 
 - 2026-12-02（M1 Task 12 の保留指摘への裁定）: Codex の中断中に対象ターンの `turn/completed` が届き、その後に `-32600` 以外のエラーが返った場合は、通常の完了イベントを届けて中断を成功として扱う。完了が未着なら中断中の抑制を解除し、プロバイダのエラーコードを本文抜きで返す。actor は回答済みの承認を `cancelled` として取り消し、固定の `interrupt_failed` を記録する。キューは保持し、ターン完了時に次の入力を送る。後続の承認は通常どおり提示する。成功応答と `-32600` には従来の中断処理を適用する。
 
@@ -781,8 +782,13 @@
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
 
+- 2026-12-02 Claude 中断順序のレビュー対応（Linux、Rust 1.99.0）
+  - `bash scripts/verify.sh test claude_event_backlog_overflow_drains_then_exits_once` は、上限の比較を `>=` から `>` に変えた負例では fake のプロセスグループが終了せず失敗し、復元後は成功。固定診断付きの `Exited` 1 件、出力順、チャネル閉鎖を確認した。分離実行でも 20 回連続で成功した。
+  - `cargo check --locked -p dgc-daemon` は中断期限を manager の上限と同値にした負例でコンパイルエラーになり、20 秒に戻すと成功。fake-provider のビルド、`cargo fmt --all`、`cargo test --locked -p dgc-daemon --test claude_adapter --test agent_manager --test server`（118 件）が成功。
+  - `bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 802 件）と `bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。実プロバイダと macOS は未実行。
+
 - 2026-12-02 M1 Task 11 の Claude 中断順序修正（Linux、Rust 1.99.0）
-  - `bash scripts/verify.sh test claude_interrupt` は修正前に既存 4 件成功・新規 4 件失敗、修正後に 8 件成功。#191 の `codex_interrupt_error_with_pending_approval_resolves_it` も 1 件成功。
+  - `bash scripts/verify.sh test claude_interrupt` は修正前に既存 4 件成功・新規 4 件失敗、修正後に 8 件成功。(b) の共通 actor 経路は #191 の `codex_interrupt_error_with_pending_approval_resolves_it`（1 件成功）、Claude 側は `claude_interrupt_drops_buffered_cancelled_permission` で確認した。
   - `cargo build --locked -p dgc-daemon --bin dgc-fake-provider`、`cargo test --locked -p dgc-daemon --test claude_adapter --test agent_manager --test server`（117 件）、`cargo fmt --all` が成功。
   - `bash scripts/verify.sh rust`（fmt、警告なしの Clippy、Rust 801 件）と `bash scripts/verify.sh guidance`（ガイダンス、機密ログ、Python 40 件）が成功。実プロバイダと macOS は未実行。実機の `result1` と `init2` の順序確認は保留。
 
@@ -1450,7 +1456,7 @@ M1 はタスクごとのレビューと全体の最終レビューを通過し�
 - Task 8: minor (deferred): biased select can starve commands under a flooding provider (fairness cap suggested); drain loop has no yield/bound (use len snapshot); no test for Exited during drain; caller gets timeout error before stored state flips (≤5s)
 - Task 9: minor (deferred): Codex command deny never recorded — Deny mapping on commands unexercised (ruling: cancel when decline not offered)
 - Task 10: minor (deferred): tests hard-code sorted-key output (preserve_order unification risk); uncaptured ${name} in expect matches literally (should exit 2); capture line extra keys ignored; stdin read error treated as EOF; lossy UTF-8 on input
-- Task 11: minor (deferred): manager leaves pending on interrupt Protocol error after deny（2026-12-02 解消、#191）; interrupt internal bound can exceed manager 30s with many pending permissions（2026-12-02 解消）; full event channel blocks control_response（2026-12-02 解消）; plan's verify.sh filter name
+- Task 11: minor (deferred): deny sent before interrupt success known (manager leaves pending on interrupt Protocol error)（2026-12-02 解消、#191）; interrupt internal bound can exceed manager 30s with many pending permissions（2026-12-02 解消）; full event channel blocks control_response（2026-12-02 解消）; plan's verify.sh filter name
 - Task 11: minor (deferred, consider re-grade at final review): idle-skip in interrupt() races reader delivery — TurnCompleted can arrive after interrupt returns (contract breach, sub-µs window, affects Steer→interrupt_and_send)（2026-12-02 解消）; init-reset relies on unrecorded "result1 before init2" ordering
 - Task 11（#191 レビュー） Claude は中断失敗後にバッファに残った取消済み権限を再提示する（2026-12-02 解消）。
 - Task 12: minor (deferred, consider re-grade at final review): interrupt failing with non-32600 error leaves agent Running (TurnCompleted already dropped)（2026-12-02 解消）; untested race paths (interrupt completed-then-32600（2026-12-02 合成テスト追加）, usage correlation by turn id) — testable with fake; chunked message with empty remainder emits no final:true; deltas/approvals without turnId stored under "" never cleared; duplicated process-session plumbing between claude.rs and codex.rs (codex.rs 1187 lines); timing-dependent quiet-period drains in tests

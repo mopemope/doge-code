@@ -1,0 +1,12 @@
+// Synthetic. Fill the event channel and backlog, then exceed the limit mid-turn.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"first"}}
+{"send":{"type":"control_request","request_id":"start-burst","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo gate"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"start-burst","subtype":"success","response":{"behavior":"deny"}}}}
+{"stderr":"synthetic provider stderr before backlog overflow"}
+{"send":{"type":"assistant","message":{"content":["__BURST__"]}}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"one event over the limit"}]}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"keep the fake waiting for input"}]}}}

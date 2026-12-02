@@ -37,8 +37,10 @@
 //! - Interrupt: with no turn in flight (its `result` already arrived) nothing
 //!   is sent. Otherwise outstanding permission requests are answered `deny`,
 //!   then the `interrupt` control request is sent and its response awaited,
-//!   all within one deadline. Success invalidates any turn completions and
-//!   permission requests that the reader has yet to publish.
+//!   all within one deadline. Both successful paths invalidate the turn's
+//!   unpublished `TurnCompleted` and `PermissionRequested` events. If the
+//!   idle check races the reader's publication of an already-applied result,
+//!   this drops its completion, including usage.
 //!   A `result` from the interrupted turn that arrives after the response is
 //!   swallowed, as are permission requests until then (answered `deny`). If
 //!   every interrupted turn had started (sent `system/init`), the next
@@ -106,6 +108,7 @@ pub(super) fn validate_mode(mode: Option<&str>) -> Result<bool, String> {
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound on the entire interrupt, including stdin writes.
 const INTERRUPT_TIMEOUT: Duration = CONTROL_TIMEOUT;
+const _: () = assert!(INTERRUPT_TIMEOUT.as_secs() < crate::agent::PROVIDER_CALL_TIMEOUT.as_secs());
 /// Bound on writing one line to the CLI.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// After stdout EOF, how long to wait for the exit status before killing.
@@ -122,6 +125,10 @@ const SHUTDOWN_TERMINATE_GRACE: Duration = Duration::from_secs(2);
 /// Bound on stopping the reader task during `shutdown`.
 const READER_STOP_WAIT: Duration = Duration::from_secs(1);
 pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
+/// The actor prefers events, so this backlog absorbs output while it is busy
+/// with one bounded provider call. Claude normally emits one line per content
+/// block. A burst past the limit fails closed by terminating the session.
+pub const EVENT_BACKLOG_LIMIT: usize = 1024;
 
 /// Outbound message shapes, as recorded.
 mod wire {
@@ -694,7 +701,7 @@ async fn read_loop(mut reader: Reader) {
         };
         // Allow one decoded line to cross the limit. Even then, a control
         // response can be applied without allocating another event batch.
-        if !events.is_empty() && pending.len() >= EVENT_CHANNEL_CAPACITY {
+        if !events.is_empty() && pending.len() >= EVENT_BACKLOG_LIMIT {
             break true;
         }
         pending.extend(

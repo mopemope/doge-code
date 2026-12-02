@@ -6,7 +6,7 @@
 //! the tests see as an unexpected `Exited` carrying the fake's stderr.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use std::time::Duration;
 use dgc_daemon::agent::{AgentManager, PROVIDER_CALL_TIMEOUT};
 use dgc_daemon::config::DaemonConfig;
 use dgc_daemon::paths::DaemonPaths;
-use dgc_daemon::provider::claude::{ClaudeAdapter, EVENT_CHANNEL_CAPACITY};
+use dgc_daemon::provider::claude::{ClaudeAdapter, EVENT_BACKLOG_LIMIT, EVENT_CHANNEL_CAPACITY};
 use dgc_daemon::provider::{
     AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
 };
@@ -665,15 +665,14 @@ fn expanded_scenario(dir: &TempDir, name: &str, marker: &str, replacement: &str)
 }
 
 fn burst_adapter(dir: &TempDir, name: &str, count: usize) -> ClaudeAdapter {
+    fake_adapter_at(&burst_scenario(dir, name, count))
+}
+
+fn burst_scenario(dir: &TempDir, name: &str, count: usize) -> PathBuf {
     let blocks = (0..count)
         .map(|index| json!({"type": "text", "text": format!("chunk {index}")}))
         .collect::<Vec<_>>();
-    fake_adapter_at(&expanded_scenario(
-        dir,
-        name,
-        r#"["__BURST__"]"#,
-        &json!(blocks).to_string(),
-    ))
+    expanded_scenario(dir, name, r#"["__BURST__"]"#, &json!(blocks).to_string())
 }
 
 async fn wait_for_event_buffer(session: &mut dyn ProviderSession, count: usize) {
@@ -740,6 +739,82 @@ async fn claude_interrupt_not_blocked_by_full_event_channel() {
     assert_eq!(next_event(&mut session).await, session_started("next"));
     assert_eq!(usage_output_tokens(&next_event(&mut session).await), 2);
     shutdown_quietly(session).await;
+}
+
+#[tokio::test]
+async fn claude_event_backlog_overflow_drains_then_exits_once() {
+    let dir = tempdir().expect("tempdir");
+    let count = EVENT_CHANNEL_CAPACITY + EVENT_BACKLOG_LIMIT;
+    let scenario = burst_scenario(&dir, "event_backlog_overflow", count);
+    let pid_file = dir.path().join("fake.pid");
+    let adapter = ClaudeAdapter::with_program(
+        PathBuf::from("/bin/sh"),
+        vec![
+            "-c".to_owned(),
+            r#"printf '%s\n' "$$" > "$1" && shift && exec "$@""#.to_owned(),
+            "claude-backlog-test".to_owned(),
+            pid_file.display().to_string(),
+            env!("CARGO_BIN_EXE_dgc-fake-provider").to_owned(),
+            scenario.display().to_string(),
+        ],
+    );
+    let mut session = start(&adapter, spec(&dir, None, None)).await;
+    let pgid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        .expect("fake PID file")
+        .trim()
+        .parse()
+        .expect("fake process-group ID");
+    assert!(pgid > 0);
+    session.send_user("first").await.expect("send first turn");
+    assert_eq!(next_event(&mut session).await, session_started("first"));
+    assert!(matches!(
+        next_event(&mut session).await,
+        ProviderEvent::PermissionRequested { provider_request_id, .. } if provider_request_id == "start-burst"
+    ));
+    session
+        .respond_permission("start-burst", Decision::Deny)
+        .await
+        .expect("release output burst");
+
+    // With the channel undrained, the next frame exceeds the reader backlog.
+    // Observe group termination before draining events and before the fake's
+    // own 10 s timeout could end the process.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            // SAFETY: signal zero only checks whether this group exists.
+            if unsafe { libc::killpg(pgid, 0) } != 0 {
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("backlog overflow did not terminate the fake provider group");
+    assert_eq!(session.events().len(), EVENT_CHANNEL_CAPACITY);
+
+    for index in 0..count {
+        assert_eq!(
+            next_event(&mut session).await,
+            text(&format!("chunk {index}"))
+        );
+    }
+    let exit = timeout(EVENT_WAIT, session.events().recv())
+        .await
+        .expect("timed out waiting for the backlog exit");
+    assert_eq!(
+        exit,
+        Some(ProviderEvent::Exited {
+            success: false,
+            stderr_tail: "Claude event backlog exceeded the limit".to_owned(),
+        })
+    );
+    assert_eq!(
+        timeout(EVENT_WAIT, session.events().recv())
+            .await
+            .expect("event channel stayed open"),
+        None
+    );
 }
 
 #[tokio::test]

@@ -194,6 +194,7 @@ CLI → 次の順（`interrupt.jsonl`）:
 
 - `claude/scenarios/interrupt_idle_skip.jsonl` は、`result` の適用後にイベントチャネルが満杯になり、`TurnCompleted` の発行前に中断がアイドル判定されるケースを再現する。中断要求は送られず、次のターンは自身の `result` で完了する。
 - `claude/scenarios/interrupt_full_event_channel.jsonl` は、満杯のチャネルに続く `result` と中断成功応答を再現する。応答は actor がチャネルを空ける前に処理され、残りの出力は順番どおりに届く。
+- `claude/scenarios/event_backlog_overflow.jsonl` は、チャネルと reader の待ち行列を埋めて出力を 1 件追加する。受理済みの出力が順番どおりに届き、プロセスグループの終了、固定診断付きの `Exited` 1 件、チャネルの閉鎖を確認する。
 - `claude/scenarios/interrupt_many_permissions.jsonl` は、8 件の保留権限を展開し、最初の 2 件の deny の書き込みを FIFO で制御する。fake は中断要求の受信を通知し、制御応答を保留する。
 - `claude/scenarios/interrupt_buffered_permission.jsonl` は、actor が中断処理中に受信した権限要求を deny し、続く中断要求を拒否する。取り消された権限要求は actor の履歴に現れない。
 
