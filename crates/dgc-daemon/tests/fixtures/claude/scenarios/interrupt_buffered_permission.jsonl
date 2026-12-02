@@ -1,0 +1,14 @@
+// Synthetic. Actor is inside interrupt when the buffered permission is emitted.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"first"}}
+{"send":{"type":"control_request","request_id":"visible","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo visible"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"visible","subtype":"success","response":{"behavior":"deny"}}}}
+{"send":{"type":"control_request","request_id":"buffered","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo buffered"}}}}
+{"expect":{"type":"control_response","response":{"request_id":"buffered","subtype":"success","response":{"behavior":"deny"}}}}
+{"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}
+{"capture":"interrupt","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${interrupt}","subtype":"error","error":"fixture rejection"}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":1}}}

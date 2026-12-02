@@ -1,0 +1,12 @@
+// Synthetic. The fill leaves the old result's completion waiting for an actor slot.
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"request_id":"${init}","subtype":"success","response":{}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"first"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"first"}}
+{"send":{"type":"assistant","message":{"content":["__BURST__"]}}}
+{"send":{"type":"result","subtype":"error_during_execution","is_error":true,"result":"first failed","usage":{"output_tokens":1}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"next"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"next"}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"next"}]}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":2}}}

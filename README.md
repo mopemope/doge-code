@@ -182,7 +182,9 @@ directory was deleted or moved, archiving one of its worktree workspaces (no
   falls back to one) discards queued messages on success. Each discarded message
   shows in `logs` as `queued message discarded: TEXT`. If the provider rejects
   an interrupt while the turn is still running, pending approvals are cancelled
-  and queued messages are sent when the turn finishes.
+  and queued messages are sent when the turn finishes. After a successful
+  Claude interrupt-and-send, a delayed completion from the interrupted turn
+  cannot end the replacement turn.
 
 ### Sub-agents (MCP)
 

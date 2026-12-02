@@ -36,8 +36,10 @@
 //!   fixed message.
 //! - Interrupt: with no turn in flight (its `result` already arrived) nothing
 //!   is sent. Otherwise outstanding permission requests are answered `deny`,
-//!   then the `interrupt` control request is sent and its response awaited.
-//!   The interrupted turn's `result` arrives after that response and is
+//!   then the `interrupt` control request is sent and its response awaited,
+//!   all within one deadline. Success invalidates any turn completions and
+//!   permission requests that the reader has yet to publish.
+//!   A `result` from the interrupted turn that arrives after the response is
 //!   swallowed, as are permission requests until then (answered `deny`). If
 //!   every interrupted turn had started (sent `system/init`), the next
 //!   `system/init` ends the swallow window even when no `result` came, since
@@ -49,12 +51,11 @@
 //!   exit status yields one `Exited`, unless `shutdown` caused it.
 //! - Logs carry message types and ids only, never prompt or output text.
 //!
-//! The reader task applies stdout lines in order and blocks while the event
-//! channel ([`EVENT_CHANNEL_CAPACITY`]) is full, so control responses queue
-//! behind unread events; without partial messages the CLI emits one line per
-//! content block, far fewer than the capacity per call.
+//! The reader applies stdout lines in order and forwards events in FIFO order.
+//! An event backlog lets the reader handle control responses while the actor
+//! is busy. If it grows past its limit, the session fails with an exit event.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,7 +70,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{debug, warn};
 
 use super::{
@@ -103,6 +104,8 @@ pub(super) fn validate_mode(mode: Option<&str>) -> Result<bool, String> {
 
 /// Bound on waiting for a control response (`initialize`, `interrupt`).
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bound on the entire interrupt, including stdin writes.
+const INTERRUPT_TIMEOUT: Duration = CONTROL_TIMEOUT;
 /// Bound on writing one line to the CLI.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// After stdout EOF, how long to wait for the exit status before killing.
@@ -304,6 +307,9 @@ struct State {
     swallow_ends_at_init: bool,
     /// An interrupt is in progress.
     interrupting: bool,
+    /// Successful interrupts invalidate unpublished turn completions and
+    /// permission requests from earlier generations.
+    interrupt_generation: u64,
     /// Stdout reached EOF.
     exited: bool,
 }
@@ -331,6 +337,17 @@ impl Shared {
 
     /// Write one JSON line, bounded by [`WRITE_TIMEOUT`].
     async fn write(&self, message: &Value) -> Result<(), ProviderError> {
+        self.write_before(message, Instant::now() + WRITE_TIMEOUT)
+            .await
+    }
+
+    /// Also respect the deadline of the operation that owns the write.
+    async fn write_before(&self, message: &Value, deadline: Instant) -> Result<(), ProviderError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ProviderError::TimedOut("write"));
+        }
+        let deadline = deadline.min(now + WRITE_TIMEOUT);
         let mut line = message.to_string().into_bytes();
         line.push(b'\n');
         let write = async {
@@ -339,7 +356,7 @@ impl Shared {
             stdin.write_all(&line).await.map_err(io_error)?;
             stdin.flush().await.map_err(io_error)
         };
-        timeout(WRITE_TIMEOUT, write)
+        timeout_at(deadline, write)
             .await
             .unwrap_or(Err(ProviderError::TimedOut("write")))
     }
@@ -396,7 +413,11 @@ impl ClaudeSession {
 
     async fn initialize(&mut self) -> Result<(), ProviderError> {
         let response = self
-            .control(Control::Initialize, json!({"subtype": "initialize"}))
+            .control(
+                Control::Initialize,
+                json!({"subtype": "initialize"}),
+                Instant::now() + WRITE_TIMEOUT + CONTROL_TIMEOUT,
+            )
             .await?;
         debug!(
             version = response["claude_code_version"]
@@ -434,7 +455,12 @@ impl ClaudeSession {
     }
 
     /// Send a control request and wait for its response payload.
-    async fn control(&mut self, kind: Control, request: Value) -> Result<Value, ProviderError> {
+    async fn control(
+        &mut self,
+        kind: Control,
+        request: Value,
+        deadline: Instant,
+    ) -> Result<Value, ProviderError> {
         self.next_request += 1;
         let request_id = format!("dgc-{}", self.next_request);
         let (tx, rx) = oneshot::channel();
@@ -450,13 +476,13 @@ impl ClaudeSession {
         };
         if let Err(err) = self
             .shared
-            .write(&wire::control_request(&request_id, request))
+            .write_before(&wire::control_request(&request_id, request), deadline)
             .await
         {
             forget(&self.shared);
             return Err(err);
         }
-        let response = match timeout(CONTROL_TIMEOUT, rx).await {
+        let response = match timeout_at(deadline.min(Instant::now() + CONTROL_TIMEOUT), rx).await {
             Ok(Ok(response)) => response,
             // The reader dropped the waiter: stdout ended.
             Ok(Err(_)) => return Err(ProviderError::Exited),
@@ -468,11 +494,9 @@ impl ClaudeSession {
         if response["subtype"] == "success" {
             Ok(response.get("response").cloned().unwrap_or(Value::Null))
         } else {
-            let error = response["error"].as_str().unwrap_or("no detail");
             Err(ProviderError::Protocol(format!(
-                "{} request failed: {}",
-                kind.name(),
-                truncate_summary(error)
+                "{} request failed",
+                kind.name()
             )))
         }
     }
@@ -507,11 +531,14 @@ impl ProviderSession for ClaudeSession {
 
     fn interrupt(&mut self) -> BoxFut<'_, Result<(), ProviderError>> {
         Box::pin(async move {
+            let deadline = Instant::now() + INTERRUPT_TIMEOUT;
             let outstanding: Vec<String> = {
                 let mut state = self.shared.state();
                 if state.turns_in_flight == 0 {
-                    // The turn already ended; its TurnCompleted is buffered.
-                    // Interrupting an idle CLI was never recorded.
+                    // The reader applied the result but may still be waiting
+                    // to publish it. Invalidate it under the same lock used
+                    // for publication before returning to the actor.
+                    state.interrupt_generation += 1;
                     debug!("claude interrupt skipped: no turn in flight");
                     return Ok(());
                 }
@@ -523,17 +550,28 @@ impl ProviderSession for ClaudeSession {
                 // does not wait on them.
                 for request_id in &outstanding {
                     self.shared
-                        .write(&wire::permission_deny(request_id))
+                        .write_before(&wire::permission_deny(request_id), deadline)
                         .await?;
                 }
-                self.control(Control::Interrupt, json!({"subtype": "interrupt"}))
-                    .await
-                    .map(drop)
+                self.control(
+                    Control::Interrupt,
+                    json!({"subtype": "interrupt"}),
+                    deadline,
+                )
+                .await
+                .map(drop)
             }
             .await;
             self.shared.state().interrupting = false;
             result
         })
+    }
+
+    fn permission_is_pending(&self, provider_request_id: &str) -> bool {
+        self.shared
+            .state()
+            .permissions
+            .contains_key(provider_request_id)
     }
 
     fn respond_permission<'a>(
@@ -605,25 +643,66 @@ struct Reader {
     shutting_down: Arc<AtomicBool>,
 }
 
+struct BufferedEvent {
+    event: ProviderEvent,
+    generation: u64,
+}
+
+impl BufferedEvent {
+    fn publish(self, shared: &Shared, permit: mpsc::Permit<'_, ProviderEvent>) {
+        if matches!(
+            self.event,
+            ProviderEvent::TurnCompleted { .. } | ProviderEvent::PermissionRequested { .. }
+        ) {
+            let state = shared.state();
+            if self.generation == state.interrupt_generation {
+                permit.send(self.event);
+            }
+        } else {
+            permit.send(self.event);
+        }
+    }
+}
+
 /// Apply stdout lines in order; at EOF report the exit once.
 async fn read_loop(mut reader: Reader) {
-    while let Some(line) = reader.lines.recv().await {
+    let mut pending: VecDeque<BufferedEvent> = VecDeque::new();
+    let overflow = loop {
+        let line = tokio::select! {
+            biased;
+            permit = reader.events.reserve(), if !pending.is_empty() => {
+                let Ok(permit) = permit else { return };
+                if let Some(event) = pending.pop_front() {
+                    event.publish(&reader.shared, permit);
+                }
+                continue;
+            }
+            line = reader.lines.recv() => line,
+        };
+        // Capture the generation before handling the line. In particular,
+        // applying a result may let interrupt take the idle path immediately.
+        let generation = reader.shared.state().interrupt_generation;
         let events = match line {
-            LineEvent::Line(text) => handle_line(&reader.shared, &text).await,
-            LineEvent::Oversized { bytes } => {
+            Some(LineEvent::Line(text)) => handle_line(&reader.shared, &text).await,
+            Some(LineEvent::Oversized { bytes }) => {
                 debug!(bytes, "claude stdout line exceeded the limit");
                 vec![ProviderEvent::Event(EventKind::Error {
                     message: "provider line exceeded 16 MiB".to_owned(),
                 })]
             }
-            LineEvent::Eof => break,
+            Some(LineEvent::Eof) | None => break false,
         };
-        for event in events {
-            if reader.events.send(event).await.is_err() {
-                return; // The session is gone.
-            }
+        // Allow one decoded line to cross the limit. Even then, a control
+        // response can be applied without allocating another event batch.
+        if !events.is_empty() && pending.len() >= EVENT_CHANNEL_CAPACITY {
+            break true;
         }
-    }
+        pending.extend(
+            events
+                .into_iter()
+                .map(|event| BufferedEvent { event, generation }),
+        );
+    };
     {
         let mut state = reader.shared.state();
         state.exited = true;
@@ -634,9 +713,29 @@ async fn read_loop(mut reader: Reader) {
     if reader.shutting_down.load(Ordering::SeqCst) {
         return;
     }
-    let success = wait_exit(&reader.process).await;
-    settle_stderr(&reader.stderr_tail).await;
-    let stderr_tail = lock(&reader.stderr_tail).contents();
+    let (success, stderr_tail) = if overflow {
+        reader.lines.close();
+        if let Err(error) = reader
+            .process
+            .lock()
+            .await
+            .terminate(EXIT_TERMINATE_GRACE)
+            .await
+        {
+            debug!(%error, "terminating claude failed");
+        }
+        (false, "Claude event backlog exceeded the limit".to_owned())
+    } else {
+        let success = wait_exit(&reader.process).await;
+        settle_stderr(&reader.stderr_tail).await;
+        (success, lock(&reader.stderr_tail).contents())
+    };
+    for event in pending {
+        let Ok(permit) = reader.events.reserve().await else {
+            return;
+        };
+        event.publish(&reader.shared, permit);
+    }
     if reader.shutting_down.load(Ordering::SeqCst) {
         return;
     }
@@ -776,9 +875,14 @@ fn control_response(shared: &Shared, message: &Value) {
     let waiter = {
         let mut state = shared.state();
         let waiter = state.controls.remove(request_id);
-        if let Some((Control::Interrupt, _)) = &waiter
+        if let Some((Control::Interrupt, _)) = &waiter {
+            state.interrupting = false;
+        }
+        if let Some((Control::Interrupt, waiter)) = &waiter
+            && !waiter.is_closed()
             && response["subtype"] == "success"
         {
+            state.interrupt_generation += 1;
             // Lines are applied in order, so the turns still in flight are the
             // interrupted ones; their results come after this response.
             state.swallow_results = state.turns_in_flight;

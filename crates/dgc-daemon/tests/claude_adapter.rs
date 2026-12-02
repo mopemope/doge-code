@@ -6,17 +6,20 @@
 //! the tests see as an unexpected `Exited` carrying the fake's stderr.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dgc_daemon::agent::AgentManager;
+use dgc_daemon::agent::{AgentManager, PROVIDER_CALL_TIMEOUT};
 use dgc_daemon::config::DaemonConfig;
 use dgc_daemon::paths::DaemonPaths;
-use dgc_daemon::provider::claude::ClaudeAdapter;
-use dgc_daemon::provider::{AgentSpec, McpLaunch, ProviderAdapter, ProviderEvent, ProviderSession};
+use dgc_daemon::provider::claude::{ClaudeAdapter, EVENT_CHANNEL_CAPACITY};
+use dgc_daemon::provider::{
+    AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
+};
 use dgc_daemon::store::Store;
-use dgc_protocol::event::EventKind;
+use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, ProjectId, WorkspaceId};
 use dgc_protocol::methods::{AgentCreateParams, AgentEventsParams};
 use dgc_protocol::model::{
@@ -24,7 +27,8 @@ use dgc_protocol::model::{
 };
 use serde_json::json;
 use tempfile::{TempDir, tempdir};
-use tokio::time::timeout;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{Instant, timeout, timeout_at};
 
 #[path = "support/provider_args.rs"]
 mod provider_args;
@@ -45,9 +49,13 @@ fn scenario(name: &str) -> PathBuf {
 }
 
 fn fake_adapter(name: &str) -> ClaudeAdapter {
+    fake_adapter_at(&scenario(name))
+}
+
+fn fake_adapter_at(path: &Path) -> ClaudeAdapter {
     ClaudeAdapter::with_program(
         PathBuf::from(env!("CARGO_BIN_EXE_dgc-fake-provider")),
-        vec![scenario(name).display().to_string()],
+        vec![path.display().to_string()],
     )
 }
 
@@ -645,6 +653,193 @@ async fn claude_interrupt_denies_pending_permission() {
     shutdown_quietly(session).await;
 }
 
+fn expanded_scenario(dir: &TempDir, name: &str, marker: &str, replacement: &str) -> PathBuf {
+    let template = std::fs::read_to_string(scenario(name)).expect("read scenario template");
+    assert!(
+        template.contains(marker),
+        "scenario marker {marker} missing"
+    );
+    let path = dir.path().join(format!("{name}.jsonl"));
+    std::fs::write(&path, template.replace(marker, replacement)).expect("write scenario");
+    path
+}
+
+fn burst_adapter(dir: &TempDir, name: &str, count: usize) -> ClaudeAdapter {
+    let blocks = (0..count)
+        .map(|index| json!({"type": "text", "text": format!("chunk {index}")}))
+        .collect::<Vec<_>>();
+    fake_adapter_at(&expanded_scenario(
+        dir,
+        name,
+        r#"["__BURST__"]"#,
+        &json!(blocks).to_string(),
+    ))
+}
+
+async fn wait_for_event_buffer(session: &mut dyn ProviderSession, count: usize) {
+    timeout(EVENT_WAIT, async {
+        while session.events().len() < count {
+            assert!(!session.events().is_closed(), "event channel closed");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("provider did not fill the expected event slots");
+}
+
+#[tokio::test]
+async fn claude_interrupt_after_idle_skip_emits_no_late_turn_completed() {
+    let dir = tempdir().expect("tempdir");
+    let adapter = burst_adapter(&dir, "interrupt_idle_skip", EVENT_CHANNEL_CAPACITY - 1);
+    let mut session = start(&adapter, spec(&dir, None, None)).await;
+    session.send_user("first").await.expect("send first turn");
+    assert_eq!(next_event(&mut session).await, session_started("first"));
+
+    // The last slot can only have been filled by the result's Error event.
+    // The reader has applied the result, with its TurnCompleted still waiting
+    // for a slot. No actor event is consumed during the interrupt.
+    wait_for_event_buffer(session.as_mut(), EVENT_CHANNEL_CAPACITY).await;
+    timeout(EVENT_WAIT, session.interrupt())
+        .await
+        .expect("interrupt did not finish")
+        .expect("idle interrupt");
+    // Consume the same synchronous snapshot that the actor consumes after an
+    // interrupt. A completion already in the channel is safe in that snapshot.
+    while session.events().try_recv().is_ok() {}
+    session.send_user("next").await.expect("send next turn");
+
+    let events = turn_events(&mut session).await;
+    assert_eq!(events.first(), Some(&session_started("next")), "{events:?}");
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[1], text("next"));
+    assert_eq!(usage_output_tokens(&events[2]), 2);
+    shutdown_quietly(session).await;
+}
+
+#[tokio::test]
+async fn claude_interrupt_not_blocked_by_full_event_channel() {
+    let dir = tempdir().expect("tempdir");
+    let count = EVENT_CHANNEL_CAPACITY + 1;
+    let adapter = burst_adapter(&dir, "interrupt_full_event_channel", count);
+    let mut session = start(&adapter, spec(&dir, None, None)).await;
+    session.send_user("first").await.expect("send first turn");
+    assert_eq!(next_event(&mut session).await, session_started("first"));
+    wait_for_event_buffer(session.as_mut(), EVENT_CHANNEL_CAPACITY).await;
+
+    timeout(Duration::from_secs(5), session.interrupt())
+        .await
+        .expect("control response stalled behind the full event channel")
+        .expect("interrupt");
+    session.send_user("next").await.expect("send next turn");
+    for index in 0..count {
+        assert_eq!(
+            next_event(&mut session).await,
+            text(&format!("chunk {index}"))
+        );
+    }
+    assert_eq!(next_event(&mut session).await, session_started("next"));
+    assert_eq!(usage_output_tokens(&next_event(&mut session).await), 2);
+    shutdown_quietly(session).await;
+}
+
+#[tokio::test]
+async fn claude_interrupt_with_many_pending_permissions_stays_within_call_timeout() {
+    let dir = tempdir().expect("tempdir");
+    let requests = (0..8)
+        .map(|i| {
+            let request_id = format!("{i}-{}", "x".repeat(1024 * 1024));
+            json!({"send": {
+                "type": "control_request", "request_id": request_id,
+                "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "echo pending"}}
+            }})
+            .to_string()
+        })
+        .collect::<Vec<_>>();
+    let path = expanded_scenario(
+        &dir,
+        "interrupt_many_permissions",
+        "// __REQUESTS__",
+        &requests.join("\n"),
+    );
+
+    // Direct the fake's stdin through a relay that gates the first two
+    // denials. Each request ID is larger than the stdin pipe, so the write
+    // cannot complete until its gate opens. The fake never acknowledges the
+    // interrupt and keeps stdout open until stdin closes.
+    let mut gates = Vec::new();
+    let mut args = vec![
+        "-c".to_owned(),
+        r#"
+gate_one=$1 gate_two=$2
+shift 2
+{
+    forward() { IFS= read -r line && printf '%s\n' "$line"; }
+    forward && forward || exit 1
+    for gate in "$gate_one" "$gate_two"; do
+        IFS= read -r release < "$gate" && forward || exit 1
+    done
+    exec cat
+} | DGC_FAKE_TIMEOUT_MS=45000 "$@"
+"#
+        .to_owned(),
+        "claude-stdin-relay".to_owned(),
+    ];
+    for name in ["first-deny", "second-deny"] {
+        let gate = dir.path().join(name);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        gates.push(
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&gate)
+                .expect("open gate"),
+        );
+        args.push(gate.display().to_string());
+    }
+    args.push(env!("CARGO_BIN_EXE_dgc-fake-provider").to_owned());
+    args.push(path.display().to_string());
+    let adapter = ClaudeAdapter::with_program(PathBuf::from("/bin/sh"), args);
+    let mut session = start(&adapter, spec(&dir, None, None)).await;
+    session.send_user("first").await.expect("send first turn");
+    assert_eq!(next_event(&mut session).await, session_started("first"));
+    for _ in &requests {
+        assert!(matches!(
+            next_event(&mut session).await,
+            ProviderEvent::PermissionRequested { .. }
+        ));
+    }
+
+    let result = {
+        let deadline = Instant::now() + PROVIDER_CALL_TIMEOUT;
+        let mut interrupt = session.interrupt();
+        for gate in &mut gates {
+            // Consume six seconds of a write budget at each gate. The gate
+            // itself, rather than a scheduling delay, prevents forwarding.
+            assert!(
+                timeout(Duration::from_secs(6), interrupt.as_mut())
+                    .await
+                    .is_err(),
+                "interrupt finished before a denial gate opened"
+            );
+            gate.write_all(b"release\n").expect("release deny write");
+        }
+        timeout_at(deadline, interrupt).await
+    };
+    assert_eq!(next_event(&mut session).await, text("interrupt received"));
+    shutdown_quietly(session).await;
+    let result = result.expect("adapter exceeded the manager's 30 s interrupt bound");
+    assert!(
+        matches!(result, Err(ProviderError::TimedOut("interrupt"))),
+        "{result:?}"
+    );
+}
+
 #[tokio::test]
 async fn claude_resume_passes_session_id() {
     let dir = tempdir().expect("tempdir");
@@ -737,7 +932,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(adapter: ClaudeAdapter) -> Self {
+    fn new(adapter: impl ProviderAdapter + 'static) -> Self {
         let dir = tempdir().expect("tempdir");
         let paths = DaemonPaths::under(dir.path());
         let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
@@ -829,6 +1024,120 @@ impl Harness {
             })
             .collect()
     }
+}
+
+struct PermissionDuringInterruptAdapter(ClaudeAdapter);
+
+impl ProviderAdapter for PermissionDuringInterruptAdapter {
+    fn kind(&self) -> ProviderKind {
+        self.0.kind()
+    }
+
+    fn validate_mode(&self, mode: Option<&str>) -> Result<bool, String> {
+        self.0.validate_mode(mode)
+    }
+
+    fn start(
+        &self,
+        spec: AgentSpec,
+    ) -> BoxFut<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
+        Box::pin(async move {
+            let session = self.0.start(spec).await?;
+            Ok(Box::new(PermissionDuringInterruptSession(session)) as Box<dyn ProviderSession>)
+        })
+    }
+}
+
+struct PermissionDuringInterruptSession(Box<dyn ProviderSession>);
+
+impl ProviderSession for PermissionDuringInterruptSession {
+    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
+        self.0.send_user(text)
+    }
+
+    fn steer<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<bool, ProviderError>> {
+        self.0.steer(text)
+    }
+
+    fn interrupt(&mut self) -> BoxFut<'_, Result<(), ProviderError>> {
+        Box::pin(async {
+            // The actor is already inside interrupt. The deny releases the
+            // second request, which must be queued before Claude's interrupt
+            // drains the pending permission map.
+            self.0.respond_permission("visible", Decision::Deny).await?;
+            wait_for_event_buffer(self.0.as_mut(), 1).await;
+            self.0.interrupt().await
+        })
+    }
+
+    fn permission_is_pending(&self, request_id: &str) -> bool {
+        self.0.permission_is_pending(request_id)
+    }
+
+    fn respond_permission<'a>(
+        &'a mut self,
+        request_id: &'a str,
+        decision: Decision,
+    ) -> BoxFut<'a, Result<(), ProviderError>> {
+        self.0.respond_permission(request_id, decision)
+    }
+
+    fn events(&mut self) -> &mut mpsc::Receiver<ProviderEvent> {
+        self.0.events()
+    }
+
+    fn shutdown(&mut self) -> BoxFut<'_, Result<(), ProviderError>> {
+        self.0.shutdown()
+    }
+}
+
+async fn wait_for_state_event(events: &mut broadcast::Receiver<AgentEvent>, state: AgentState) {
+    timeout(EVENT_WAIT, async {
+        while events.recv().await.expect("agent event").kind != (EventKind::StateChanged { state })
+        {
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("agent did not reach {state:?}"));
+}
+
+#[tokio::test]
+async fn claude_interrupt_drops_buffered_cancelled_permission() {
+    let h = Harness::new(PermissionDuringInterruptAdapter(fake_adapter(
+        "interrupt_buffered_permission",
+    )));
+    let mut live = h.manager.subscribe(None);
+    let agent = h.create(None, "first").await;
+    wait_for_state_event(&mut live, AgentState::WaitingPermission).await;
+
+    let result = h.manager.interrupt(&agent.id).await;
+    wait_for_state_event(&mut live, AgentState::Idle).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
+    assert!(
+        result
+            .expect_err("fake rejects the interrupt")
+            .to_string()
+            .contains("interrupt request failed")
+    );
+    assert_eq!(h.error_messages(&agent.id), ["interrupt_failed"]);
+    assert!(
+        h.manager
+            .pending_permissions(Some(agent.id.clone()))
+            .is_empty()
+    );
+    let events = h.events(&agent.id);
+    let requested: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            EventKind::PermissionRequested { permission } => Some(permission.summary.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        requested,
+        ["Bash: echo visible"],
+        "cancelled permission reached the actor"
+    );
 }
 
 #[tokio::test]
