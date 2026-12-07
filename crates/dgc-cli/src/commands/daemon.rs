@@ -89,14 +89,24 @@ async fn run_foreground(paths: &DaemonPaths) -> CliResult<ExitCode> {
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    // Closing the terminal of a foreground daemon also runs the cleanup.
-    let mut sighup = signal(SignalKind::hangup())?;
+    // Closing the terminal of a foreground daemon also runs the cleanup,
+    // unless SIGHUP was ignored by the parent (`nohup dgc daemon run`).
+    let mut sighup = if dgc_daemon::sighup_ignored() {
+        None
+    } else {
+        Some(signal(SignalKind::hangup())?)
+    };
     let trigger = shutdown.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = sigterm.recv() => {}
             _ = sigint.recv() => {}
-            _ = sighup.recv() => {}
+            _ = async {
+                match sighup.as_mut() {
+                    Some(sighup) => sighup.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
         trigger.send_replace(true);
     });
@@ -150,7 +160,11 @@ async fn stop(paths: &DaemonPaths) -> CliResult<ExitCode> {
     let deadline = Instant::now() + STOP_WAIT;
     while !(socket_gone(&paths.socket) && lock_free(&paths.state_dir)) {
         if Instant::now() >= deadline {
-            return Err(format!("daemon did not stop within {} s", STOP_WAIT.as_secs()).into());
+            return Err(format!(
+                "daemon did not stop within {:.1} s",
+                STOP_WAIT.as_secs_f64()
+            )
+            .into());
         }
         tokio::time::sleep(STOP_POLL).await;
     }

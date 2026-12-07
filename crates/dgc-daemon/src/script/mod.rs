@@ -33,7 +33,7 @@ use log::{LogFiles, LogWriter};
 
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
-const DRAIN_GRACE: Duration = Duration::from_secs(1);
+pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScriptError {

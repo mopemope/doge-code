@@ -1872,7 +1872,19 @@ fn assert_inherited_child_survives() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_success(&env.run(&["daemon", "stop"]));
-    assert!(foreground.wait().expect("reap foreground daemon").success());
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = foreground.try_wait().expect("poll foreground daemon") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = foreground.kill();
+            let _ = foreground.wait();
+            panic!("foreground daemon did not exit after stop");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
     let after = fixture_process(pid);
     assert!(
         after

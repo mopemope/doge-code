@@ -1321,7 +1321,8 @@ impl AgentManager {
     }
 
     /// Shut down every live session (daemon exit). Agents become `stopped`.
-    /// Waits at most `grace` plus a short margin.
+    /// Waits at most `grace` plus a short margin, then aborts actors that
+    /// did not answer and waits up to `ACTOR_ABORT_WAIT` for all actors.
     pub async fn shutdown_all(&self, grace: Duration) {
         self.shared.shutting_down.store(true, Ordering::SeqCst);
         let senders: Vec<(AgentId, mpsc::Sender<Command>)> = lock(&self.shared.live)

@@ -68,9 +68,11 @@ pub const AGENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Upper bound of a graceful shutdown after the stop request: flushing
 /// connections, stopping scripts and agents, aborting stuck actors and
 /// stopping adopted orphans, plus a second of slack. `dgc daemon stop`
-/// waits this long.
+/// waits this long. A scheduled run that is still starting its agent is
+/// awaited without this bound (provider start timeouts apply instead).
 pub const SHUTDOWN_BOUND: Duration = FLUSH_TIMEOUT
     .saturating_add(crate::script::STOP_GRACE)
+    .saturating_add(crate::script::DRAIN_GRACE)
     .saturating_add(AGENT_SHUTDOWN_GRACE)
     .saturating_add(crate::agent::SHUTDOWN_MARGIN)
     .saturating_add(crate::agent::ACTOR_ABORT_WAIT)

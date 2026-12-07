@@ -55,8 +55,9 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 ### Upgrading
 
-After installing a new `dgc`, run `dgc daemon stop` (it waits up to about 18 s
-for the daemon's bounded shutdown). The next command starts
+After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
+for the daemon's bounded shutdown; a scheduled run still starting its agent
+can take longer). The next command starts
 the new daemon. If a daemon with an incompatible protocol is still running,
 `dgc` reports that it is from another version and shows the stop command.
 
@@ -802,7 +803,8 @@ Root agents have depth 0.
   Codex `--mode untrusted` or `--mode read-only` on every platform.
 - Linux startup requires the kernel to allow subreaper registration and
   `/proc/self` to resolve to the daemon's PID. A graceful shutdown (`dgc daemon
-  stop`, or SIGTERM, SIGINT or SIGHUP to `dgc daemon run`) kills and reaps
+  stop`, or SIGTERM, SIGINT or SIGHUP to `dgc daemon run`; SIGHUP stays ignored
+  under `nohup`) kills and reaps
   adopted descendants within a bounded cleanup period. A provider that does not
   answer the shutdown is killed first, so its detached descendants are adopted
   and stopped too. Processes that were already children of `dgc daemon run`

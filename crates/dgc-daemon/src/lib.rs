@@ -44,6 +44,18 @@ pub async fn run_daemon_process(
     run_daemon(paths, config, shutdown).await
 }
 
+/// Whether SIGHUP is currently ignored (an inherited `SIG_IGN`, as under
+/// `nohup`). The foreground daemon then keeps ignoring it.
+pub fn sighup_ignored() -> bool {
+    // SAFETY: a zeroed sigaction is a valid out-parameter; a null new action
+    // only queries the current disposition.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// Longest piece of untrusted input echoed back in an error message, in chars.
 const ECHO_LIMIT: usize = 64;
 

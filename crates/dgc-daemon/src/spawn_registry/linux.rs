@@ -140,11 +140,15 @@ fn stop_orphan_tree() -> io::Result<()> {
     ))
 }
 
+/// Returns whether cleanup must look again: a child was signalled, or a
+/// registered child (an aborted provider whose group kill is still landing)
+/// is alive and its detached descendants may yet be reparented here.
 fn stop_orphan(daemon: Pid, pid: Pid, refused: &mut HashSet<(Pid, u64)>) -> bool {
     let mut registered = children();
     if let Some(child) = registered.get(&pid) {
         if !original_gone(child) {
-            return false;
+            // Never signal or reap a registered child; its owner does.
+            return process_info(pid).is_ok_and(|info| !info.exited);
         }
         registered.remove(&pid);
     }
@@ -293,12 +297,13 @@ async fn socket_auth_shutdown_leaves_registered_children_to_their_owners() {
         .spawn(None)
         .expect("spawn owned child");
     let pid = owned.id().expect("owned pid") as Pid;
-    let targeted = stop_orphan(std::process::id() as Pid, pid, &mut HashSet::new());
+    let pending = stop_orphan(std::process::id() as Pid, pid, &mut HashSet::new());
     drop(owned.take_stdin());
     let status = tokio::time::timeout(Duration::from_secs(5), owned.wait())
         .await
         .expect("owned child exit deadline")
         .expect("owner can reap");
-    assert!(!targeted);
+    // A live registered child keeps cleanup looking, but is never signalled.
+    assert!(pending);
     assert!(status.success());
 }
