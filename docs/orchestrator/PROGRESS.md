@@ -18,7 +18,7 @@
 
 ## 現在の作業
 
-- 監督プロセスからの Unix ソケット認可を導入した。次は実 Codex の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude と実 Codex の MCP `create_agent` が `Agent(id)` として認可されること、macOS CI のコンパイルとテストを確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
+- 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
 - 検証（Linux、Rust 1.99.0）: 修正前に新規 2 テストがそれぞれ誤受理で失敗。修正後は `bash scripts/verify.sh test rejects_invalid_model` が 3 件成功、`bash scripts/verify.sh rust` が fmt・Clippy・792 テスト成功、`bash scripts/verify.sh guidance` が成功。ローカル検証では実プロバイダと macOS は未実行。
@@ -836,6 +836,11 @@
 - 2026-12-07 ソケット認可のレビュー対応（Linux、Rust 1.99.0）。
   - MCP の 7 ツール、MCP 無効またはアーカイブ済みの呼び出し元の拒否、受理時刻フォールバック、停止時の孤児の終了と回収を確認した。停止時の回収を無効にした一時ビルドでは、同じ PID と開始時刻の孤児が生存して統合テストが失敗した。
   - `bash scripts/verify.sh test socket_auth` は 17 件、`cargo fmt --all` と `bash scripts/verify.sh rust` は整形・Clippy・863 件が成功。`bash scripts/verify.sh guidance` の文書・ログ検査と Python テスト 40 件、`git diff --check` も成功。実プロバイダーと macOS の検証は次の作業に残した。
+- 2026-12-07 ソケット認可の実プロバイダ確認（Linux 7.3.8、`d4dec4c` のデバッグビルド、PASS）。Codex CLI 0.174.0（`gpt-6-luna`）と Claude Code 2.1.337（`haiku`、dgc の表示は untested）。使い捨て Git リポジトリと一時 `DGC_STATE_ROOT`、デーモン環境の `CLAUDE*` 0 件。自動承認モードは使っていない。
+  - Codex `workspace-write`（承認要求なしで実行）: エージェントが実行した `dgc permit allow <実在しない ID>` は `daemon error -32011: not allowed from a supervised agent's process`、終了コード 1。同じコマンド内の `dgc --json permit ls` は成功した。
+  - Codex `workspace-write --mcp`: MCP の `create_agent` と `wait_agent` は Codex が承認を求め、要約を確認してユーザー接続から許可した。子は `parent_id` が親、`workspace-write`、自動承認なしで作成され、`last_answer` は `ok`。
+  - Claude `manual --mcp`: `mcp__dgc__create_agent` と `mcp__dgc__wait_agent` を許可し、子は `parent_id` が親、自動承認なしで作成され `ok` と応答した。
+  - デーモン停止後に dgc 由来のプロセスは残らず、一時ディレクトリを削除した。macOS の検証は CI に残る。
 
 - 2026-12-02 Part 2 実プロバイダ受け入れ（Linux、Rust 1.99.0）。Claude Code 2.1.334 と Codex CLI 0.173.0 の両方を `tested` と表示。送信は Claude 21、Codex 26 件（再試行・中断・親子・不正モデル拒否を含む）。Codex は `model/list` で確認した `gpt-6-luna`、`low`。使い捨て Git リポジトリ 3 件、専用状態と設定、子環境の `CLAUDE*` 0 件。
 
