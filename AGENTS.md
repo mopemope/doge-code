@@ -65,10 +65,11 @@ Do not weaken these.
 - The trust boundary is the peer UID. On Linux and macOS, the server
   classifies process ancestry before the handshake. Unverified peers are
   Restricted and macOS is best effort. Supervised processes have read-only
-  access, with scoped child-agent RPCs for identified, unarchived MCP-enabled
+  access, with scoped child-agent RPCs for identified, live MCP-enabled
   callers. The server enforces the scope from stored parent IDs.
 - All child processes in dgc-daemon go through `spawn_registry`. Linux's
-  dedicated daemon reaps only unregistered children.
+  dedicated daemon reaps only unregistered children; graceful shutdown aborts
+  stuck actors, then kills adopted orphans (never inherited children).
 - dgc never reads, stores or forwards provider credentials. Providers inherit
   the daemon's environment (an on-demand daemon inherits the environment of the
   command that started it); client environments are never sent over the socket.

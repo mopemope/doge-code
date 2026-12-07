@@ -227,7 +227,7 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
         agent
     };
     let root = put(None, AgentState::Archived);
-    let caller = put(Some(&root), AgentState::Stopped);
+    let caller = put(Some(&root), AgentState::Idle);
     let sibling = put(Some(&root), AgentState::Stopped);
     let other = put(None, AgentState::Stopped);
     let events = DaemonPaths::under(dir.path())
@@ -237,7 +237,7 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
         .join("events.jsonl");
     let child = put(Some(&caller), AgentState::Stopped);
     let grandchild = put(Some(&child), AgentState::Stopped);
-    let limit = put(Some(&grandchild), AgentState::Stopped);
+    let limit = put(Some(&grandchild), AgentState::Idle);
     let beyond_configured_depth = put(Some(&limit), AgentState::Stopped);
     let mut at_maximum = beyond_configured_depth.clone();
     for _ in 4..dgc_protocol::MAX_AGENT_DEPTH {
@@ -249,7 +249,12 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
         "workspace_id": workspace.id, "title":"synthetic", "provider":"codex",
         "initial_prompt":"synthetic", "parent_id":caller.id,
     });
-    for (mcp, state) in [(false, AgentState::Stopped), (true, AgentState::Archived)] {
+    for (mcp, state) in [
+        (false, AgentState::Idle),
+        (true, AgentState::Stopped),
+        (true, AgentState::Failed),
+        (true, AgentState::Archived),
+    ] {
         store
             .put_agent(&Agent {
                 mcp,
@@ -357,7 +362,7 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
     assert_eq!(err.code, INVALID_PARAMS);
     assert!(err.message.contains("child exceeds max_agent_depth"));
 
-    let near_limit = put(Some(&caller), AgentState::Stopped);
+    let near_limit = put(Some(&caller), AgentState::Idle);
     let (near_ctx, _) = ConnCtx::new(3, 2, ConnectionContext::Agent(near_limit.id.clone()));
     let mut params = base.clone();
     params["parent_id"] = json!(near_limit.id);

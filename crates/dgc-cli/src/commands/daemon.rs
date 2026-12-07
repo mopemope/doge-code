@@ -20,8 +20,9 @@ use super::stdout::write_line;
 use super::{CliResult, connect_or_spawn, resolve_paths};
 use crate::output;
 
-/// How long `stop` waits for the daemon to release the socket and the lock.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long `stop` waits for the daemon to release the socket and the lock:
+/// the daemon's whole bounded shutdown.
+const STOP_WAIT: Duration = dgc_daemon::server::SHUTDOWN_BOUND;
 const STOP_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Subcommand)]
@@ -88,11 +89,14 @@ async fn run_foreground(paths: &DaemonPaths) -> CliResult<ExitCode> {
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
+    // Closing the terminal of a foreground daemon also runs the cleanup.
+    let mut sighup = signal(SignalKind::hangup())?;
     let trigger = shutdown.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = sigterm.recv() => {}
             _ = sigint.recv() => {}
+            _ = sighup.recv() => {}
         }
         trigger.send_replace(true);
     });
@@ -146,7 +150,7 @@ async fn stop(paths: &DaemonPaths) -> CliResult<ExitCode> {
     let deadline = Instant::now() + STOP_WAIT;
     while !(socket_gone(&paths.socket) && lock_free(&paths.state_dir)) {
         if Instant::now() >= deadline {
-            return Err("daemon did not stop within 5 s".into());
+            return Err(format!("daemon did not stop within {} s", STOP_WAIT.as_secs()).into());
         }
         tokio::time::sleep(STOP_POLL).await;
     }

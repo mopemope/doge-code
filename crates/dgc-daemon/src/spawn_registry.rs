@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::process::{ExitStatus, Output};
+use std::time::Duration;
 
 use dgc_protocol::ids::AgentId;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
@@ -181,6 +182,9 @@ fn unregister(key: Option<RegistrationKey>) {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+
+/// Upper bound for stopping adopted orphans at shutdown (Linux).
+pub(crate) const ORPHAN_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {

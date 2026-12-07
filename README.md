@@ -55,7 +55,8 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 ### Upgrading
 
-After installing a new `dgc`, run `dgc daemon stop`. The next command starts
+After installing a new `dgc`, run `dgc daemon stop` (it waits up to about 18 s
+for the daemon's bounded shutdown). The next command starts
 the new daemon. If a daemon with an incompatible protocol is still running,
 `dgc` reports that it is from another version and shows the stop command.
 
@@ -301,7 +302,7 @@ Codex waits for the server to initialize and the agent fails at startup if
 it cannot connect. In modes with user approval, dgc also sets
 `mcp_servers.dgc.default_tools_approval_mode="prompt"` so Codex asks before
 each dgc MCP tool call. Both settings are passed as launch arguments.
-An unarchived MCP-enabled agent can also make its scoped agent calls directly
+A live MCP-enabled agent (not stopped, failed or archived) can also make its scoped agent calls directly
 over the Unix socket, without the provider's per-tool approval prompt. The
 daemon still checks parentage, workspace, depth and eligibility for
 auto-approve mode.
@@ -800,10 +801,15 @@ Root agents have depth 0.
   Unix platforms use only the UID check. For untrusted content, choose
   Codex `--mode untrusted` or `--mode read-only` on every platform.
 - Linux startup requires the kernel to allow subreaper registration and
-  `/proc/self` to resolve to the daemon's PID. Graceful shutdown kills and reaps
-  adopted descendants within a bounded cleanup period. After SIGKILL, OOM or a
-  crash, surviving descendants may be reparented outside the daemon and
-  classified as user connections by the next daemon.
+  `/proc/self` to resolve to the daemon's PID. A graceful shutdown (`dgc daemon
+  stop`, or SIGTERM, SIGINT or SIGHUP to `dgc daemon run`) kills and reaps
+  adopted descendants within a bounded cleanup period. A provider that does not
+  answer the shutdown is killed first, so its detached descendants are adopted
+  and stopped too. Processes that were already children of `dgc daemon run`
+  when it started are left alone. Descendants whose credentials changed (for
+  example through `sudo`) cannot be killed and are only logged. After SIGKILL,
+  OOM or a crash, surviving descendants may be reparented outside the daemon
+  and classified as user connections by the next daemon.
 - Unverified peers get read-only access. This includes an ancestor hidden by
   `hidepid`, an ancestry walk over 64 hops, a PID namespace mismatch, or an
   unavailable pidfd when the accept-time fallback cannot verify the peer.

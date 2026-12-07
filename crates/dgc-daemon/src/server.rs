@@ -65,6 +65,18 @@ pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long daemon shutdown gives live agent sessions to end.
 pub const AGENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// Upper bound of a graceful shutdown after the stop request: flushing
+/// connections, stopping scripts and agents, aborting stuck actors and
+/// stopping adopted orphans, plus a second of slack. `dgc daemon stop`
+/// waits this long.
+pub const SHUTDOWN_BOUND: Duration = FLUSH_TIMEOUT
+    .saturating_add(crate::script::STOP_GRACE)
+    .saturating_add(AGENT_SHUTDOWN_GRACE)
+    .saturating_add(crate::agent::SHUTDOWN_MARGIN)
+    .saturating_add(crate::agent::ACTOR_ABORT_WAIT)
+    .saturating_add(crate::spawn_registry::ORPHAN_STOP_TIMEOUT)
+    .saturating_add(Duration::from_secs(1));
+
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
     #[error(transparent)]

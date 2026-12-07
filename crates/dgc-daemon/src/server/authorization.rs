@@ -58,9 +58,17 @@ impl ConnectionContext {
             let agent = agents
                 .get(caller)
                 .ok()
-                .filter(|agent| agent.mcp && agent.state != AgentState::Archived)
+                .filter(|agent| {
+                    // A connection keeps its classification after the
+                    // caller's provider exits; a stopped caller has no rights.
+                    agent.mcp
+                        && !matches!(
+                            agent.state,
+                            AgentState::Archived | AgentState::Stopped | AgentState::Failed
+                        )
+                })
                 .ok_or_else(|| {
-                    forbidden("scoped agent operations require an unarchived MCP-enabled caller")
+                    forbidden("scoped agent operations require a live MCP-enabled caller")
                 })?;
             match method {
                 RpcMethod::AgentCreate => {

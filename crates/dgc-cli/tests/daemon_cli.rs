@@ -336,6 +336,15 @@ fn run_detach_returns_with_daemon_up() {
 
 #[test]
 fn foreground_run_stops_on_sigterm() {
+    assert_foreground_shutdown(libc::SIGTERM);
+}
+
+#[test]
+fn socket_auth_foreground_run_stops_on_sighup() {
+    assert_foreground_shutdown(libc::SIGHUP);
+}
+
+fn assert_foreground_shutdown(signal: libc::c_int) {
     let env = TestEnv::new();
     let mut child = env
         .command(&["daemon", "run"])
@@ -349,7 +358,7 @@ fn foreground_run_stops_on_sigterm() {
     }
     let pid = i32::try_from(child.id()).expect("pid fits");
     // SAFETY: plain kill(2) on our own child.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     let status = child.wait().expect("child exits");
     assert!(status.success(), "{status:?}");
     assert!(socket_gone(&env.paths.socket));
