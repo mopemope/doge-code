@@ -33,7 +33,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use dgc_protocol::chunk_text;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, PermissionId, WorkspaceId};
 use dgc_protocol::methods::{
@@ -45,6 +44,7 @@ use dgc_protocol::model::{
     Workspace, WorkspaceState,
 };
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE, NOT_FOUND};
+use dgc_protocol::{MAX_AGENT_DEPTH, chunk_text};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, RwLockWriteGuard, broadcast, mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
@@ -1174,7 +1174,7 @@ impl AgentManager {
             return false;
         }
         let mut current = target.clone();
-        for _ in 0..self.max_agent_depth {
+        for _ in 0..MAX_AGENT_DEPTH {
             let Some(parent) = self.load(&current).ok().and_then(|agent| agent.parent_id) else {
                 return false;
             };

@@ -187,6 +187,98 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    fn unmanaged_spawn(source: &str) -> Option<&'static str> {
+        let code: String = source.split_whitespace().collect();
+        // This is the one raw syscall used by the daemon. Reject other raw
+        // syscall forms, including literal syscall numbers.
+        let code = code.replace("libc::syscall(libc::SYS_pidfd_send_signal,", "");
+        let raw_operations = [
+            "process::Command",
+            "process::*",
+            "libc::fork",
+            "libc::vfork",
+            "libc::clone",
+            "libc::posix_spawn",
+            "libc::syscall",
+            "SYS_fork",
+            "SYS_vfork",
+            "SYS_clone",
+            ".spawn()",
+            ".output()",
+            ".status()",
+        ];
+        if let Some(operation) = raw_operations
+            .into_iter()
+            .find(|operation| code.contains(operation))
+        {
+            return Some(operation);
+        }
+        for statement in code.split(';') {
+            if statement.contains("processas") || statement.contains("libcas") {
+                return Some("aliased native process module");
+            }
+            if statement.contains("process::{")
+                && statement
+                    .split(['{', ',', '}'])
+                    .any(|name| name == "*" || name == "Command" || name.starts_with("Commandas"))
+            {
+                return Some("unmanaged process command import");
+            }
+            if statement.contains("libc::*")
+                || statement.contains("libc::{")
+                    && statement.split(['{', ',', '}']).any(|name| {
+                        name == "*"
+                            || [
+                                "fork",
+                                "vfork",
+                                "clone",
+                                "clone3",
+                                "posix_spawn",
+                                "posix_spawnp",
+                                "syscall",
+                            ]
+                            .iter()
+                            .any(|operation| {
+                                name == *operation
+                                    || name
+                                        .strip_prefix(operation)
+                                        .is_some_and(|suffix| suffix.starts_with("as"))
+                            })
+                    })
+            {
+                return Some("unmanaged libc process import");
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn socket_auth_spawn_guard_checks_aliases_and_native_spawns() {
+        for source in [
+            "use std::process as run; use run::Command;",
+            "use std::{process::{Command as Raw}};",
+            "use tokio::process::{Child, Command as Raw};",
+            "use libc::{clone as call};",
+            "use libc::syscall as call;",
+            "libc::syscall(libc::SYS_clone3, args, size);",
+            "libc::syscall(number, args);",
+            "libc::fork();",
+            "libc::clone(callback, stack, flags, arg);",
+        ] {
+            assert!(unmanaged_spawn(source).is_some(), "{source}");
+        }
+        assert_eq!(
+            unmanaged_spawn("libc::syscall(libc::SYS_pidfd_send_signal, fd, 0, info, 0);"),
+            None
+        );
+        assert_eq!(
+            unmanaged_spawn(
+                "use crate::spawn_registry::Command; Command::new(program).spawn(None);"
+            ),
+            None
+        );
+    }
+
     #[test]
     fn socket_auth_daemon_uses_managed_spawn_only() {
         fn check(path: &Path) {
@@ -204,26 +296,8 @@ mod tests {
                     continue;
                 }
                 let code = fs::read_to_string(&path).expect("source file");
-                let code: String = code.split_whitespace().collect();
-                for raw in [
-                    "process::Command",
-                    "libc::fork(",
-                    "libc::vfork(",
-                    "libc::posix_spawn",
-                    ".spawn()",
-                    ".output()",
-                    ".status()",
-                ] {
-                    assert!(!code.contains(raw), "{} uses {raw}", path.display());
-                }
-                for imports in code.split(';').filter(|line| line.contains("process::{")) {
-                    assert!(
-                        !imports
-                            .split(['{', ',', '}'])
-                            .any(|name| name == "Command" || name.starts_with("Commandas")),
-                        "{} imports an unmanaged process command",
-                        path.display(),
-                    );
+                if let Some(operation) = unmanaged_spawn(&code) {
+                    panic!("{} uses {operation}", path.display());
                 }
             }
         }

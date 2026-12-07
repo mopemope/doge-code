@@ -1,7 +1,7 @@
 use std::fs::{self, ReadDir};
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::peer::Pid;
 use crate::peer::linux::{process_info, registered_info};
@@ -11,6 +11,9 @@ use super::{Registration, children};
 const SCAN_BATCH: usize = 256;
 const CLEANUP_BATCH: usize = 64;
 const SCAN_INTERVAL: Duration = Duration::from_millis(100);
+const STOP_PASSES: usize = 128;
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_POLL: Duration = Duration::from_millis(10);
 
 /// Only the designated daemon process calls this. Test hosts and other
 /// library callers may have children the daemon registry does not own.
@@ -56,6 +59,80 @@ pub(crate) async fn reap_orphans() {
         scanner = next;
         tokio::time::sleep(SCAN_INTERVAL).await;
     }
+}
+
+/// Called after managed sessions have stopped, while the instance lock is held.
+pub(crate) async fn stop_orphans() -> io::Result<()> {
+    tokio::task::spawn_blocking(stop_orphan_tree).await?
+}
+
+fn stop_orphan_tree() -> io::Result<()> {
+    let daemon = std::process::id() as Pid;
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    let mut empty_pass = false;
+    for _ in 0..STOP_PASSES {
+        let mut found = false;
+        for entry in fs::read_dir("/proc")? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "orphan cleanup deadline",
+                ));
+            }
+            let pid = entry
+                .ok()
+                .and_then(|entry| entry.file_name().to_str()?.parse::<Pid>().ok());
+            if let Some(pid) = pid.filter(|&pid| pid > 0)
+                && process_info(pid).is_ok_and(|info| info.parent == daemon)
+            {
+                found |= stop_orphan(daemon, pid);
+            }
+        }
+        if !found && empty_pass {
+            return Ok(());
+        }
+        empty_pass = !found;
+        // Reparenting can expose another generation after a kill.
+        std::thread::sleep(STOP_POLL);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "orphan cleanup pass limit",
+    ))
+}
+
+fn stop_orphan(daemon: Pid, pid: Pid) -> bool {
+    let mut registered = children();
+    if let Some(child) = registered.get(&pid) {
+        if !original_gone(child) {
+            return false;
+        }
+        registered.remove(&pid);
+    }
+    // Recheck under the spawn/reap lock. An unowned direct child keeps its
+    // PID until reaped, even if it exits while the signals are being sent.
+    let Ok(info) = process_info(pid) else {
+        return false;
+    };
+    if info.parent != daemon {
+        return false;
+    }
+    // SAFETY: this is a verified direct child. Only signal its group if it
+    // leads its own session, so an inherited group cannot affect other
+    // processes. Never signal a group containing a registered child.
+    unsafe {
+        if libc::getsid(pid) == pid
+            && libc::getpgid(pid) == pid
+            && registered.keys().all(|&child| libc::getpgid(child) != pid)
+        {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+        if !info.exited {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
+    }
+    true
 }
 
 impl Scanner {
@@ -152,4 +229,30 @@ async fn socket_auth_reaper_preserves_owned_exit_status() {
     reap_one(pid);
     assert_eq!(owned.wait().await.expect("owner can reap").code(), Some(23));
     assert!(!children().contains_key(&pid));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn socket_auth_shutdown_leaves_registered_children_to_their_owners() {
+    use super::Command;
+    use std::process::Stdio;
+
+    let mut owned = Command::new("/bin/cat")
+        .configure(|command| {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .kill_on_drop(true);
+        })
+        .spawn(None)
+        .expect("spawn owned child");
+    let pid = owned.id().expect("owned pid") as Pid;
+    let targeted = stop_orphan(std::process::id() as Pid, pid);
+    drop(owned.take_stdin());
+    let status = tokio::time::timeout(Duration::from_secs(5), owned.wait())
+        .await
+        .expect("owned child exit deadline")
+        .expect("owner can reap");
+    assert!(!targeted);
+    assert!(status.success());
 }

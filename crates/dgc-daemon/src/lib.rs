@@ -32,11 +32,13 @@ pub async fn run_daemon_process(
     #[cfg(target_os = "linux")]
     {
         spawn_registry::linux::enable_subreaper()?;
-        let reaper = tokio::spawn(spawn_registry::linux::reap_orphans());
-        let result = run_daemon(paths, config, shutdown).await;
-        reaper.abort();
-        let _ = reaper.await;
-        result
+        let mut reaper = tokio::task::JoinSet::new();
+        reaper.spawn(spawn_registry::linux::reap_orphans());
+        server::run_daemon_with_cleanup(paths, config, shutdown, async {
+            reaper.shutdown().await;
+            spawn_registry::linux::stop_orphans().await
+        })
+        .await
     }
     #[cfg(not(target_os = "linux"))]
     run_daemon(paths, config, shutdown).await

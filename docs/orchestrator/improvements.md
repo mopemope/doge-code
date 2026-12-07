@@ -5,11 +5,12 @@
 ## 高
 1. エージェントのレコードを削除する経路が無い（`store.rs:201` `remove_agent` は本番未使用、確認済み）。`agent.list`（`handlers.rs:230-238`）は全件を 1 行で返し、送信側のサイズ検査なし、クライアントは `MAX_MESSAGE_BYTES`（1 MiB）超を拒否。NewAgent スケジュールは実行ごとにエージェントを作る。MCP `list_agents` は `include_archived: true` で全件取得（`mcp/tools.rs:336-343`）。→ 数週間で `dgc ls`・TUI・MCP が恒久的に失敗。events.jsonl（最大 2×32 MiB）も残り続ける。方針: list のフィルタ・ページング、送信側サイズ検査、`agent purge`/保持方針、タイトル長上限。
 2. **対応済み。** Codex の `workspace-write` から AF_UNIX でデーモンに接続できることを確認した。監督下の接続はサーバーで読み取りと許可された子孫操作に制限し、Linux では孤児も subreaper で引き取る。観測・判断・検証は [PROGRESS](PROGRESS.md#監督プロセスからのソケット認可) を参照。
-3. デーモン異常終了（SIGKILL/OOM/SIGHUP）でプロバイダ・スクリプトが孤児化（`process.rs:83-84` PDEATHSIG なし、PGID 未記録、`commands/daemon.rs:89-97` は TERM/INT のみ）。resume で二重起動、dev server がポートを保持。方針: SIGHUP を shutdown 扱い、Linux で PDEATHSIG、PGID+開始時刻を記録して起動時に回収。
+3. <a id="daemon-abnormal-exit"></a> デーモンの異常終了（SIGKILL、OOM、クラッシュ）でプロバイダーやスクリプトが生存すると、再開時の二重起動や、次のデーモンでのユーザー扱いにつながる。Linux の正常停止では孤児を回収する。異常終了に備えてデーモンごとの cgroup または systemd scope にプロセスを収容し、`cgroup.kill` を使った終了と起動時の残存回収を検討する。[決定事項](PROGRESS.md#決定事項) [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 4. 権限待ち・完了の通知なし（`render.rs:427-450` は件数表示のみ）。方針: TUI のベル/OSC 9/777、明示設定時のみの `notify_command`（ID と種別だけ渡す）。
 5. 前方ページ読み出しが毎回ログ全体を JSON 解析し、std Mutex を保持（`events_log.rs:143-150,312-335`、`agent.rs:1223-1232`、`handlers.rs:268-281` は spawn_blocking なし）。`dgc logs` は O(n²)。方針: `since_seq >= last_seq` で即空、rotated の最終 seq で読み飛ばし、seq だけの軽量解析、spawn_blocking。
 
 ## 中
+- ソケット認可の残存リスクは、監督外のプロセスを経由した接続、macOS での孤児の離脱、古い Linux の PID 再利用競合、他の Unix での UID のみの照合、異常終了後の生存プロセス。MCP 有効のエージェントが、親より緩い非自動承認モードの子（例として Codex の `untrusted` から `workspace-write`）を作成できる挙動も従来からある。[異常終了の対策（高 3）](#daemon-abnormal-exit) [README の適用範囲](../../README.md#security-properties-and-limits)
 - ID の完全一致のみ（`ids.rs`）。末尾/一意部分一致、cwd からのワークスペース推定、project 名指定。
 - `resume --all`、stopped への send に案内（`agent.rs:1067-1083`）。
 - `workspace diff` と TUI の diff ビュー。archive の安全確認で「HEAD/統合先から到達可能」を許可（マージ済みでも `--force` が要る問題）。既存ブランチ/PR からの worktree 作成。

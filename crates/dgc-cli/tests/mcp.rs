@@ -1204,10 +1204,10 @@ fn mcp_skips_completed_turn_with_error_before_tail_page() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const UNREGISTERED_METHOD: &str = "test.unregistered";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn with_socket_auth_runtime<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1217,8 +1217,8 @@ fn with_socket_auth_runtime<T>(future: impl std::future::Future<Output = T>) -> 
         .expect("socket authorization RPC deadline")
 }
 
-#[cfg(target_os = "linux")]
-async fn assert_agent_context(paths: &DaemonPaths) {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn assert_supervised_context(paths: &DaemonPaths, create_denial: &str) {
     use dgc_client::ClientError;
     use dgc_protocol::ids::{PermissionId, WorkspaceId};
     use dgc_protocol::methods::*;
@@ -1264,9 +1264,12 @@ async fn assert_agent_context(paths: &DaemonPaths) {
             panic!("{method} returned {error:?}");
         };
         assert_eq!(error.code, FORBIDDEN, "{method}: {error:?}");
-        if method != AGENT_CREATE {
-            assert_eq!(error.message, DENIAL, "{method}");
-        }
+        let expected = if method == AGENT_CREATE {
+            create_denial
+        } else {
+            DENIAL
+        };
+        assert_eq!(error.message, expected, "{method}");
     }
 
     let after: DaemonStatus = client
@@ -1276,7 +1279,16 @@ async fn assert_agent_context(paths: &DaemonPaths) {
     assert_eq!(after.pid, status.pid);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fixture_enabled(marker: &str) -> bool {
+    let enabled = std::env::var_os(marker).as_deref() == Some(std::ffi::OsStr::new("1"));
+    if !enabled {
+        eprintln!("skipping fixture: {marker} is set by its parent test");
+    }
+    enabled
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_managed_fixture(name: &str, test: impl FnOnce(&DaemonPaths) -> Value) {
     let root = PathBuf::from(std::env::var_os("DGC_STATE_ROOT").expect("test DGC_STATE_ROOT"));
     assert!(root.is_absolute());
@@ -1302,10 +1314,13 @@ fn run_managed_fixture(name: &str, test: impl FnOnce(&DaemonPaths) -> Value) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "launched by the managed fake Claude wrapper"]
 fn managed_mcp_provider_fixture() {
+    if !fixture_enabled("DGC_TEST_MANAGED_MCP") {
+        return;
+    }
     run_managed_fixture("managed-mcp.json", |paths| {
         let config: Value = serde_json::from_str(
             &std::env::var("DGC_TEST_MCP_CONFIG").expect("daemon's --mcp-config"),
@@ -1323,10 +1338,35 @@ fn managed_mcp_provider_fixture() {
         mcp.initialize_latest();
         let child = tool_json(&mcp.call("create_agent", json!({"prompt":"child"})));
         let id = &child["agent_id"];
-        let waited = tool_json(&mcp.call("wait_agent", json!({"agent_id":id, "timeout_secs":5})));
+        let waited = tool_json(&mcp.call("wait_agent", json!({"agent_id":id, "timeout_secs":10})));
         assert_eq!(waited["state"], "idle");
         assert_eq!(waited["timed_out"], false);
-        with_socket_auth_runtime(assert_agent_context(paths));
+        let get = |mcp: &mut Mcp| tool_json(&mcp.call("get_agent", json!({"agent_id":id})));
+        assert_eq!(get(&mut mcp)["last_answer"], "pong");
+        let listed = tool_json(&mcp.call("list_agents", json!({})));
+        assert_eq!(
+            listed,
+            json!({"agents":[{"agent_id":id, "state":"idle", "title":"child", "provider":"claude"}]})
+        );
+        assert_eq!(
+            tool_json(&mcp.call("send_agent", json!({"agent_id":id,"text":"next"}))),
+            json!({})
+        );
+        assert_eq!(get(&mut mcp)["state"], "running");
+        assert_eq!(
+            tool_json(&mcp.call("interrupt_agent", json!({"agent_id":id}))),
+            json!({})
+        );
+        assert_eq!(get(&mut mcp)["state"], "idle");
+        assert_eq!(
+            tool_json(&mcp.call("archive_agent", json!({"agent_id":id}))),
+            json!({})
+        );
+        assert_eq!(get(&mut mcp)["state"], "archived");
+        with_socket_auth_runtime(assert_supervised_context(
+            paths,
+            "agent creation requires the calling agent as parent and no profile",
+        ));
         id.clone()
     });
 }
@@ -1335,15 +1375,21 @@ fn managed_mcp_provider_fixture() {
 #[test]
 #[ignore = "launched by the daemon-adopted fake provider subprocess"]
 fn managed_orphan_status_fixture() {
+    if !fixture_enabled("DGC_TEST_MANAGED_ORPHAN") {
+        return;
+    }
     // SAFETY: both calls read the calling process's identity.
     assert_eq!(unsafe { libc::getsid(0) }, unsafe { libc::getpid() });
     run_managed_fixture("managed-orphan.json", |paths| {
-        with_socket_auth_runtime(assert_agent_context(paths));
+        with_socket_auth_runtime(assert_supervised_context(
+            paths,
+            "not allowed from a supervised agent's process",
+        ));
         Value::Null
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wait_for_fixture_file(path: &Path) -> String {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -1359,7 +1405,7 @@ fn wait_for_fixture_file(path: &Path) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn managed_fixture_result(daemon: &Daemon, name: &str) -> Value {
     let result: Value = serde_json::from_str(&wait_for_fixture_file(
         &daemon.env.paths.state_dir.join(name),
@@ -1369,8 +1415,8 @@ fn managed_fixture_result(daemon: &Daemon, name: &str) -> Value {
     result["result"].clone()
 }
 
-#[cfg(target_os = "linux")]
-fn managed_claude(env: &TestEnv, hook: &str) -> PathBuf {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn managed_claude(env: &TestEnv, child_scenario: Option<&Path>, hook: &str) -> PathBuf {
     fn quote(path: &Path) -> String {
         format!(
             "'{}'",
@@ -1383,6 +1429,7 @@ fn managed_claude(env: &TestEnv, hook: &str) -> PathBuf {
     let executable = quote(&std::env::current_exe().expect("test executable"));
     let fake = quote(&common::fake_provider());
     let scenario = quote(&scenario("claude_turn"));
+    let child_scenario = child_scenario.map_or_else(|| scenario.clone(), quote);
     write_script(
         &wrapper,
         &format!(
@@ -1390,26 +1437,47 @@ fn managed_claude(env: &TestEnv, hook: &str) -> PathBuf {
          if [ \"$1\" = --version ]; then echo '{CLAUDE_VERSION}'; exit 0; fi\n\
          fixture={executable}\n\
          state=\"$DGC_STATE_ROOT/state\"\n\
+         replay={scenario}\n\
+         child_replay={child_scenario}\n\
          {hook}\n\
-         DGC_FAKE_TIMEOUT_MS=60000 exec {fake} {scenario} \"$@\"\n"
+         DGC_FAKE_TIMEOUT_MS=60000 exec {fake} \"$replay\" \"$@\"\n"
         ),
         0o700,
     );
     wrapper
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn socket_auth_managed_mcp_can_create_and_wait_for_its_child() {
     let daemon = Daemon::with_claude(|env| {
+        // Synthetic: complete the first turn and hold the second for interrupt.
+        let child_scenario = fake_scenario(
+            env,
+            vec![
+                json!({"expect":{"type":"user"}}),
+                json!({"send":{"type":"system","subtype":"init","session_id":"managed-child"}}),
+                assistant_text("pong"),
+                json!({"send":{"type":"result","subtype":"success","is_error":false,"session_id":"managed-child"}}),
+                json!({"expect":{"type":"user"}}),
+                json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
+                json!({"capture":"interrupt","path":"/request_id"}),
+                json!({"send":{"type":"control_response","response":{"subtype":"success","request_id":"${interrupt}","response":{}}}}),
+                json!({"expect_eof":true}),
+            ],
+        );
         managed_claude(
             env,
+            Some(&child_scenario),
             r#"
+        regular_replay="$replay"
+        replay="$child_replay"
         previous=
         for argument do
             if [ "$previous" = --mcp-config ]; then
-                DGC_TEST_MCP_CONFIG="$argument" "$fixture" --ignored --exact managed_mcp_provider_fixture \
+                DGC_TEST_MANAGED_MCP=1 DGC_TEST_MCP_CONFIG="$argument" "$fixture" --ignored --exact managed_mcp_provider_fixture \
                     >"$state/managed-mcp.log" 2>&1
+                replay="$regular_replay"
                 break
             fi
             previous="$argument"
@@ -1430,12 +1498,13 @@ fn socket_auth_daemon_adopts_and_reaps_an_orphan() {
     let daemon = Daemon::with_claude(|env| {
         managed_claude(
             env,
+            None,
             r#"
         orphan=$(/bin/sh -c '
             (
                 read -r release <"$1/release-orphan" || exit
                 [ "$release" = release ] || exit
-                exec setsid "$2" --ignored --exact managed_orphan_status_fixture
+                DGC_TEST_MANAGED_ORPHAN=1 exec setsid "$2" --ignored --exact managed_orphan_status_fixture
             ) </dev/null >"$1/managed-orphan.log" 2>&1 &
             echo "$!"
         ' sh "$state" "$fixture")
@@ -1488,19 +1557,12 @@ fn socket_auth_daemon_adopts_and_reaps_an_orphan() {
             result => panic!("orphan was not reaped: {result:?}"),
         }
     }
-    let mut children = Vec::new();
-    for task in fs::read_dir(format!("/proc/{daemon_pid}/task")).expect("daemon tasks") {
-        let path = task.expect("daemon task").path().join("children");
-        match fs::read_to_string(path) {
-            Ok(pids) => children.extend(
-                pids.split_whitespace()
-                    .map(|pid| pid.parse::<u64>().expect("child PID")),
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("daemon task children: {error}"),
-        }
-    }
-    assert_eq!(children, [provider]);
+    let children = linux_children(i32::try_from(daemon_pid).expect("daemon PID"));
+    assert_eq!(
+        children,
+        [i32::try_from(provider).expect("provider PID")],
+        "children: {children:?}"
+    );
     managed_fixture_result(&daemon, "managed-orphan.json");
     with_socket_auth_runtime(async {
         let mut client = Client::connect(&daemon.env.paths)
@@ -1515,4 +1577,162 @@ fn socket_auth_daemon_adopts_and_reaps_an_orphan() {
         );
     });
     assert_success(&daemon.env.run(&["daemon", "stop"]));
+}
+
+#[cfg(target_os = "linux")]
+fn linux_children(parent: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut children = Vec::new();
+    for task in fs::read_dir(format!("/proc/{parent}/task")).expect("process tasks") {
+        let path = task.expect("process task").path().join("children");
+        match fs::read_to_string(path) {
+            Ok(pids) => children.extend(
+                pids.split_whitespace()
+                    .map(|pid| pid.parse::<libc::pid_t>().expect("child PID")),
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("task children: {error}"),
+        }
+    }
+    children
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct FixtureProcess {
+    parent: libc::pid_t,
+    session: libc::pid_t,
+    start: u64,
+    zombie: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn fixture_process(pid: libc::pid_t) -> Option<FixtureProcess> {
+    let stat = match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => panic!("process {pid}: {error}"),
+    };
+    let end = stat
+        .iter()
+        .rposition(|&byte| byte == b')')
+        .expect("stat name");
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .expect("stat fields")
+        .split_whitespace();
+    let zombie = matches!(fields.next().expect("status"), "Z" | "X" | "x");
+    let parent = fields.next().expect("PPid").parse().expect("numeric PPid");
+    let session = fields
+        .nth(1)
+        .expect("session")
+        .parse()
+        .expect("numeric session");
+    let start = fields
+        .nth(15)
+        .expect("start time")
+        .parse()
+        .expect("numeric start time");
+    Some(FixtureProcess {
+        parent,
+        session,
+        start,
+        zombie,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_auth_daemon_shutdown_kills_a_live_orphan() {
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .env("DGC_TEST_ORPHAN_SHUTDOWN", "1")
+        .args(["--ignored", "--exact", "orphan_shutdown_test_fixture"])
+        .output()
+        .expect("run isolated shutdown test");
+    assert_success(&output);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "isolates the cleanup subreaper from the rest of the test suite"]
+fn orphan_shutdown_test_fixture() {
+    if !fixture_enabled("DGC_TEST_ORPHAN_SHUTDOWN") {
+        return;
+    }
+    // SAFETY: this is a dedicated test process with no other test workloads.
+    assert_eq!(
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_CHILD_SUBREAPER,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        },
+        0
+    );
+    let result = std::panic::catch_unwind(|| {
+        let daemon = Daemon::with_claude(|env| {
+            managed_claude(
+                env,
+                None,
+                r#"
+            orphan=$(/bin/sh -c 'setsid /bin/sleep 60 </dev/null >/dev/null 2>&1 & echo "$!"')
+            printf '%s\n' "$orphan" >"$state/live-orphan.tmp"
+            mv "$state/live-orphan.tmp" "$state/live-orphan"
+        "#,
+            )
+        });
+        let daemon_pid = daemon.env.lock_pid().expect("daemon PID");
+        daemon.agent(None, false);
+        let orphan: libc::pid_t =
+            wait_for_fixture_file(&daemon.env.paths.state_dir.join("live-orphan"))
+                .trim()
+                .parse()
+                .expect("orphan PID");
+        let deadline = Instant::now() + WAIT;
+        let before = loop {
+            let info = fixture_process(orphan).expect("living orphan");
+            if info.parent == daemon_pid && info.session == orphan && !info.zombie {
+                break info;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture not adopted in its own session: {info:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_success(&daemon.env.run(&["daemon", "stop"]));
+        let after = fixture_process(orphan);
+        assert!(
+            !after
+                .as_ref()
+                .is_some_and(|info| info.start == before.start),
+            "orphan {orphan} survived graceful shutdown: {after:?}"
+        );
+    });
+
+    // TestEnv has already stopped its daemon. On a regression, this fixture
+    // adopts the survivor and can clean it up even while unwinding a failure.
+    let this_pid = std::process::id() as libc::pid_t;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let children = linux_children(this_pid);
+        if children.is_empty() {
+            break;
+        }
+        for pid in children {
+            if pid > 0 && fixture_process(pid).is_some_and(|info| info.parent == this_pid) {
+                // SAFETY: only our test's children, with no competing waiter.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "fixture cleanup deadline");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

@@ -217,7 +217,7 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
             provider_session_id: None,
             state,
             parent_id: parent.map(|a| a.id.clone()),
-            mcp: false,
+            mcp: true,
             depth: parent.map_or(0, |a| a.depth + 1),
             labels: Default::default(),
             created_at: String::new(),
@@ -238,8 +238,46 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
     let child = put(Some(&caller), AgentState::Stopped);
     let grandchild = put(Some(&child), AgentState::Stopped);
     let limit = put(Some(&grandchild), AgentState::Stopped);
-    let over_limit = put(Some(&limit), AgentState::Stopped);
+    let beyond_configured_depth = put(Some(&limit), AgentState::Stopped);
+    let mut at_maximum = beyond_configured_depth.clone();
+    for _ in 4..dgc_protocol::MAX_AGENT_DEPTH {
+        at_maximum = put(Some(&at_maximum), AgentState::Stopped);
+    }
+    let over_limit = put(Some(&at_maximum), AgentState::Stopped);
     let (ctx, _) = ConnCtx::new(1, 2, ConnectionContext::Agent(caller.id.clone()));
+    let base = json!({
+        "workspace_id": workspace.id, "title":"synthetic", "provider":"codex",
+        "initial_prompt":"synthetic", "parent_id":caller.id,
+    });
+    for (mcp, state) in [(false, AgentState::Stopped), (true, AgentState::Archived)] {
+        store
+            .put_agent(&Agent {
+                mcp,
+                state,
+                ..caller.clone()
+            })
+            .expect("update caller");
+        for (method, params) in [
+            (AGENT_SEND, json!({"agent_id":child.id, "text":"synthetic"})),
+            (AGENT_INTERRUPT, json!({"id":child.id})),
+            (AGENT_ARCHIVE, json!({"id":child.id})),
+            (AGENT_CREATE, base.clone()),
+        ] {
+            let error = dispatcher
+                .call(&ctx, method, params)
+                .await
+                .expect_err(method);
+            assert_eq!(error.code, FORBIDDEN, "{method} {mcp} {state:?}");
+        }
+    }
+    store.put_agent(&caller).expect("restore test caller");
+    for method in [AGENT_CREATE, AGENT_SEND, AGENT_INTERRUPT, AGENT_ARCHIVE] {
+        let error = dispatcher
+            .call(&ctx, method, json!({}))
+            .await
+            .expect_err(method);
+        assert_eq!(error, RpcError::new(INVALID_PARAMS, "invalid agent params"));
+    }
     let result = dispatcher
         .call(&ctx, AGENT_EVENTS, json!({"agent_id":caller.id}))
         .await;
@@ -265,9 +303,12 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
         &other,
         &child,
         &grandchild,
+        &beyond_configured_depth,
+        &at_maximum,
         &over_limit,
     ] {
-        let descendant = target == &child || target == &grandchild;
+        let descendant =
+            [&child, &grandchild, &beyond_configured_depth, &at_maximum].contains(&target);
         for (method, params) in [
             (
                 AGENT_SEND,
@@ -289,10 +330,6 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
             }
         }
     }
-    let base = json!({
-        "workspace_id": workspace.id, "title":"synthetic", "provider":"codex",
-        "initial_prompt":"synthetic", "parent_id":caller.id,
-    });
     for (field, value) in [
         ("parent_id", Value::Null),
         ("parent_id", json!(sibling.id)),
@@ -354,14 +391,4 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
         .expect("child created");
     assert_eq!(created["parent_id"], base["parent_id"]);
     dispatcher.agents.shutdown_all(Duration::from_secs(1)).await;
-
-    let mut archived = caller;
-    archived.state = AgentState::Archived;
-    store.put_agent(&archived).expect("archive caller");
-    let err = dispatcher
-        .call(&ctx, AGENT_CREATE, base)
-        .await
-        .expect_err("archived caller");
-    assert_eq!(err.code, INVALID_PARAMS);
-    assert!(err.message.contains("parent agent is archived"), "{err:?}");
 }

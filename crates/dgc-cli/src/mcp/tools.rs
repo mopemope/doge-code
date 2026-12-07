@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use dgc_client::{Client, ClientError};
 use dgc_daemon::paths::{DaemonPaths, PathsError};
+use dgc_protocol::MAX_AGENT_DEPTH;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
@@ -13,7 +14,9 @@ use dgc_protocol::methods::{
     AgentSendParams, MAX_EVENTS_LIMIT, NOTIFY_EVENT, NOTIFY_LAGGED, SubscribeParams,
 };
 use dgc_protocol::model::{Agent, AgentState, ProviderKind, SendBehavior};
-use dgc_protocol::rpc::{INVALID_PARAMS, NOT_FOUND, Notification, RpcError, VERSION_MISMATCH};
+use dgc_protocol::rpc::{
+    FORBIDDEN, INVALID_PARAMS, NOT_FOUND, Notification, RpcError, VERSION_MISMATCH,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -22,7 +25,6 @@ use super::rpc;
 use crate::commands;
 use crate::commands::agent::default_title;
 
-const MAX_AGENT_DEPTH: u32 = 8;
 const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_WAIT_SECS: u64 = 300;
 const MAX_ANSWER_BYTES: usize = 16 * 1024;
@@ -153,6 +155,19 @@ enum ToolError {
     Daemon(ClientError),
 }
 
+#[cfg(test)]
+#[test]
+fn socket_auth_mcp_reports_forbidden_without_echoing_daemon_details() {
+    let error = ClientError::Rpc(RpcError::new(
+        dgc_protocol::rpc::FORBIDDEN,
+        "synthetic detail",
+    ));
+    assert_eq!(
+        ToolError::from(error).body(),
+        json!({"kind":"forbidden", "message":"not allowed from a supervised agent's process"})
+    );
+}
+
 impl From<ClientError> for ToolError {
     fn from(error: ClientError) -> Self {
         Self::Daemon(error)
@@ -170,6 +185,12 @@ impl ToolError {
             }
             Self::DaemonPaths(_) => "daemon_paths",
             Self::DaemonTimeout | Self::Daemon(ClientError::HelloTimeout) => "daemon_timeout",
+            Self::Daemon(ClientError::Rpc(err)) if err.code == FORBIDDEN => {
+                return json!({
+                    "kind": "forbidden",
+                    "message": "not allowed from a supervised agent's process"
+                });
+            }
             Self::Daemon(ClientError::Rpc(err)) => {
                 return json!({"kind": "daemon_rpc", "code": err.code});
             }

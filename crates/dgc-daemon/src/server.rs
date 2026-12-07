@@ -326,6 +326,15 @@ pub async fn run_daemon(
     config: DaemonConfig,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), DaemonError> {
+    run_daemon_with_cleanup(paths, config, shutdown, std::future::ready(Ok(()))).await
+}
+
+pub(crate) async fn run_daemon_with_cleanup(
+    paths: DaemonPaths,
+    config: DaemonConfig,
+    shutdown: watch::Sender<bool>,
+    cleanup: impl Future<Output = io::Result<()>>,
+) -> Result<(), DaemonError> {
     config.validate()?;
     ensure_private_dir(&paths.state_dir)?;
     let _lock = InstanceLock::acquire(&paths.state_dir)?;
@@ -400,6 +409,8 @@ pub async fn run_daemon(
     drop(schedules.exclude_runs().await);
     scripts.shutdown_all(STOP_GRACE).await;
     agents.shutdown_all(AGENT_SHUTDOWN_GRACE).await;
+    // Retain the instance lock until the dedicated daemon finishes cleanup.
+    let cleanup_result = cleanup.await;
 
     match fs::remove_file(&paths.socket) {
         Ok(()) => {}
@@ -407,7 +418,7 @@ pub async fn run_daemon(
         Err(err) => tracing::warn!(%err, "could not remove the socket file"),
     }
     tracing::info!("daemon stopped");
-    Ok(())
+    cleanup_result.map_err(DaemonError::from)
 }
 
 /// An adapter for every provider that was found.
@@ -461,13 +472,10 @@ async fn accept_loop(
                     let Some(peer) = capture_peer(&stream, next_id) else {
                         continue;
                     };
-                    // Resolve one accepted peer at a time; the bounded walk
-                    // runs off the async executor before any handshake.
-                    let context = peer.context().await;
                     connections.spawn(serve_connection(
                         stream,
                         next_id,
-                        context,
+                        peer,
                         Arc::clone(&dispatcher),
                         shutdown.clone(),
                     ));
@@ -509,10 +517,13 @@ fn capture_peer(stream: &UnixStream, id: u64) -> Option<Peer> {
 async fn serve_connection(
     stream: UnixStream,
     id: u64,
-    context: ConnectionContext,
+    peer: Peer,
     dispatcher: Arc<DaemonDispatcher>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // Credentials and proof were captured at accept. A slow ancestry read in
+    // this connection cannot stall accepts or race its own handshake.
+    let context = peer.context().await;
     let (read_half, write_half) = stream.into_split();
     let (ctx, queue) = ConnCtx::new(id, OUTBOUND_CAPACITY, context);
     let writer = tokio::spawn(write_loop(write_half, queue));

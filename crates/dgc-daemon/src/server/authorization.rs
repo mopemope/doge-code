@@ -1,5 +1,6 @@
 use dgc_protocol::ids::{AgentId, WorkspaceId};
 use dgc_protocol::methods::{AgentIdParams, RpcMethod};
+use dgc_protocol::model::AgentState;
 use dgc_protocol::rpc::{FORBIDDEN, INVALID_PARAMS, RpcError};
 use serde::Deserialize;
 use serde_json::Value;
@@ -51,7 +52,16 @@ impl ConnectionContext {
         let Some(method) = method.filter(|method| self.permits(*method)) else {
             return Err(forbidden("not allowed from a supervised agent's process"));
         };
-        if let Self::Agent(caller) = self {
+        if let Self::Agent(caller) = self
+            && matches!(Access::from(method), Access::Descendant)
+        {
+            let agent = agents
+                .get(caller)
+                .ok()
+                .filter(|agent| agent.mcp && agent.state != AgentState::Archived)
+                .ok_or_else(|| {
+                    forbidden("scoped agent operations require an unarchived MCP-enabled caller")
+                })?;
             match method {
                 RpcMethod::AgentCreate => {
                     let scope = CreateScope::deserialize(params).map_err(invalid_scope)?;
@@ -60,10 +70,7 @@ impl ConnectionContext {
                             "agent creation requires the calling agent as parent and no profile",
                         ));
                     }
-                    if !agents
-                        .get(caller)
-                        .is_ok_and(|agent| agent.workspace_id == scope.workspace_id)
-                    {
+                    if agent.workspace_id != scope.workspace_id {
                         return Err(forbidden(
                             "agent creation requires the calling agent's workspace",
                         ));

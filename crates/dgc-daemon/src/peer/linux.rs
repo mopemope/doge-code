@@ -39,35 +39,37 @@ impl Peer {
             return ConnectionContext::User;
         }
         tokio::task::spawn_blocking(move || {
-            // Procfs and the socket credentials must express PIDs in the
-            // same namespace.
-            if fs::read_link("/proc/self")
+            let proc_pid = fs::read_link("/proc/self")
                 .ok()
-                .and_then(|path| path.to_str()?.parse::<Pid>().ok())
-                != Some(daemon)
-            {
-                return ConnectionContext::Restricted;
-            }
-            match self.proof {
-                PeerProof::PidFd(fd) => {
-                    classify(self.pid, daemon, None, process_info, provider_for, || {
-                        pidfd_alive(&fd)
-                    })
-                }
-                // The procfs snapshots must both identify a live peer.
-                PeerProof::AcceptTime(cutoff) => classify(
-                    self.pid,
-                    daemon,
-                    Some(cutoff),
-                    process_info,
-                    provider_for,
-                    || true,
-                ),
-                PeerProof::Unavailable => ConnectionContext::Restricted,
-            }
+                .and_then(|path| path.to_str()?.parse().ok());
+            self.context_in_proc_namespace(daemon, proc_pid)
         })
         .await
         .unwrap_or(ConnectionContext::Restricted)
+    }
+
+    fn context_in_proc_namespace(self, daemon: Pid, proc_pid: Option<Pid>) -> ConnectionContext {
+        // Procfs and the socket credentials must express PIDs in the same namespace.
+        if proc_pid != Some(daemon) {
+            return ConnectionContext::Restricted;
+        }
+        match self.proof {
+            PeerProof::PidFd(fd) => {
+                classify(self.pid, daemon, None, process_info, provider_for, || {
+                    pidfd_alive(&fd)
+                })
+            }
+            // The procfs snapshots must both identify a live peer.
+            PeerProof::AcceptTime(cutoff) => classify(
+                self.pid,
+                daemon,
+                Some(cutoff),
+                process_info,
+                provider_for,
+                || true,
+            ),
+            PeerProof::Unavailable => ConnectionContext::Restricted,
+        }
     }
 }
 
@@ -187,4 +189,54 @@ fn socket_auth_proc_stat_uses_last_parenthesis_and_start_ticks() {
             exited: false
         }
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn socket_auth_accept_clock_matches_live_proc_start_ticks() {
+    use std::process::Stdio;
+
+    use dgc_protocol::ids::AgentId;
+
+    use crate::spawn_registry::Command;
+
+    let daemon = std::process::id() as Pid;
+    let own_start = process_info(daemon).expect("test process").started;
+    assert!(own_start <= accept_ticks().expect("accept ticks"));
+
+    let agent = AgentId::generate();
+    let mut child = Command::new("/bin/cat")
+        .configure(|command| {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .kill_on_drop(true);
+        })
+        .spawn(Some(agent.clone()))
+        .expect("start managed child");
+    let accepted = accept_ticks().expect("accept ticks after spawn");
+    let pid = child.id().expect("managed PID") as Pid;
+    let child_start = process_info(pid).expect("live child").started;
+    let fallback = || Peer {
+        pid: Some(pid),
+        proof: PeerProof::AcceptTime(accepted),
+    };
+    let unavailable = Peer {
+        pid: Some(pid),
+        proof: PeerProof::Unavailable,
+    };
+    let actual = fallback().context().await;
+    let restricted = unavailable.context().await;
+    let wrong_namespace = fallback().context_in_proc_namespace(daemon, Some(0));
+
+    drop(child.take_stdin());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .expect("managed child exit deadline")
+        .expect("reap managed child");
+    assert!(status.success());
+    assert!(child_start <= accepted);
+    assert_eq!(actual, ConnectionContext::Agent(agent));
+    assert_eq!(restricted, ConnectionContext::Restricted);
+    assert_eq!(wrong_namespace, ConnectionContext::Restricted);
 }

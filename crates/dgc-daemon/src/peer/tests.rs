@@ -25,6 +25,9 @@ fn socket_auth_classifies_lineage() {
         (41, process(40, 8)),
         (50, process(DAEMON, 9)), // reparented child
         (60, process(61, 10)),    // missing ancestor
+        (70, process(0, 10)),     // namespace root
+        (80, process(81, 10)),    // impossible parent start time
+        (81, process(1, 11)),
     ]);
     let read = |pid| {
         table
@@ -35,6 +38,8 @@ fn socket_auth_classifies_lineage() {
     let provider = |pid, _| (pid == 30).then(|| agent.clone());
     for (pid, expected) in [
         (None, ConnectionContext::Restricted),
+        (Some(-1), ConnectionContext::Restricted),
+        (Some(0), ConnectionContext::Restricted),
         (Some(21), ConnectionContext::User),
         (Some(DAEMON), ConnectionContext::User),
         (Some(31), ConnectionContext::Agent(agent.clone())),
@@ -42,6 +47,8 @@ fn socket_auth_classifies_lineage() {
         (Some(41), ConnectionContext::Restricted),
         (Some(50), ConnectionContext::Restricted),
         (Some(60), ConnectionContext::Restricted),
+        (Some(70), ConnectionContext::User),
+        (Some(80), ConnectionContext::Restricted),
     ] {
         assert_eq!(
             classify(pid, DAEMON, None, read, provider, || true),

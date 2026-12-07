@@ -63,9 +63,11 @@ lock.
 - **Processes** (`process.rs`): each provider leads its own process group;
   terminate is SIGTERM then SIGKILL to the group, and dropping a child kills
   it. Stdout is read line by line with a size cap; only a stderr tail is kept
-  for error messages. `spawn_registry.rs` tracks native children and associates
-  provider PIDs with agents. On Linux, the dedicated daemon is a subreaper.
-  Its reaper waits for individual unowned children under the spawn lock.
+  for error messages. Every child process in dgc-daemon goes through
+  `spawn_registry`, which associates provider PIDs with agents. On Linux, the
+  dedicated daemon is a subreaper. It reaps unregistered children by PID under
+  the spawn lock and terminates the remaining orphan tree during graceful
+  shutdown, before releasing the instance lock.
 - **Handlers** (`handlers.rs`): parse params and map `WorkspaceError` /
   `AgentError` to RPC errors.
 
@@ -79,13 +81,15 @@ notifications do not. Methods are listed in `dgc-protocol/src/methods.rs`
 (`project.*`, `workspace.*`, `agent.*`, `permission.*`, `subscribe` /
 `unsubscribe`, `daemon.status` / `daemon.shutdown`).
 
-After validating the UID, the accept loop classifies the peer once and saves
-`User`, `Agent(id)` or `Restricted` in `ConnCtx`. On Linux and macOS, the
-bounded ancestry walk runs in the blocking pool. The dispatcher checks a
-typed `RpcMethod` allowlist before handlers run. Known providers can create
-children in their own workspace without a launch profile, and send to,
-interrupt or archive strict descendants. Other supervised or unverified
-peers have read-only access. Denials return `FORBIDDEN` (`-32011`).
+The accept loop captures the peer credentials and timing information after
+validating the UID. Each connection task classifies its peer before the
+handshake and saves `User`, `Agent(id)` or `Restricted` in `ConnCtx`. On Linux
+and macOS, the bounded ancestry walk runs in the blocking pool. The dispatcher
+checks a typed `RpcMethod` allowlist before handlers run. An unarchived
+MCP-enabled caller can create a child with itself as parent, in its own
+workspace and without a launch profile. It can send to, interrupt or archive
+strict descendants. Other supervised or unverified peers have read-only
+access. Denials return `FORBIDDEN` (`-32011`).
 
 Subscriptions (`subscription.rs`) forward `event` notifications for one agent
 or all agents. A one-agent subscription can backfill from `since_seq` before

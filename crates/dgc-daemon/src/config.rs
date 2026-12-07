@@ -116,7 +116,7 @@ impl DaemonConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
-        if !(1..=8).contains(&self.max_agent_depth) {
+        if !(1..=dgc_protocol::MAX_AGENT_DEPTH).contains(&self.max_agent_depth) {
             return Err(ConfigError::InvalidAgentDepth(self.max_agent_depth));
         }
         for (name, profile) in &self.profiles {
