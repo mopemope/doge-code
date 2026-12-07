@@ -62,8 +62,10 @@ Do not weaken these.
 - The daemon opens no network listener. Socket directory 0700, socket 0600,
   peer UID checked on every connection. State files 0600, never written
   through symlinks.
-- The trust boundary is the peer UID. Parent/child rules and MCP descendant
-  checks are safeguards within that UID.
+- The trust boundary is the peer UID. On Linux and macOS, the server also
+  classifies the peer's process ancestry at accept. Supervised processes have
+  read-only access and, for an identified provider, scoped child-agent RPCs.
+  The server enforces the scope from stored parent IDs.
 - dgc never reads, stores or forwards provider credentials. Providers inherit
   the daemon's environment (an on-demand daemon inherits the environment of the
   command that started it); client environments are never sent over the socket.
@@ -82,8 +84,9 @@ Do not weaken these.
   untracked work, no commits outside the base) unless `--force`; destructive
   git flags stay in the force-only path. Branches are deleted only when the
   worktree entry still checks out the recorded branch.
-- dgc never approves on the user's behalf. Requests the provider raises wait
-  for the user; only an interrupt or shutdown cancels them (answered deny or
+- dgc never approves on the user's behalf. On Linux and macOS, supervised
+  connections cannot respond to permissions. Requests the provider raises wait
+  for the user. Only an interrupt or shutdown cancels them (answered deny or
   cancel). What runs without a request is decided by the provider's mode and
   the user's provider settings (Codex `workspace-write` runs sandboxed commands,
   Claude applies the user's allow rules). Auto-approve modes are used only when

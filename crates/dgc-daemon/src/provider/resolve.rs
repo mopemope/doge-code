@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use dgc_protocol::methods::ProviderStatus;
 use dgc_protocol::model::ProviderKind;
-use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
 use crate::config::DaemonConfig;
+use crate::spawn_registry::Command;
 
 /// Claude Code version the adapter was recorded and tested against.
 pub const CLAUDE_TESTED_VERSION: &str = "2.1.334";
@@ -74,13 +74,20 @@ pub fn parse_version(output: &str) -> Option<String> {
 /// Run `program --version`; `None` when it fails, times out or prints no
 /// version.
 async fn probe_version(program: &Path) -> Option<String> {
-    let run = Command::new(program)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
+    let run = async {
+        Command::new(program)
+            .configure(|command| {
+                command
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+            })
+            .spawn(None)?
+            .wait_with_output()
+            .await
+    };
     match timeout(VERSION_TIMEOUT, run).await {
         Ok(Ok(output)) if output.status.success() => {
             let end = output.stdout.len().min(VERSION_OUTPUT_LIMIT);

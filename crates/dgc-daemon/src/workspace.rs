@@ -15,11 +15,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::spawn_registry::Command;
 use dgc_protocol::ids::{ProjectId, WorkspaceId};
 use dgc_protocol::methods::{WorkspaceArchiveResult, WorkspaceCreateParams};
 use dgc_protocol::model::{Isolation, Project, Workspace, WorkspaceState};
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE, NOT_FOUND, RpcError};
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
@@ -238,18 +238,18 @@ fn tail(text: &str, max: usize) -> &str {
 }
 
 pub(crate) fn local_command(program: &str, cwd: &Path) -> Command {
-    let mut command = Command::new(program);
-    // Ignore repository-selection variables inherited from the parent.
-    command
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    command
+    Command::new(program).configure(|command| {
+        // Ignore repository-selection variables inherited from the parent.
+        command
+            .current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+    })
 }
 
 /// Run `program` with a closed stdin and wait at most `limit`. On timeout the
@@ -261,10 +261,13 @@ async fn run_process(
     limit: Duration,
 ) -> Result<GitOutput, WorkspaceError> {
     let child = local_command(program, cwd)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .configure(|command| {
+            command
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        })
+        .spawn(None)
         .map_err(|err| {
             tracing::error!(%err, program, "cannot start process");
             WorkspaceError::internal(format!("cannot start {program}: {}", err.kind()))
@@ -1150,16 +1153,23 @@ mod tests {
     }
 
     /// Hermetic git for the tests below; panics on failure.
-    fn test_git(cwd: &Path, args: &[&str]) {
+    async fn test_git(cwd: &Path, args: &[&str]) {
         let ceiling = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
-        let output = std::process::Command::new("git")
-            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(cwd)
-            .env("GIT_CEILING_DIRECTORIES", ceiling)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
+        let output = local_command("git", cwd)
+            .configure(|command| {
+                command
+                    .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                    .args(["-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .env("GIT_CEILING_DIRECTORIES", ceiling)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            })
+            .spawn(None)
+            .expect("spawn test git")
+            .wait_with_output()
+            .await
             .expect("git starts");
         assert!(output.status.success(), "git {args:?} failed");
     }
@@ -1173,11 +1183,11 @@ mod tests {
         let root = fs::canonicalize(tmp.path()).expect("canon");
         let repo = root.join("repo");
         fs::create_dir(&repo).expect("mkdir");
-        test_git(&repo, &["init", "-q", "-b", "main"]);
-        test_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        test_git(&repo, &["init", "-q", "-b", "main"]).await;
+        test_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]).await;
         let path = root.join("wt");
-        test_git(&repo, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
-        test_git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        test_git(&repo, &["worktree", "add", "-q", "-b", "wt", "../wt"]).await;
+        test_git(&repo, &["config", "status.showUntrackedFiles", "no"]).await;
         fs::write(path.join("work.txt"), "x").expect("write");
 
         let project = Project {

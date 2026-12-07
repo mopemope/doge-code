@@ -49,7 +49,8 @@ lock.
   generation; `seq` is monotonic per agent and survives restarts. It holds
   prompts and agent output; besides it only the agent's `queue.json` (queued
   messages) and its record (title, by default the prompt's first line) contain
-  prompt text.
+  prompt text. History pages and subscription backfill read both generations
+  under the agent's log lock without opening an append handle or repairing files.
 - **Workspaces** (`workspace.rs`): projects, local and worktree workspaces.
   git runs as a bounded child with a sanitized environment. Removal of a
   worktree is gated by ownership, `is_managed_path`, and the archive safety
@@ -62,7 +63,9 @@ lock.
 - **Processes** (`process.rs`): each provider leads its own process group;
   terminate is SIGTERM then SIGKILL to the group, and dropping a child kills
   it. Stdout is read line by line with a size cap; only a stderr tail is kept
-  for error messages.
+  for error messages. `spawn_registry.rs` tracks native children and associates
+  provider PIDs with agents. On Linux, the dedicated daemon is a subreaper.
+  Its reaper waits for individual unowned children under the spawn lock.
 - **Handlers** (`handlers.rs`): parse params and map `WorkspaceError` /
   `AgentError` to RPC errors.
 
@@ -75,6 +78,14 @@ has one bounded outbound queue and a writer task; responses wait for room,
 notifications do not. Methods are listed in `dgc-protocol/src/methods.rs`
 (`project.*`, `workspace.*`, `agent.*`, `permission.*`, `subscribe` /
 `unsubscribe`, `daemon.status` / `daemon.shutdown`).
+
+After validating the UID, the accept loop classifies the peer once and saves
+`User`, `Agent(id)` or `Restricted` in `ConnCtx`. On Linux and macOS, the
+bounded ancestry walk runs in the blocking pool. The dispatcher checks a
+typed `RpcMethod` allowlist before handlers run. Known providers can create
+children in their own workspace without a launch profile, and send to,
+interrupt or archive strict descendants. Other supervised or unverified
+peers have read-only access. Denials return `FORBIDDEN` (`-32011`).
 
 Subscriptions (`subscription.rs`) forward `event` notifications for one agent
 or all agents. A one-agent subscription can backfill from `since_seq` before
@@ -151,11 +162,14 @@ The permission-safety rules the TUI must keep are listed in
 
 ## Security boundary
 
-The trust boundary is the user's UID (design §9). Inside it every connection is
-equal, including agents started by dgc. Outside it the daemon refuses: no
-network listener, a 0700 socket directory and 0600 socket, and a peer UID check
-on every connection. dgc never reads provider credentials; providers inherit the
-daemon's environment. `tracing` (and so `daemon.log`) carries ids and states only;
+The trust boundary is the user's UID (design §9). The daemon uses a 0700 socket
+directory and 0600 socket, checks the peer UID on every connection, and opens
+no network listener. Within that UID, the socket authorization layer restricts
+supervised processes on Linux and macOS. Eligibility depends on the peer
+process at accept, so relays outside the daemon's ancestry use their own
+identity. Other Unix platforms use the UID check. dgc never reads provider
+credentials. Providers inherit the daemon's environment. `tracing` (and so
+`daemon.log`) carries IDs and states only;
 prompt and agent text is stored only in each agent's 0600 state files
 (`events.jsonl`, `queue.json`, the agent record's title), and
 `scripts/check-sensitive-logging.py` guards every crate source directory. dgc never

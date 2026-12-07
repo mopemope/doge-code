@@ -307,8 +307,8 @@ impl ProviderAdapter for CodexAdapter {
                 args,
                 cwd: spec.cwd.clone(),
             };
-            let (process, io) =
-                ChildProcess::spawn(child).map_err(|e| ProviderError::Spawn(e.to_string()))?;
+            let (process, io) = ChildProcess::spawn_provider(child, spec.agent_id.clone())
+                .map_err(|e| ProviderError::Spawn(e.to_string()))?;
             debug!(agent_id = %spec.agent_id, "codex app-server started");
             // From here the session owns the process: an early return or a
             // cancelled future kills it.

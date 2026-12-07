@@ -13,6 +13,7 @@ pub const INTERNAL: i32 = -32603;
 pub const NOT_FOUND: i32 = -32004;
 pub const INVALID_STATE: i32 = -32009;
 pub const VERSION_MISMATCH: i32 = -32010;
+pub const FORBIDDEN: i32 = -32011;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -152,8 +153,8 @@ mod tests {
             [-32700, -32600, -32601, -32602, -32603]
         );
         assert_eq!(
-            [NOT_FOUND, INVALID_STATE, VERSION_MISMATCH],
-            [-32004, -32009, -32010]
+            [NOT_FOUND, INVALID_STATE, VERSION_MISMATCH, FORBIDDEN],
+            [-32004, -32009, -32010, -32011]
         );
     }
 }

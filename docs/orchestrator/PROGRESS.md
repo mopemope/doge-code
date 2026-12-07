@@ -18,6 +18,7 @@
 
 ## 現在の作業
 
+- 監督プロセスからの Unix ソケット認可を復元した。実装と検証は [監督プロセスからのソケット認可](#監督プロセスからのソケット認可) を参照。
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
 - 検証（Linux、Rust 1.99.0）: 修正前に新規 2 テストがそれぞれ誤受理で失敗。修正後は `bash scripts/verify.sh test rejects_invalid_model` が 3 件成功、`bash scripts/verify.sh rust` が fmt・Clippy・792 テスト成功、`bash scripts/verify.sh guidance` が成功。ローカル検証では実プロバイダと macOS は未実行。
@@ -150,6 +151,9 @@
 ## 決定事項
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-07（ソケット認可の復元）: 接続受理時のプロセス系譜と保存済みの親 ID で認可する。拒否は既存のエラー形式で `FORBIDDEN`（`-32011`）を返し、プロトコル版は 4。履歴取得と購読の補完は読み取り専用にし、信頼ディレクトリを準備する `script.list` はユーザー接続に限る。
+- 2026-12-07（プロセスの識別と回収）: Linux の専用デーモンだけを subreaper にし、生成・登録と回収をプロセス共通のロックで調整する。回収器は `/proc` を分割して調べ、管理する待機ハンドルがない孤児を PID 指定で回収する。Linux では `SO_PEERPIDFD` を優先し、利用できない場合は受理と同じ tick 以前に起動して再照合時にも生存するピアを分類する。後者では受理までの待ち時間と tick の丸めの間に PID が再利用されると誤認しうる。macOS は `LOCAL_PEERPID` と `proc_pidinfo` を使うベストエフォートの系譜確認で、他の Unix は UID で照合する。固定済みの `libc` と Tokio で実装した。[Linux の subreaper](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html) [proc_pid_stat(5)](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
 
 - 2026-12-02（wire 再記録のレビュー対応）: Claude の各 `user` に UUID v4 を付け、`still_queued` の一致する UUID を特定の旧入力が残っている証拠として扱う。入力 UUID の生成・照合に、既存のワークスペース依存 `uuid`（`v4` のみ）を dgc-daemon に追加した。空配列でも全体 20 秒以内かつ応答後最長 1 秒、旧結果を待つ。明示的な空配列で旧結果が来なければ、次の入力を送った後の最初の `system/init` を置換の開始と推定する。フィールド省略や非空配列からの UUID の欠落では、この推定を有効にしない。
 - 2026-12-02（Part 2 の記述訂正）: Claude 2.1.334 の UUID 付きの開始前中断で、`still_queued: []` の後に旧 `init` と `aborted_streaming` の結果を観測した。`system/init` の能力名 `interrupt_cancel_queued_v1` と `interrupt_requeue_taken_v1` も踏まえると、空配列はキュー内で取り消されて出力しない入力と、CLI がすでに取り出して中断結果を出す入力の両方に整合する。これは CLI の内部動作についての仮説。猶予後の旧 `init` を正確に区別する候補として、`--replay-user-messages` で同じ UUID が `system/init` より前に返り、単なる受領とターンの開始を見分けられるかを確認する。2.1.334 の中断での順序は未検証。[Claude Agent SDK の実装](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/client.py)
@@ -819,6 +823,12 @@
   "0.5-0.75 s" に。(5) README の保存先を AGENTS.md と同じ記述（`events.jsonl`、`queue.json`、エージェント記録のタイトル）に。
   (6) README 冒頭の安全性の要約に、interrupt/デーモン停止での要求のキャンセル（deny/cancel）と、`--mode` なしでは provider の既定モードが
   確認なしに動く範囲を決めることを追記し、Security properties and limits へリンク。(7) 上記の保留項目（M0 の rust-version）を解決済みにした。
+
+## 監督プロセスからのソケット認可
+
+- 2026-12-02 の記録では、Codex 0.173.0 の `workspace-write` で承認要求なしに `dgc permit ls --json` が応答した。接続元のホスト PID の系譜は、Codex のサンドボックスを経由して dgc が起動した app-server とデーモンに到達した。`read-only` では `EPERM`、Codex の `untrusted` と Claude の既定モードでは承認要求を観測した。
+- 2026-12-07 の復元では、受理時の接続分類、ハンドラー前の RPC 認可、親子スコープ、専用デーモンの孤児回収を組み込んだ。Linux の統合テストで、偽 Claude 配下の MCP による子の作成・待機、別セッションに入った孤児の引き取りと回収、両方の接続からの承認応答・スクリプト操作・ルート作成・停止の拒否を確認した。
+- Rust 1.99.0 の `bash scripts/verify.sh test socket_auth` は 12 件、`bash scripts/verify.sh rust` は整形・Clippy と 858 件が成功した。ユーザー専用 RPC の判定を一時的に緩めると Linux の統合 2 件が失敗し、判定を戻すと両方成功した。今回の検証には偽プロバイダーを使用した。macOS ターゲットが未導入のため、macOS の型検査と実行は未実施。
 
 ## 検証記録
 

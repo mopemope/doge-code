@@ -54,7 +54,7 @@ mod actor;
 
 use self::actor::{Command, Launch, Start, run_actor};
 use crate::config::{DaemonConfig, ProfileConfig};
-use crate::events_log::{EventLog, EventLogError};
+use crate::events_log::{EventHistory, EventLog, EventLogError};
 use crate::paths::{DaemonPaths, ensure_private_dir};
 use crate::provider::{McpLaunch, ProviderAdapter, ProviderError, non_auto_default_mode};
 use crate::store::{Store, write_atomic};
@@ -1169,6 +1169,23 @@ impl AgentManager {
         self.load(id)
     }
 
+    pub(crate) fn is_strict_descendant(&self, caller: &AgentId, target: &AgentId) -> bool {
+        if caller == target {
+            return false;
+        }
+        let mut current = target.clone();
+        for _ in 0..self.max_agent_depth {
+            let Some(parent) = self.load(&current).ok().and_then(|agent| agent.parent_id) else {
+                return false;
+            };
+            if &parent == caller {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
     pub fn list(&self) -> Result<Vec<Agent>, AgentError> {
         self.shared.store.list_agents().map_err(storage)
     }
@@ -1205,9 +1222,9 @@ impl AgentManager {
 
     /// One page of stored events, from a sequence cursor or the end of the log.
     pub fn events_page(&self, params: &AgentEventsParams) -> Result<Vec<AgentEvent>, AgentError> {
-        self.read_events(params, |log| match params.tail {
-            Some(n) => log.read_tail(n.min(MAX_EVENTS_LIMIT)),
-            None => log.read_page(params.since_seq, params.clamped_limit()),
+        self.read_events(params, |history| match params.tail {
+            Some(n) => history.tail(n.min(MAX_EVENTS_LIMIT), None),
+            None => history.page(params.since_seq, params.clamped_limit()),
         })
     }
 
@@ -1215,21 +1232,24 @@ impl AgentManager {
         &self,
         params: &AgentEventsParams,
     ) -> Result<Vec<AgentEvent>, AgentError> {
-        self.read_events(params, |log| {
-            log.read_before(params.since_seq, params.clamped_limit())
+        self.read_events(params, |history| {
+            history.tail(params.clamped_limit(), Some(params.since_seq))
         })
     }
 
     fn read_events(
         &self,
         params: &AgentEventsParams,
-        read: impl FnOnce(&EventLog) -> Result<Vec<AgentEvent>, EventLogError>,
+        read: impl FnOnce(&EventHistory) -> Result<Vec<AgentEvent>, EventLogError>,
     ) -> Result<Vec<AgentEvent>, AgentError> {
         self.load(&params.agent_id)?;
         let slot = self.shared.log_slot(&params.agent_id);
-        let mut slot = lock(&slot);
-        let log = self.shared.open_log(&params.agent_id, &mut slot)?;
-        read(log).map_err(storage)
+        // Keep both generations stable while reading, without creating or
+        // repairing logs merely because a client requested history.
+        let _guard = lock(&slot);
+        let history =
+            EventHistory::open(&self.shared.agent_dir(&params.agent_id)).map_err(storage)?;
+        read(&history).map_err(storage)
     }
 
     /// At daemon start no provider process exists: mark agents stored as
@@ -1350,8 +1370,12 @@ mod tests {
         std::fs::create_dir(&workspace_path).expect("workspace directory");
         assert!(
             local_command("git", &workspace_path)
-                .args(["init", "-q"])
-                .status()
+                .configure(|git| {
+                    git.args(["init", "-q"]);
+                })
+                .spawn(None)
+                .expect("spawn git init")
+                .wait()
                 .await
                 .expect("git init")
                 .success()

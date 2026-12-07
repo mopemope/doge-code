@@ -309,8 +309,9 @@ argument summary. Use `dgc permit ls`, then `dgc permit allow ID` or
 session option is chosen. dgc declines MCP input forms and URL requests,
 cancels tool approval requests outside an active turn, and records an error
 in the agent's events for those requests. The local socket's peer UID
-is the security boundary. The parent/child and descendant rules are
-guardrails within that UID.
+is the security boundary. On Linux and macOS, the daemon also applies the
+parent/child rules using the supervising agent's process identity.
+See [Security properties and limits](#security-properties-and-limits).
 
 ### Launch profiles
 
@@ -778,10 +779,21 @@ Root agents have depth 0.
 - The daemon listens only on a Unix socket (0600, in a 0700 directory) and
   checks the peer's UID on every connection; other users are refused. It opens
   no TCP or UDP port. All state files are 0600 and directories 0700.
-- The trust boundary is your UID: any process running as you can drive agents,
-  including the agents themselves (they can answer permission requests through
-  the socket). Agents started by dgc are trusted to the extent their provider
-  mode allows. Parent/child checks govern agent creation within that UID.
+- The trust boundary is your UID. Codex's `workspace-write` sandbox can reach
+  the dgc socket. On Linux and macOS, dgc limits connections from supervised
+  processes to read-only RPCs and, for a recognized provider's descendants,
+  MCP operations scoped to that agent's children and their descendants.
+  Permission responses, script listing, trust and startup, and daemon
+  shutdown require a user connection. For user-only RPCs, the CLI displays
+  `not allowed from a supervised agent's process` (`FORBIDDEN`, code `-32011`).
+- These checks cover processes in the daemon's ancestry tree. Relays through
+  existing processes outside that tree use the relay's identity. Linux uses
+  a subreaper to retain orphaned descendants. Without `SO_PEERPIDFD`, it
+  checks that the peer is alive and started by the accept clock tick. PID
+  reuse before accept or within that tick can still be misidentified. On
+  macOS, ancestry checks are best effort because orphans can leave the tree.
+  Other Unix platforms rely on the UID check. For untrusted content in Codex,
+  use `--mode untrusted` or `--mode read-only`.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment
   (including any API keys in it). Prompts and agent output are stored as-is in

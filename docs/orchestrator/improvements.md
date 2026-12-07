@@ -4,7 +4,7 @@
 
 ## 高
 1. エージェントのレコードを削除する経路が無い（`store.rs:201` `remove_agent` は本番未使用、確認済み）。`agent.list`（`handlers.rs:230-238`）は全件を 1 行で返し、送信側のサイズ検査なし、クライアントは `MAX_MESSAGE_BYTES`（1 MiB）超を拒否。NewAgent スケジュールは実行ごとにエージェントを作る。MCP `list_agents` は `include_archived: true` で全件取得（`mcp/tools.rs:336-343`）。→ 数週間で `dgc ls`・TUI・MCP が恒久的に失敗。events.jsonl（最大 2×32 MiB）も残り続ける。方針: list のフィルタ・ページング、送信側サイズ検査、`agent purge`/保持方針、タイトル長上限。
-2. サンドボックス内の Codex（`workspace-write` は承認なしでコマンド実行）が AF_UNIX でデーモンに届くなら、`permit allow` で自己承認、`dgc.json` 書換え＋`script.trust`/`start` でサンドボックス外実行、自動承認ルートエージェント作成が可能（`server.rs:476-488` は UID のみ、`script/mod.rs:248-268`、子孫検査は `dgc mcp` 側のみ）。信頼境界=UID の範囲内だが README に Codex サンドボックスが実質無効になる点の記載なし。要実機確認（1 ターン）。対策案: SO_PEERCRED の PID 系譜で監督中プロバイダの子孫からの危険操作を拒否（多層防御）、README 明記。
+2. **対応済み。** Codex の `workspace-write` から AF_UNIX でデーモンに接続できることを確認した。監督下の接続はサーバーで読み取りと許可された子孫操作に制限し、Linux では孤児も subreaper で引き取る。観測・判断・検証は [PROGRESS](PROGRESS.md#監督プロセスからのソケット認可) を参照。
 3. デーモン異常終了（SIGKILL/OOM/SIGHUP）でプロバイダ・スクリプトが孤児化（`process.rs:83-84` PDEATHSIG なし、PGID 未記録、`commands/daemon.rs:89-97` は TERM/INT のみ）。resume で二重起動、dev server がポートを保持。方針: SIGHUP を shutdown 扱い、Linux で PDEATHSIG、PGID+開始時刻を記録して起動時に回収。
 4. 権限待ち・完了の通知なし（`render.rs:427-450` は件数表示のみ）。方針: TUI のベル/OSC 9/777、明示設定時のみの `notify_command`（ID と種別だけ渡す）。
 5. 前方ページ読み出しが毎回ログ全体を JSON 解析し、std Mutex を保持（`events_log.rs:143-150,312-335`、`agent.rs:1223-1232`、`handlers.rs:268-281` は spawn_blocking なし）。`dgc logs` は O(n²)。方針: `since_seq >= last_seq` で即空、rotated の最終 seq で読み飛ばし、seq だけの軽量解析、spawn_blocking。

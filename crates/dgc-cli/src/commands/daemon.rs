@@ -10,7 +10,7 @@ use dgc_client::{Client, ClientError};
 use dgc_daemon::config::DaemonConfig;
 use dgc_daemon::lock::{InstanceLock, LockError, terminate_running_daemon};
 use dgc_daemon::paths::DaemonPaths;
-use dgc_daemon::run_daemon;
+use dgc_daemon::run_daemon_process;
 use dgc_protocol::methods::{DAEMON_SHUTDOWN, DAEMON_STATUS, DaemonStatus};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -98,7 +98,7 @@ async fn run_foreground(paths: &DaemonPaths) -> CliResult<ExitCode> {
     });
 
     // run_daemon logs through tracing; a failure is also printed by `main`.
-    run_daemon(paths.clone(), config, shutdown).await?;
+    run_daemon_process(paths.clone(), config, shutdown).await?;
     Ok(ExitCode::SUCCESS)
 }
 

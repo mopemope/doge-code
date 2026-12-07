@@ -8,17 +8,39 @@ pub mod handlers;
 mod handoff;
 pub mod lock;
 pub mod paths;
+mod peer;
 pub mod process;
 pub mod provider;
 pub mod schedule;
 pub mod script;
 pub mod server;
+mod spawn_registry;
 pub mod store;
 pub mod subscription;
 pub mod time;
 pub mod workspace;
 
 pub use server::{ConnCtx, DaemonDispatcher, DaemonError, run_daemon};
+
+/// Run in the dedicated daemon process, which can adopt and reap Linux
+/// orphans without affecting callers embedding the server in another process.
+pub async fn run_daemon_process(
+    paths: paths::DaemonPaths,
+    config: config::DaemonConfig,
+    shutdown: tokio::sync::watch::Sender<bool>,
+) -> Result<(), DaemonError> {
+    #[cfg(target_os = "linux")]
+    {
+        spawn_registry::linux::enable_subreaper()?;
+        let reaper = tokio::spawn(spawn_registry::linux::reap_orphans());
+        let result = run_daemon(paths, config, shutdown).await;
+        reaper.abort();
+        let _ = reaper.await;
+        result
+    }
+    #[cfg(not(target_os = "linux"))]
+    run_daemon(paths, config, shutdown).await
+}
 
 /// Longest piece of untrusted input echoed back in an error message, in chars.
 const ECHO_LIMIT: usize = 64;
