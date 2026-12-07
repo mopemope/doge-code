@@ -144,8 +144,10 @@ pub fn format_local(unix: i64) -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::process::Command;
+    use std::process::Stdio;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::spawn_registry::Command;
 
     pub(in crate::schedule) struct FixedOffsetClock(pub i32);
 
@@ -230,19 +232,27 @@ pub(super) mod tests {
         assert_eq!(SystemClock.from_local(2026, 2, 30, 9, 0), None);
     }
 
-    #[test]
-    fn system_clock_selects_same_repeated_time_after_other_conversions() {
+    #[tokio::test]
+    async fn system_clock_selects_same_repeated_time_after_other_conversions() {
         const CHILD: &str = "DGC_TEST_SYSTEM_CLOCK_DST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             // Set TZ only in the child so parallel tests retain the original environment.
             let output = Command::new(std::env::current_exe().expect("unit test executable"))
-                .args([
-                    "--exact",
-                    "schedule::localtime::tests::system_clock_selects_same_repeated_time_after_other_conversions",
-                ])
-                .env(CHILD, "1")
-                .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
-                .output()
+                .configure(|test| {
+                    test.args([
+                        "--exact",
+                        "schedule::localtime::tests::system_clock_selects_same_repeated_time_after_other_conversions",
+                    ])
+                    .env(CHILD, "1")
+                    .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                })
+                .spawn(None)
+                .expect("spawn DST test")
+                .wait_with_output()
+                .await
                 .expect("run test with controlled DST rules");
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(

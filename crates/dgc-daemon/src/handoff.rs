@@ -230,24 +230,26 @@ async fn git_summary(cwd: &Path, command: &str, args: &[&str]) -> String {
 async fn capture_git(cwd: &Path, command: &str, args: &[&str]) -> Result<String, String> {
     let kind = |error: io::Error| error.kind().to_string();
     let mut child = local_command("git", cwd)
-        .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "color.ui=false",
-            // status has no --no-color option and its own setting overrides color.ui.
-            "-c",
-            "color.status=false",
-        ])
-        .arg(command)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .configure(|git| {
+            git.args([
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "color.ui=false",
+                // status has no --no-color option and its own setting overrides color.ui.
+                "-c",
+                "color.status=false",
+            ])
+            .arg(command)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        })
+        .spawn(None)
         .map_err(kind)?;
-    let mut stdout = child.stdout.take().ok_or("stdout unavailable")?;
+    let mut stdout = child.take_stdout().ok_or("stdout unavailable")?;
     let mut bytes = Vec::new();
     // Drain the rest so a large result neither allocates more nor blocks Git.
     (&mut stdout)

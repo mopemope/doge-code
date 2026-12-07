@@ -17,13 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dgc_protocol::methods::{
-    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_HANDOFF, AGENT_INTERRUPT,
-    AGENT_LIST, AGENT_RESUME, AGENT_SEND, DAEMON_SHUTDOWN, DAEMON_STATUS, DaemonStatus, HELLO,
-    HelloParams, PERMISSION_LIST, PERMISSION_RESPOND, PROFILE_LIST, PROJECT_ADD, PROJECT_LIST,
-    PROJECT_REMOVE, ProviderStatus, SCHEDULE_CREATE, SCHEDULE_GET, SCHEDULE_LIST, SCHEDULE_PAUSE,
-    SCHEDULE_REMOVE, SCHEDULE_RESUME, SCHEDULE_RUN, SCRIPT_LIST, SCRIPT_LOGS, SCRIPT_START,
-    SCRIPT_STOP, SCRIPT_TRUST, SUBSCRIBE, UNSUBSCRIBE, WORKSPACE_ARCHIVE, WORKSPACE_CREATE,
-    WORKSPACE_LIST,
+    DAEMON_SHUTDOWN, DaemonStatus, HELLO, HelloParams, ProviderStatus, RpcMethod,
 };
 use dgc_protocol::model::ProviderKind;
 use dgc_protocol::rpc::{
@@ -46,6 +40,7 @@ use crate::config::{ConfigError, DaemonConfig};
 use crate::handlers;
 use crate::lock::{InstanceLock, LockError};
 use crate::paths::{DaemonPaths, PathsError, ensure_private_dir};
+use crate::peer::{ConnectionContext, Peer};
 use crate::provider::ProviderAdapter;
 use crate::provider::claude::ClaudeAdapter;
 use crate::provider::codex::CodexAdapter;
@@ -57,6 +52,10 @@ use crate::subscription::Subscriptions;
 use crate::time::now_rfc3339;
 use crate::workspace::WorkspaceManager;
 
+#[cfg(test)]
+mod auth_tests;
+mod authorization;
+
 /// Capacity of each connection's outbound queue (responses and notifications).
 pub const OUTBOUND_CAPACITY: usize = 1024;
 
@@ -65,6 +64,20 @@ pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long daemon shutdown gives live agent sessions to end.
 pub const AGENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Upper bound of a graceful shutdown after the stop request: flushing
+/// connections, stopping scripts and agents, aborting stuck actors and
+/// stopping adopted orphans, plus a second of slack. `dgc daemon stop`
+/// waits this long. A scheduled run that is still starting its agent is
+/// awaited without this bound (provider start timeouts apply instead).
+pub const SHUTDOWN_BOUND: Duration = FLUSH_TIMEOUT
+    .saturating_add(crate::script::STOP_GRACE)
+    .saturating_add(crate::script::DRAIN_GRACE)
+    .saturating_add(AGENT_SHUTDOWN_GRACE)
+    .saturating_add(crate::agent::SHUTDOWN_MARGIN)
+    .saturating_add(crate::agent::ACTOR_ABORT_WAIT)
+    .saturating_add(crate::spawn_registry::ORPHAN_STOP_TIMEOUT)
+    .saturating_add(Duration::from_secs(1));
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -101,6 +114,7 @@ pub struct ConnCtx {
     id: u64,
     out: mpsc::Sender<Queued>,
     subscriptions: Arc<Subscriptions>,
+    context: ConnectionContext,
 }
 
 impl std::fmt::Debug for Queued {
@@ -113,7 +127,7 @@ impl std::fmt::Debug for Queued {
 }
 
 impl ConnCtx {
-    fn new(id: u64, capacity: usize) -> (Self, mpsc::Receiver<Queued>) {
+    fn new(id: u64, capacity: usize, context: ConnectionContext) -> (Self, mpsc::Receiver<Queued>) {
         let (out, rx) = mpsc::channel(capacity);
         let subscriptions = Arc::new(Subscriptions::default());
         (
@@ -121,6 +135,7 @@ impl ConnCtx {
                 id,
                 out,
                 subscriptions,
+                context,
             },
             rx,
         )
@@ -238,58 +253,72 @@ impl DaemonDispatcher {
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
+        let registered = RpcMethod::from_name(method);
+        if let Err(error) = conn.context.authorize(registered, &params, &self.agents) {
+            tracing::debug!(
+                conn = conn.id(),
+                method = registered.map_or("<unregistered>", RpcMethod::name),
+                context = conn.context.kind(),
+                agent_id = ?conn.context.agent_id(),
+                "request authorization denied"
+            );
+            return Err(error);
+        }
+        let registered = registered.ok_or_else(|| {
+            RpcError::new(
+                METHOD_NOT_FOUND,
+                format!("unknown method: {}", clip_error_detail(method)),
+            )
+        })?;
         let workspaces = self.workspaces.as_ref();
         let agents = &self.agents;
         let schedules = &self.schedules;
         let scripts = &self.scripts;
-        match method {
-            DAEMON_STATUS => self.status(),
-            DAEMON_SHUTDOWN => Ok(json!({})),
-            PROJECT_ADD => handlers::project_add(workspaces, params).await,
-            PROJECT_LIST => handlers::project_list(workspaces).await,
-            PROJECT_REMOVE => handlers::project_remove(workspaces, params).await,
-            WORKSPACE_CREATE => handlers::workspace_create(workspaces, params).await,
-            WORKSPACE_LIST => handlers::workspace_list(workspaces, params).await,
-            WORKSPACE_ARCHIVE => {
+        match registered {
+            RpcMethod::DaemonStatus => self.daemon_status(),
+            RpcMethod::DaemonShutdown => Ok(json!({})),
+            RpcMethod::ProjectAdd => handlers::project_add(workspaces, params).await,
+            RpcMethod::ProjectList => handlers::project_list(workspaces).await,
+            RpcMethod::ProjectRemove => handlers::project_remove(workspaces, params).await,
+            RpcMethod::WorkspaceCreate => handlers::workspace_create(workspaces, params).await,
+            RpcMethod::WorkspaceList => handlers::workspace_list(workspaces, params).await,
+            RpcMethod::WorkspaceArchive => {
                 let _gate = schedules.exclude_runs().await;
                 handlers::workspace_archive(workspaces, agents, scripts, params).await
             }
-            PROFILE_LIST => handlers::profile_list(&self.config),
-            AGENT_CREATE => handlers::agent_create(agents, params).await,
-            AGENT_HANDOFF => handlers::agent_handoff(agents, params).await,
-            AGENT_LIST => handlers::agent_list(agents, params),
-            AGENT_GET => handlers::agent_get(agents, params),
-            AGENT_SEND => handlers::agent_send(agents, params).await,
-            AGENT_INTERRUPT => handlers::agent_interrupt(agents, params).await,
-            AGENT_ARCHIVE => handlers::agent_archive(agents, params).await,
-            AGENT_RESUME => handlers::agent_resume(agents, params).await,
-            AGENT_EVENTS => handlers::agent_events(agents, params),
-            SCHEDULE_CREATE => handlers::schedule_create(schedules, params).await,
-            SCHEDULE_LIST => handlers::schedule_list(schedules, params),
-            SCHEDULE_GET => handlers::schedule_get(schedules, params),
-            SCHEDULE_PAUSE => handlers::schedule_pause(schedules, params).await,
-            SCHEDULE_RESUME => handlers::schedule_resume(schedules, params).await,
-            SCHEDULE_RUN => {
+            RpcMethod::ProfileList => handlers::profile_list(&self.config),
+            RpcMethod::AgentCreate => handlers::agent_create(agents, params).await,
+            RpcMethod::AgentHandoff => handlers::agent_handoff(agents, params).await,
+            RpcMethod::AgentList => handlers::agent_list(agents, params),
+            RpcMethod::AgentGet => handlers::agent_get(agents, params),
+            RpcMethod::AgentSend => handlers::agent_send(agents, params).await,
+            RpcMethod::AgentInterrupt => handlers::agent_interrupt(agents, params).await,
+            RpcMethod::AgentArchive => handlers::agent_archive(agents, params).await,
+            RpcMethod::AgentResume => handlers::agent_resume(agents, params).await,
+            RpcMethod::AgentEvents => handlers::agent_events(agents, params),
+            RpcMethod::ScheduleCreate => handlers::schedule_create(schedules, params).await,
+            RpcMethod::ScheduleList => handlers::schedule_list(schedules, params),
+            RpcMethod::ScheduleGet => handlers::schedule_get(schedules, params),
+            RpcMethod::SchedulePause => handlers::schedule_pause(schedules, params).await,
+            RpcMethod::ScheduleResume => handlers::schedule_resume(schedules, params).await,
+            RpcMethod::ScheduleRun => {
                 handlers::schedule_run(schedules, params, self.shutdown.subscribe()).await
             }
-            SCHEDULE_REMOVE => handlers::schedule_remove(schedules, params).await,
-            SCRIPT_LIST => handlers::script_list(scripts, params).await,
-            SCRIPT_TRUST => handlers::script_trust(scripts, params).await,
-            SCRIPT_START => handlers::script_start(scripts, params).await,
-            SCRIPT_STOP => handlers::script_stop(scripts, params).await,
-            SCRIPT_LOGS => handlers::script_logs(scripts, params).await,
-            PERMISSION_LIST => handlers::permission_list(agents, params),
-            PERMISSION_RESPOND => handlers::permission_respond(agents, params).await,
-            SUBSCRIBE => handlers::subscribe(agents, conn, params),
-            UNSUBSCRIBE => handlers::unsubscribe(conn, params),
-            other => Err(RpcError::new(
-                METHOD_NOT_FOUND,
-                format!("unknown method: {}", clip_error_detail(other)),
-            )),
+            RpcMethod::ScheduleRemove => handlers::schedule_remove(schedules, params).await,
+            RpcMethod::ScriptList => handlers::script_list(scripts, params).await,
+            RpcMethod::ScriptTrust => handlers::script_trust(scripts, params).await,
+            RpcMethod::ScriptStart => handlers::script_start(scripts, params).await,
+            RpcMethod::ScriptStop => handlers::script_stop(scripts, params).await,
+            RpcMethod::ScriptLogs => handlers::script_logs(scripts, params).await,
+            RpcMethod::PermissionList => handlers::permission_list(agents, params),
+            RpcMethod::PermissionRespond => handlers::permission_respond(agents, params).await,
+            RpcMethod::Subscribe => handlers::subscribe(agents, conn, params),
+            RpcMethod::Unsubscribe => handlers::unsubscribe(conn, params),
+            RpcMethod::Hello => Err(RpcError::new(INVALID_STATE, "hello was already completed")),
         }
     }
 
-    fn status(&self) -> Result<Value, RpcError> {
+    fn daemon_status(&self) -> Result<Value, RpcError> {
         let status = DaemonStatus {
             pid: std::process::id(),
             protocol_version: PROTOCOL_VERSION,
@@ -310,6 +339,15 @@ pub async fn run_daemon(
     paths: DaemonPaths,
     config: DaemonConfig,
     shutdown: watch::Sender<bool>,
+) -> Result<(), DaemonError> {
+    run_daemon_with_cleanup(paths, config, shutdown, std::future::ready(Ok(()))).await
+}
+
+pub(crate) async fn run_daemon_with_cleanup(
+    paths: DaemonPaths,
+    config: DaemonConfig,
+    shutdown: watch::Sender<bool>,
+    cleanup: impl Future<Output = io::Result<()>>,
 ) -> Result<(), DaemonError> {
     config.validate()?;
     ensure_private_dir(&paths.state_dir)?;
@@ -385,6 +423,8 @@ pub async fn run_daemon(
     drop(schedules.exclude_runs().await);
     scripts.shutdown_all(STOP_GRACE).await;
     agents.shutdown_all(AGENT_SHUTDOWN_GRACE).await;
+    // Retain the instance lock until the dedicated daemon finishes cleanup.
+    let cleanup_result = cleanup.await;
 
     match fs::remove_file(&paths.socket) {
         Ok(()) => {}
@@ -392,7 +432,7 @@ pub async fn run_daemon(
         Err(err) => tracing::warn!(%err, "could not remove the socket file"),
     }
     tracing::info!("daemon stopped");
-    Ok(())
+    cleanup_result.map_err(DaemonError::from)
 }
 
 /// An adapter for every provider that was found.
@@ -443,9 +483,13 @@ async fn accept_loop(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _addr)) => {
                     next_id += 1;
+                    let Some(peer) = capture_peer(&stream, next_id) else {
+                        continue;
+                    };
                     connections.spawn(serve_connection(
                         stream,
                         next_id,
+                        peer,
                         Arc::clone(&dispatcher),
                         shutdown.clone(),
                     ));
@@ -468,28 +512,34 @@ async fn accept_loop(
     }
 }
 
-async fn serve_connection(
-    stream: UnixStream,
-    id: u64,
-    dispatcher: Arc<DaemonDispatcher>,
-    mut shutdown: watch::Receiver<bool>,
-) {
+fn capture_peer(stream: &UnixStream, id: u64) -> Option<Peer> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     match stream.peer_cred() {
-        Ok(cred) if cred.uid() == euid => {}
+        Ok(cred) if cred.uid() == euid => Some(Peer::capture(stream, cred.pid())),
         Ok(cred) => {
             tracing::warn!(conn = id, peer_uid = cred.uid(), "rejected a foreign UID");
-            return;
+            None
         }
         Err(err) => {
             tracing::warn!(conn = id, %err, "cannot read peer credentials; dropping");
-            return;
+            None
         }
     }
+}
 
+async fn serve_connection(
+    stream: UnixStream,
+    id: u64,
+    peer: Peer,
+    dispatcher: Arc<DaemonDispatcher>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    // Credentials and proof were captured at accept. A slow ancestry read in
+    // this connection cannot stall accepts or race its own handshake.
+    let context = peer.context().await;
     let (read_half, write_half) = stream.into_split();
-    let (ctx, queue) = ConnCtx::new(id, OUTBOUND_CAPACITY);
+    let (ctx, queue) = ConnCtx::new(id, OUTBOUND_CAPACITY, context);
     let writer = tokio::spawn(write_loop(write_half, queue));
     tracing::debug!(conn = id, "connection opened");
     session(read_half, &ctx, &dispatcher, &mut shutdown).await;
@@ -675,18 +725,11 @@ async fn session(
                 continue;
             }
         };
-        let response = if request.method == HELLO {
-            Response::err(
-                request.id,
-                RpcError::new(INVALID_STATE, "hello was already completed"),
-            )
-        } else {
-            match dispatcher.call(ctx, &request.method, request.params).await {
-                // `null` cannot round-trip through `Response.result`.
-                Ok(Value::Null) => Response::ok(request.id, json!({})),
-                Ok(value) => Response::ok(request.id, value),
-                Err(error) => Response::err(request.id, error),
-            }
+        let response = match dispatcher.call(ctx, &request.method, request.params).await {
+            // `null` cannot round-trip through `Response.result`.
+            Ok(Value::Null) => Response::ok(request.id, json!({})),
+            Ok(value) => Response::ok(request.id, value),
+            Err(error) => Response::err(request.id, error),
         };
         let stop_after = request.method == DAEMON_SHUTDOWN && response.error.is_none();
         if !ctx.send_response(&response, stop_after).await {
@@ -707,7 +750,7 @@ mod tests {
 
     #[test]
     fn notify_reports_false_when_the_queue_is_full() {
-        let (ctx, mut rx) = ConnCtx::new(1, 2);
+        let (ctx, mut rx) = ConnCtx::new(1, 2, ConnectionContext::User);
         let note = Notification::new("event", json!({}));
         assert!(ctx.notify(&note));
         assert!(ctx.notify(&note));
@@ -719,14 +762,14 @@ mod tests {
 
     #[test]
     fn notify_reports_false_when_the_connection_is_gone() {
-        let (ctx, rx) = ConnCtx::new(1, 2);
+        let (ctx, rx) = ConnCtx::new(1, 2, ConnectionContext::User);
         drop(rx);
         assert!(!ctx.notify(&Notification::new("event", json!({}))));
     }
 
     #[tokio::test]
     async fn responses_wait_for_room_instead_of_dropping() {
-        let (ctx, mut rx) = ConnCtx::new(1, 1);
+        let (ctx, mut rx) = ConnCtx::new(1, 1, ConnectionContext::User);
         assert!(ctx.notify(&Notification::new("event", json!({}))));
         let sender = ctx.clone();
         let send = tokio::spawn(async move {

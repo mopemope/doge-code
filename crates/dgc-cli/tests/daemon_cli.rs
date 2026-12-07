@@ -336,6 +336,50 @@ fn run_detach_returns_with_daemon_up() {
 
 #[test]
 fn foreground_run_stops_on_sigterm() {
+    assert_foreground_shutdown(libc::SIGTERM);
+}
+
+#[test]
+fn socket_auth_foreground_run_stops_on_sighup() {
+    assert_foreground_shutdown(libc::SIGHUP);
+}
+
+#[test]
+fn socket_auth_foreground_run_keeps_ignored_sighup() {
+    use std::os::unix::process::CommandExt;
+
+    let env = TestEnv::new();
+    let mut command = env.command(&["daemon", "run"]);
+    command.stderr(Stdio::null());
+    // SAFETY: signal(2) is async-signal-safe. This mimics `nohup`.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().expect("daemon run starts");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !env.paths.socket.exists() {
+        assert!(Instant::now() < deadline, "socket never appeared");
+        sleep(Duration::from_millis(20));
+    }
+    let pid = i32::try_from(child.id()).expect("pid fits");
+    // SAFETY: plain kill(2) on our own child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    sleep(Duration::from_millis(500));
+    let still_running = child.try_wait().expect("poll daemon").is_none();
+    if !still_running {
+        panic!("an ignored SIGHUP stopped the daemon");
+    }
+    assert!(env.paths.socket.exists());
+    // SAFETY: plain kill(2) on our own child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let status = child.wait().expect("child exits");
+    assert!(status.success(), "{status:?}");
+}
+
+fn assert_foreground_shutdown(signal: libc::c_int) {
     let env = TestEnv::new();
     let mut child = env
         .command(&["daemon", "run"])
@@ -349,7 +393,7 @@ fn foreground_run_stops_on_sigterm() {
     }
     let pid = i32::try_from(child.id()).expect("pid fits");
     // SAFETY: plain kill(2) on our own child.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     let status = child.wait().expect("child exits");
     assert!(status.success(), "{status:?}");
     assert!(socket_gone(&env.paths.socket));

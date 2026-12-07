@@ -14,7 +14,7 @@ use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, PermissionId};
 use dgc_protocol::methods::MAX_EVENTS_PAGE_BYTES;
 
-use crate::paths::ensure_private_dir;
+use crate::paths::{ensure_private_dir, open_owned_dir};
 use crate::time::now_rfc3339;
 
 pub(crate) const CURRENT_FILE: &str = "events.jsonl";
@@ -46,8 +46,7 @@ fn io_error(path: &Path, source: io::Error) -> EventLogError {
 
 #[derive(Debug)]
 pub struct EventLog {
-    current_path: PathBuf,
-    rotated_path: PathBuf,
+    history: EventHistory,
     agent_id: AgentId,
     max_bytes: u64,
     last_seq: u64,
@@ -63,6 +62,48 @@ pub struct EventLog {
     needs_newline: bool,
 }
 
+/// Paths for reading retained history, independent of the append handle.
+#[derive(Debug)]
+pub(crate) struct EventHistory {
+    current: PathBuf,
+    rotated: PathBuf,
+}
+
+impl EventHistory {
+    fn in_dir(dir: &Path) -> Self {
+        Self {
+            current: dir.join(CURRENT_FILE),
+            rotated: dir.join(ROTATED_FILE),
+        }
+    }
+
+    pub(crate) fn open(dir: &Path) -> Result<Self, EventLogError> {
+        match open_owned_dir(dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(dir, error)),
+        }
+        Ok(Self::in_dir(dir))
+    }
+
+    pub(crate) fn page(&self, since: u64, limit: u32) -> Result<Vec<AgentEvent>, EventLogError> {
+        read_page_from(
+            [&self.rotated, &self.current],
+            since,
+            limit,
+            MAX_EVENTS_PAGE_BYTES,
+        )
+    }
+
+    pub(crate) fn tail(
+        &self,
+        limit: u32,
+        before: Option<u64>,
+    ) -> Result<Vec<AgentEvent>, EventLogError> {
+        read_tail_from([&self.current, &self.rotated], limit, before).map(|(events, _)| events)
+    }
+}
+
 impl EventLog {
     /// Open (creating if needed) the log in `agent_dir` for `agent_id`,
     /// restoring the last sequence number from existing files.
@@ -72,29 +113,28 @@ impl EventLog {
         max_bytes: u64,
     ) -> Result<Self, EventLogError> {
         ensure_private_dir(agent_dir).map_err(|e| io_error(agent_dir, e))?;
-        let current_path = agent_dir.join(CURRENT_FILE);
-        let rotated_path = agent_dir.join(ROTATED_FILE);
+        let history = EventHistory::in_dir(agent_dir);
+        let current_path = &history.current;
 
-        let mut file = open_append(&current_path)?;
+        let mut file = open_append(current_path)?;
         let mut size = file
             .metadata()
-            .map_err(|e| io_error(&current_path, e))?
+            .map_err(|e| io_error(current_path, e))?
             .len();
-        if size > 0 && !ends_with_newline(&mut file, size, &current_path)? {
+        if size > 0 && !ends_with_newline(&mut file, size, current_path)? {
             // A crash mid-write left a partial line; terminate it so the next
             // event starts on its own line.
             file.write_all(b"\n")
-                .map_err(|e| io_error(&current_path, e))?;
+                .map_err(|e| io_error(current_path, e))?;
             size += 1;
         }
 
-        let last_seq = match last_seq_in(&current_path)? {
+        let last_seq = match last_seq_in(current_path)? {
             Some(seq) => seq,
-            None => last_seq_in(&rotated_path)?.unwrap_or(0),
+            None => last_seq_in(&history.rotated)?.unwrap_or(0),
         };
         Ok(Self {
-            current_path,
-            rotated_path,
+            history,
             agent_id,
             max_bytes,
             last_seq,
@@ -132,7 +172,7 @@ impl EventLog {
             }
             Err(failure) => {
                 self.needs_newline = failure.dirty;
-                return Err(io_error(&self.current_path, failure.source));
+                return Err(io_error(&self.history.current, failure.source));
             }
         }
         self.last_seq = event.seq;
@@ -145,12 +185,7 @@ impl EventLog {
     /// holds at least one event when any is left, so a short page does not
     /// mean the end: callers page on until an empty page.
     pub fn read_page(&self, since_seq: u64, limit: u32) -> Result<Vec<AgentEvent>, EventLogError> {
-        read_page_from(
-            [&self.rotated_path, &self.current_path],
-            since_seq,
-            limit,
-            MAX_EVENTS_PAGE_BYTES,
-        )
+        self.history.page(since_seq, limit)
     }
 
     /// The newest events in ascending sequence order, up to `n` and the
@@ -163,17 +198,7 @@ impl EventLog {
     /// Return the number of file bytes read as well, for tests.
     #[doc(hidden)]
     pub fn read_tail_with_bytes(&self, n: u32) -> Result<(Vec<AgentEvent>, u64), EventLogError> {
-        read_tail_from([&self.current_path, &self.rotated_path], n, None)
-    }
-
-    /// Read the page immediately before the exclusive sequence cursor.
-    pub(crate) fn read_before(
-        &self,
-        before: u64,
-        n: u32,
-    ) -> Result<Vec<AgentEvent>, EventLogError> {
-        read_tail_from([&self.current_path, &self.rotated_path], n, Some(before))
-            .map(|(events, _)| events)
+        read_tail_from([&self.history.current, &self.history.rotated], n, None)
     }
 
     /// Find unanswered requests since the latest turn marker. Read at most
@@ -184,7 +209,7 @@ impl EventLog {
         let mut reached_turn = false;
         let mut resolved = HashSet::new();
         let mut unanswered = Vec::new();
-        for path in [&self.current_path, &self.rotated_path] {
+        for path in [&self.history.current, &self.history.rotated] {
             remaining -= for_each_event_reverse(path, remaining, |event, _| {
                 match event.kind {
                     EventKind::TurnStarted => reached_turn = true,
@@ -217,11 +242,11 @@ impl EventLog {
     ) -> Result<(), EventLogError> {
         if !self.reopen_pending {
             // rename(2) replaces an existing events.1.jsonl without following it.
-            fs::rename(&self.current_path, &self.rotated_path)
-                .map_err(|e| io_error(&self.current_path, e))?;
+            fs::rename(&self.history.current, &self.history.rotated)
+                .map_err(|e| io_error(&self.history.current, e))?;
             self.reopen_pending = true;
         }
-        self.file = open(&self.current_path)?;
+        self.file = open(&self.history.current)?;
         self.size = 0;
         self.reopen_pending = false;
         self.needs_newline = false;

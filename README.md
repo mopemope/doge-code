@@ -55,7 +55,9 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 ### Upgrading
 
-After installing a new `dgc`, run `dgc daemon stop`. The next command starts
+After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
+for the daemon's bounded shutdown; a scheduled run still starting its agent
+can take longer). The next command starts
 the new daemon. If a daemon with an incompatible protocol is still running,
 `dgc` reports that it is from another version and shows the stop command.
 
@@ -273,6 +275,7 @@ errors include only `kind`.
 |---|---|
 | `invalid_arguments` | The tool arguments failed validation. |
 | `not_descendant` | The target is outside the calling agent's descendants. |
+| `forbidden` | The daemon denied the call. The fixed `message` is `not allowed from a supervised agent's process`. |
 | `daemon_paths` | The daemon paths could not be resolved. |
 | `daemon_unavailable` | The daemon is unavailable. |
 | `daemon_disconnected` | The connection to the daemon closed. |
@@ -300,6 +303,10 @@ Codex waits for the server to initialize and the agent fails at startup if
 it cannot connect. In modes with user approval, dgc also sets
 `mcp_servers.dgc.default_tools_approval_mode="prompt"` so Codex asks before
 each dgc MCP tool call. Both settings are passed as launch arguments.
+A live MCP-enabled agent (not stopped, failed or archived) can also make its scoped agent calls directly
+over the Unix socket, without the provider's per-tool approval prompt. The
+daemon still checks parentage, workspace, depth and eligibility for
+auto-approve mode.
 
 MCP calls follow the provider's normal approval flow. dgc relays supported
 approval requests from parents and children through the usual CLI and TUI
@@ -309,8 +316,9 @@ argument summary. Use `dgc permit ls`, then `dgc permit allow ID` or
 session option is chosen. dgc declines MCP input forms and URL requests,
 cancels tool approval requests outside an active turn, and records an error
 in the agent's events for those requests. The local socket's peer UID
-is the security boundary. The parent/child and descendant rules are
-guardrails within that UID.
+is the security boundary. On Linux and macOS, the daemon also applies the
+parent/child rules using the calling agent's process identity.
+See [Security properties and limits](#security-properties-and-limits).
 
 ### Launch profiles
 
@@ -778,10 +786,42 @@ Root agents have depth 0.
 - The daemon listens only on a Unix socket (0600, in a 0700 directory) and
   checks the peer's UID on every connection; other users are refused. It opens
   no TCP or UDP port. All state files are 0600 and directories 0700.
-- The trust boundary is your UID: any process running as you can drive agents,
-  including the agents themselves (they can answer permission requests through
-  the socket). Agents started by dgc are trusted to the extent their provider
-  mode allows. Parent/child checks govern agent creation within that UID.
+- The trust boundary is your UID. Codex's `workspace-write` sandbox can reach
+  the dgc socket. On Linux and macOS, processes descended from the daemon can
+  use read-only RPCs, including access to other agents' events, permission
+  summaries and script logs. `dgc` inside a workspace script has read-only
+  access. Unarchived MCP-enabled agents can also create children and send to,
+  interrupt or archive their descendants. Every other RPC requires a user
+  connection, for example permission responses, script listing, trust and
+  startup, and daemon shutdown. The CLI reports denials as `FORBIDDEN` (`-32011`).
+- Relays through processes outside the daemon's descendants use the relay's
+  identity. Examples include an existing tmux server reachable over its Unix
+  socket and a systemd user service reached over D-Bus. macOS ancestry checks
+  are best effort. Detached orphans can move to launchd and then be classified
+  as user connections. The check provides no macOS security boundary. Other
+  Unix platforms use only the UID check. For untrusted content, choose
+  Codex `--mode untrusted` or `--mode read-only` on every platform.
+- Linux startup requires the kernel to allow subreaper registration and
+  `/proc/self` to resolve to the daemon's PID. A graceful shutdown (`dgc daemon
+  stop`, or SIGTERM, SIGINT or SIGHUP to `dgc daemon run`; SIGHUP stays ignored
+  under `nohup`) kills and reaps
+  adopted descendants within a bounded cleanup period. A provider that does not
+  answer the shutdown is killed first, so its detached descendants are adopted
+  and stopped too. Processes that were already children of `dgc daemon run`
+  when it started are left alone. Descendants whose credentials changed (for
+  example through `sudo`) cannot be killed and are only logged. After SIGKILL,
+  OOM or a crash, surviving descendants may be reparented outside the daemon
+  and classified as user connections by the next daemon.
+- Unverified peers get read-only access. This includes an ancestor hidden by
+  `hidepid`, an ancestry walk over 64 hops, a PID namespace mismatch, or an
+  unavailable pidfd when the accept-time fallback cannot verify the peer.
+  The user's own CLI cannot approve from such a connection. On Linux kernels
+  older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
+  alive and started by the accept tick. A PID recycled within the accept
+  latency can be misidentified as a user connection.
+- Restart the daemon after upgrading dgc so it runs the new authorization
+  checks. The socket protocol version remains 4, so a new client can connect
+  to a daemon started before the upgrade.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment
   (including any API keys in it). Prompts and agent output are stored as-is in

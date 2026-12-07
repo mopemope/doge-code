@@ -9,6 +9,9 @@ pub mod methods;
 pub mod model;
 pub mod rpc;
 
+/// Maximum stored agent ancestry supported by the daemon and MCP tools.
+pub const MAX_AGENT_DEPTH: u32 = 8;
+
 /// Major version of the daemon socket protocol. Clients and daemon must agree.
 pub const PROTOCOL_VERSION: u32 = 4;
 

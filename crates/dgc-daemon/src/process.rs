@@ -17,10 +17,13 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use dgc_protocol::ids::AgentId;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+use crate::spawn_registry::{Child, Command};
 
 /// Longest stdout line that is delivered; longer lines are discarded.
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -73,32 +76,37 @@ impl Default for ChildOptions<'_> {
 }
 
 impl ChildSpec {
-    fn spawn_with(&self, options: ChildOptions<'_>) -> Result<ChildProcess> {
-        let mut command = Command::new(&self.program);
-        command
-            .args(&self.args)
-            .envs(options.env.iter().map(|(key, value)| (*key, value)))
-            .stdin(options.stdin)
-            .stdout(options.stdout)
-            .stderr(options.stderr)
-            .process_group(0)
-            .kill_on_drop(false);
-        if let Some(dir) = options.cwd_fd {
-            // SAFETY: This closure calls only async-signal-safe fchdir and
-            // captures an open directory descriptor retained until exec.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::fchdir(dir.as_raw_fd()) == 0 {
-                        Ok(())
-                    } else {
-                        Err(io::Error::last_os_error())
-                    }
-                });
+    fn spawn_with(
+        &self,
+        options: ChildOptions<'_>,
+        agent: Option<AgentId>,
+    ) -> Result<ChildProcess> {
+        let command = Command::new(&self.program).configure(|command| {
+            command
+                .args(&self.args)
+                .envs(options.env.iter().map(|(key, value)| (*key, value)))
+                .stdin(options.stdin)
+                .stdout(options.stdout)
+                .stderr(options.stderr)
+                .process_group(0)
+                .kill_on_drop(false);
+            if let Some(dir) = options.cwd_fd {
+                // SAFETY: This closure calls only async-signal-safe fchdir and
+                // captures an open directory descriptor retained until exec.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::fchdir(dir.as_raw_fd()) == 0 {
+                            Ok(())
+                        } else {
+                            Err(io::Error::last_os_error())
+                        }
+                    });
+                }
+            } else {
+                command.current_dir(&self.cwd);
             }
-        } else {
-            command.current_dir(&self.cwd);
-        }
-        let child = command.spawn().map_err(|source| ProcessError::Spawn {
+        });
+        let child = command.spawn(agent).map_err(|source| ProcessError::Spawn {
             program: self.program.clone(),
             source,
         })?;
@@ -174,10 +182,18 @@ impl ChildProcess {
     /// Spawn `spec` with piped stdio. Must be called inside a tokio runtime
     /// (the stdout/stderr reader tasks are spawned here).
     pub fn spawn(spec: ChildSpec) -> Result<(Self, ChildIo)> {
-        let mut process = spec.spawn_with(ChildOptions::default())?;
+        Self::spawn_piped(spec, None)
+    }
+
+    pub(crate) fn spawn_provider(spec: ChildSpec, agent: AgentId) -> Result<(Self, ChildIo)> {
+        Self::spawn_piped(spec, Some(agent))
+    }
+
+    fn spawn_piped(spec: ChildSpec, agent: Option<AgentId>) -> Result<(Self, ChildIo)> {
+        let mut process = spec.spawn_with(ChildOptions::default(), agent)?;
         let child = &mut process.child;
         let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+            (child.take_stdin(), child.take_stdout(), child.take_stderr())
         else {
             return Err(ProcessError::MissingPipe("stdio"));
         };
@@ -204,14 +220,17 @@ impl ChildProcess {
         env: &[(&str, OsString)],
         cwd_fd: File,
     ) -> Result<(Self, ChildStdout, ChildStderr)> {
-        let mut process = spec.spawn_with(ChildOptions {
-            env,
-            stdin: Stdio::null(),
-            cwd_fd: Some(cwd_fd),
-            ..ChildOptions::default()
-        })?;
+        let mut process = spec.spawn_with(
+            ChildOptions {
+                env,
+                stdin: Stdio::null(),
+                cwd_fd: Some(cwd_fd),
+                ..ChildOptions::default()
+            },
+            None,
+        )?;
         let (Some(stdout), Some(stderr)) =
-            (process.child.stdout.take(), process.child.stderr.take())
+            (process.child.take_stdout(), process.child.take_stderr())
         else {
             return Err(ProcessError::MissingPipe("output"));
         };

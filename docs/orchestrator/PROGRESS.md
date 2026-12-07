@@ -18,6 +18,7 @@
 
 ## 現在の作業
 
+- 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
 - 検証（Linux、Rust 1.99.0）: 修正前に新規 2 テストがそれぞれ誤受理で失敗。修正後は `bash scripts/verify.sh test rejects_invalid_model` が 3 件成功、`bash scripts/verify.sh rust` が fmt・Clippy・792 テスト成功、`bash scripts/verify.sh guidance` が成功。ローカル検証では実プロバイダと macOS は未実行。
@@ -32,7 +33,7 @@
 - Part 2 の受け入れで、信頼済みの `dgc.json` を変更した場合の起動拒否を `script_file_changed` に揃えた。初回の未信頼は `script_untrusted`。両方に信頼コマンドの案内を表示する。
 - Part 2 で Claude 2.1.334 と Codex 0.173.0 の dgc 経由の受け入れ A〜H を確認した。不正モデル、Claude の UUID 付き入力と開始前中断、MCP の親子承認、TUI の承認制限を確認済み。未観測の中断順序は下表に記録した。
 - 次はフェーズ A の保留項目を扱う。Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文と、idle 送信時の `user (queue)` 表示を確認する。その後、フェーズ B の方式を決める。
-- 2026-12-02 に読み取りのみの監査を 3 本行い、保留台帳に無い改善候補を [improvements.md](improvements.md) に優先度付きで記録した。高はエージェントレコードの削除手段がなく `agent.list` が 1 MiB を超えると一覧が失敗すること、サンドボックス内の Codex がソケット経由で自己承認できるか（要実機確認）、デーモン異常終了時の孤児プロセス、権限待ちの通知、ログ前方ページの全走査。次の作業はこの表とフェーズ A の保留項目から選ぶ。
+- 2026-12-02 に読み取りのみの監査を 3 本行い、保留台帳に無い改善候補を優先度付きで記録した。高 2 のソケット認可は対応済み。高の残件はエージェントレコード削除と一覧の応答上限、デーモン異常終了時の孤児プロセス、権限待ちの通知、ログ前方ページの全走査。[改善候補](improvements.md)
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
 
@@ -151,6 +152,12 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
+- 2026-12-07（ソケット認可の導入とレビュー対応）: 接続受理時のプロセス系譜と保存済みの親 ID で認可する。子孫への状態変更は、呼び出し元が MCP 有効かつ未アーカイブの場合に限る。拒否は既存の形式で `FORBIDDEN`（`-32011`）を返せるため、プロトコル版は 4 のまま。アップグレード時はデーモンを再起動して認可を有効にする。履歴取得と購読の補完は読み取り専用にし、信頼ディレクトリを準備する `script.list` はユーザー接続に限る。
+- 2026-12-07（停止時の孤児回収）: Linux の正常停止では、プロバイダーとスクリプトの停止後に登録外の子を終了・回収し、引き取った子孫を再走査する。独自セッションのリーダーでは、登録済みの子がいないグループも終了対象にする。回収は時間と回数で制限する。SIGKILL、OOM、クラッシュ後に生存した子孫はデーモンの外へ引き取られ、次のデーモンにユーザーとして分類されうる。起動時の永続的な回収は cgroup または systemd scope で管理する案を追跡する。[改善候補 高 3](improvements.md#daemon-abnormal-exit)
+- 2026-12-07（プロセスの識別と回収）: Linux の専用デーモンだけを subreaper にし、生成・登録と回収をプロセス共通のロックで調整する。回収器は `/proc` を分割して調べ、管理する待機ハンドルがない孤児を PID 指定で回収する。Linux では `SO_PEERPIDFD` を優先し、利用できない場合は受理と同じ tick 以前に起動して再照合時にも生存するピアを分類する。後者では受理までの待ち時間と tick の丸めの間に PID が再利用されると誤認しうる。macOS は `LOCAL_PEERPID` と `proc_pidinfo` を使うベストエフォートの系譜確認で、他の Unix は UID で照合する。固定済みの `libc` と Tokio で実装した。[Linux の subreaper](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html) [proc_pid_stat(5)](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
+
+- 2026-12-07（ソケット認可の停止処理、再レビュー対応）: 停止の期限内に応答しない actor は中止して完了を最大 2 秒待つ。provider セッションの破棄でプロセスグループが終了し、別セッションの子孫がデーモンに引き取られてから孤児回収に入る。停止時に中止した actor は `failed` ではなく `stopped` として記録する。subreaper 有効化時点の直接の子（PID と開始時刻）は dgc が起動していないため終了させない。`EPERM` で終了できない子孫は一度だけ件数を警告して回収を続ける。前面の `dgc daemon run` は SIGHUP も正常停止として扱う。範囲付き操作は呼び出し元が `stopped`、`failed`、`archived` のいずれでもない場合に限る。`dgc daemon stop` の待機は、デーモン側の停止上限（`SHUTDOWN_BOUND`、スクリプトの出力回収 1 秒を含む 18.5 秒）を共有する。起動中のエージェントを待つスケジュール実行には上限がなく、README に例外として記載した。`nohup` で SIGHUP が無視されている場合は無視を維持する。孤児回収は、中止した provider がまだ生存している間は走査を続け、グループ終了後に付け替わる子孫を取りこぼさない。Codex への委譲は実装途中で「cybersecurity risk」として打ち切られたため、Codex が先に書いたテストに合わせて実装を直接行った。
+- 2026-12-02（ユーザー決定、ソケット認可）: Codex の `workspace-write` からソケットに接続できることを観測し、同一 UID 内も一律に同等とする設計 §9 の当初方針を変更した。監督下のエージェントに許可するのは読み取り RPC と MCP 相当の子孫操作。macOS はベストエフォートとする。[設計 §9](../superpowers/specs/2026-11-25-orchestrator-design.md#9-セキュリティ要件受け入れ条件)
 - 2026-12-02（wire 再記録のレビュー対応）: Claude の各 `user` に UUID v4 を付け、`still_queued` の一致する UUID を特定の旧入力が残っている証拠として扱う。入力 UUID の生成・照合に、既存のワークスペース依存 `uuid`（`v4` のみ）を dgc-daemon に追加した。空配列でも全体 20 秒以内かつ応答後最長 1 秒、旧結果を待つ。明示的な空配列で旧結果が来なければ、次の入力を送った後の最初の `system/init` を置換の開始と推定する。フィールド省略や非空配列からの UUID の欠落では、この推定を有効にしない。
 - 2026-12-02（Part 2 の記述訂正）: Claude 2.1.334 の UUID 付きの開始前中断で、`still_queued: []` の後に旧 `init` と `aborted_streaming` の結果を観測した。`system/init` の能力名 `interrupt_cancel_queued_v1` と `interrupt_requeue_taken_v1` も踏まえると、空配列はキュー内で取り消されて出力しない入力と、CLI がすでに取り出して中断結果を出す入力の両方に整合する。これは CLI の内部動作についての仮説。猶予後の旧 `init` を正確に区別する候補として、`--replay-user-messages` で同じ UUID が `system/init` より前に返り、単なる受領とターンの開始を見分けられるかを確認する。2.1.334 の中断での順序は未検証。[Claude Agent SDK の実装](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/client.py)
 
@@ -823,6 +830,21 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- <a id="監督プロセスからのソケット認可"></a> 2026-12-07 監督プロセスからのソケット認可の導入（Linux、Rust 1.99.0）。
+  - 2026-12-02 の記録では、Codex 0.173.0 の `workspace-write` で承認要求なしに `dgc permit ls --json` が応答した。ホスト PID の系譜は Codex のサンドボックスを経由して app-server とデーモンに到達した。`read-only` では `EPERM`、Codex の `untrusted` と Claude の既定モードでは承認要求を観測した。
+  - 導入時は `bash scripts/verify.sh test socket_auth` の 12 件と `bash scripts/verify.sh rust` の整形・Clippy・858 件が成功した。`bash scripts/verify.sh guidance` は文書・ログの検査と Python テスト 40 件が成功。ユーザー専用 RPC の判定を一時的に緩めると Linux の統合 2 件が失敗し、元の判定では両方成功した。
+- 2026-12-07 ソケット認可のレビュー対応（Linux、Rust 1.99.0）。
+  - MCP の 7 ツール、MCP 無効またはアーカイブ済みの呼び出し元の拒否、受理時刻フォールバック、停止時の孤児の終了と回収を確認した。停止時の回収を無効にした一時ビルドでは、同じ PID と開始時刻の孤児が生存して統合テストが失敗した。
+  - `bash scripts/verify.sh test socket_auth` は 17 件、`cargo fmt --all` と `bash scripts/verify.sh rust` は整形・Clippy・863 件が成功。`bash scripts/verify.sh guidance` の文書・ログ検査と Python テスト 40 件、`git diff --check` も成功。実プロバイダーと macOS の検証は次の作業に残した。
+- 2026-12-07 ソケット認可の実プロバイダ確認（Linux 7.3.8、`d4dec4c` のデバッグビルド、PASS）。Codex CLI 0.174.0（`gpt-6-luna`）と Claude Code 2.1.337（`haiku`、dgc の表示は untested）。使い捨て Git リポジトリと一時 `DGC_STATE_ROOT`、デーモン環境の `CLAUDE*` 0 件。自動承認モードは使っていない。
+  - Codex `workspace-write`（承認要求なしで実行）: エージェントが実行した `dgc permit allow <実在しない ID>` は `daemon error -32011: not allowed from a supervised agent's process`、終了コード 1。同じコマンド内の `dgc --json permit ls` は成功した。
+  - Codex `workspace-write --mcp`: MCP の `create_agent` と `wait_agent` は Codex が承認を求め、要約を確認してユーザー接続から許可した。子は `parent_id` が親、`workspace-write`、自動承認なしで作成され、`last_answer` は `ok`。
+  - Claude `manual --mcp`: `mcp__dgc__create_agent` と `mcp__dgc__wait_agent` を許可し、子は `parent_id` が親、自動承認なしで作成され `ok` と応答した。
+  - デーモン停止後に dgc 由来のプロセスは残らず、一時ディレクトリを削除した。macOS の検証は CI に残る。
+- 2026-12-07 ソケット認可の再レビュー対応（Linux、Rust 1.99.0）。
+  - 追加テスト: 停止に応答しない provider の別セッション子孫が `dgc daemon stop` 後に残らないこと、起動前からの子が停止後も生存すること、前面デーモンの SIGHUP 停止、停止・失敗・アーカイブ済みの呼び出し元からの範囲付き操作の拒否。
+  - `bash scripts/verify.sh test socket_auth` は 21 件成功。停止時の actor 中止を一時的に無効にすると、応答しない provider のテストで子孫が生存して失敗し、戻すと成功した。SIGHUP の無視判定を外すと、`nohup` 相当のデーモンが停止してテストが失敗した。
 
 - 2026-12-02 Part 2 実プロバイダ受け入れ（Linux、Rust 1.99.0）。Claude Code 2.1.334 と Codex CLI 0.173.0 の両方を `tested` と表示。送信は Claude 21、Codex 26 件（再試行・中断・親子・不正モデル拒否を含む）。Codex は `model/list` で確認した `gpt-6-luna`、`low`。使い捨て Git リポジトリ 3 件、専用状態と設定、子環境の `CLAUDE*` 0 件。
 

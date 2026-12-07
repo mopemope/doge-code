@@ -1,7 +1,7 @@
 //! Filesystem locations used by the daemon, resolved from the environment.
 
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -128,8 +128,17 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         Err(err) => return Err(err),
     }
 
-    // Open without following symlinks so the checks below apply to the very
-    // directory we then chmod, even if the path is swapped in between.
+    let dir = open_owned_dir(path)?;
+    if dir.metadata()?.permissions().mode() & 0o777 != 0o700 {
+        dir.set_permissions(Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Check an existing directory without creating it or changing its mode.
+pub(crate) fn open_owned_dir(path: &Path) -> io::Result<File> {
+    // Open without following symlinks so the metadata belongs to the opened
+    // directory, even if its path changes during the check.
     let dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -140,10 +149,7 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     if meta.uid() != euid {
         return Err(refused(path, "it is owned by another user"));
     }
-    if meta.permissions().mode() & 0o777 != 0o700 {
-        dir.set_permissions(Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    Ok(dir)
 }
 
 #[cfg(test)]

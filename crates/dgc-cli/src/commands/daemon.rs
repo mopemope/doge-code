@@ -10,7 +10,7 @@ use dgc_client::{Client, ClientError};
 use dgc_daemon::config::DaemonConfig;
 use dgc_daemon::lock::{InstanceLock, LockError, terminate_running_daemon};
 use dgc_daemon::paths::DaemonPaths;
-use dgc_daemon::run_daemon;
+use dgc_daemon::run_daemon_process;
 use dgc_protocol::methods::{DAEMON_SHUTDOWN, DAEMON_STATUS, DaemonStatus};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -20,8 +20,9 @@ use super::stdout::write_line;
 use super::{CliResult, connect_or_spawn, resolve_paths};
 use crate::output;
 
-/// How long `stop` waits for the daemon to release the socket and the lock.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long `stop` waits for the daemon to release the socket and the lock:
+/// the daemon's whole bounded shutdown.
+const STOP_WAIT: Duration = dgc_daemon::server::SHUTDOWN_BOUND;
 const STOP_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Subcommand)]
@@ -88,17 +89,30 @@ async fn run_foreground(paths: &DaemonPaths) -> CliResult<ExitCode> {
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
+    // Closing the terminal of a foreground daemon also runs the cleanup,
+    // unless SIGHUP was ignored by the parent (`nohup dgc daemon run`).
+    let mut sighup = if dgc_daemon::sighup_ignored() {
+        None
+    } else {
+        Some(signal(SignalKind::hangup())?)
+    };
     let trigger = shutdown.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = sigterm.recv() => {}
             _ = sigint.recv() => {}
+            _ = async {
+                match sighup.as_mut() {
+                    Some(sighup) => sighup.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
         trigger.send_replace(true);
     });
 
     // run_daemon logs through tracing; a failure is also printed by `main`.
-    run_daemon(paths.clone(), config, shutdown).await?;
+    run_daemon_process(paths.clone(), config, shutdown).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -146,7 +160,11 @@ async fn stop(paths: &DaemonPaths) -> CliResult<ExitCode> {
     let deadline = Instant::now() + STOP_WAIT;
     while !(socket_gone(&paths.socket) && lock_free(&paths.state_dir)) {
         if Instant::now() >= deadline {
-            return Err("daemon did not stop within 5 s".into());
+            return Err(format!(
+                "daemon did not stop within {:.1} s",
+                STOP_WAIT.as_secs_f64()
+            )
+            .into());
         }
         tokio::time::sleep(STOP_POLL).await;
     }

@@ -9,43 +9,75 @@ use crate::model::{
     Decision, Isolation, ProviderKind, ScheduleState, ScheduleTarget, SendBehavior, Workspace,
 };
 
-pub const HELLO: &str = "hello";
-pub const DAEMON_STATUS: &str = "daemon.status";
-pub const DAEMON_SHUTDOWN: &str = "daemon.shutdown";
-pub const PROJECT_ADD: &str = "project.add";
-pub const PROJECT_LIST: &str = "project.list";
-pub const PROJECT_REMOVE: &str = "project.remove";
-pub const WORKSPACE_CREATE: &str = "workspace.create";
-pub const WORKSPACE_LIST: &str = "workspace.list";
-pub const WORKSPACE_ARCHIVE: &str = "workspace.archive";
-pub const PROFILE_LIST: &str = "profile.list";
-pub const AGENT_HANDOFF: &str = "agent.handoff";
+// One list defines the wire constants and the closed set used by the daemon.
+macro_rules! rpc_methods {
+    ($($variant:ident => $constant:ident = $wire:literal),+ $(,)?) => {
+        $(pub const $constant: &str = $wire;)+
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum RpcMethod {
+            $($variant),+
+        }
+
+        impl RpcMethod {
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($constant => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $constant,)+
+                }
+            }
+        }
+    };
+}
+
+rpc_methods! {
+    Hello => HELLO = "hello",
+    DaemonStatus => DAEMON_STATUS = "daemon.status",
+    DaemonShutdown => DAEMON_SHUTDOWN = "daemon.shutdown",
+    ProjectAdd => PROJECT_ADD = "project.add",
+    ProjectList => PROJECT_LIST = "project.list",
+    ProjectRemove => PROJECT_REMOVE = "project.remove",
+    WorkspaceCreate => WORKSPACE_CREATE = "workspace.create",
+    WorkspaceList => WORKSPACE_LIST = "workspace.list",
+    WorkspaceArchive => WORKSPACE_ARCHIVE = "workspace.archive",
+    ProfileList => PROFILE_LIST = "profile.list",
+    AgentHandoff => AGENT_HANDOFF = "agent.handoff",
+    AgentCreate => AGENT_CREATE = "agent.create",
+    AgentList => AGENT_LIST = "agent.list",
+    AgentGet => AGENT_GET = "agent.get",
+    AgentSend => AGENT_SEND = "agent.send",
+    AgentInterrupt => AGENT_INTERRUPT = "agent.interrupt",
+    AgentArchive => AGENT_ARCHIVE = "agent.archive",
+    AgentResume => AGENT_RESUME = "agent.resume",
+    AgentEvents => AGENT_EVENTS = "agent.events",
+    ScheduleCreate => SCHEDULE_CREATE = "schedule.create",
+    ScheduleList => SCHEDULE_LIST = "schedule.list",
+    ScheduleGet => SCHEDULE_GET = "schedule.get",
+    SchedulePause => SCHEDULE_PAUSE = "schedule.pause",
+    ScheduleResume => SCHEDULE_RESUME = "schedule.resume",
+    ScheduleRun => SCHEDULE_RUN = "schedule.run",
+    ScheduleRemove => SCHEDULE_REMOVE = "schedule.remove",
+    ScriptList => SCRIPT_LIST = "script.list",
+    ScriptTrust => SCRIPT_TRUST = "script.trust",
+    ScriptStart => SCRIPT_START = "script.start",
+    ScriptStop => SCRIPT_STOP = "script.stop",
+    ScriptLogs => SCRIPT_LOGS = "script.logs",
+    PermissionList => PERMISSION_LIST = "permission.list",
+    PermissionRespond => PERMISSION_RESPOND = "permission.respond",
+    Subscribe => SUBSCRIBE = "subscribe",
+    Unsubscribe => UNSUBSCRIBE = "unsubscribe",
+}
+
 /// INVALID_STATE message when the current handoff differs from the preview.
 pub const HANDOFF_CHANGED: &str = "handoff_changed";
-pub const AGENT_CREATE: &str = "agent.create";
-pub const AGENT_LIST: &str = "agent.list";
-pub const AGENT_GET: &str = "agent.get";
-pub const AGENT_SEND: &str = "agent.send";
-pub const AGENT_INTERRUPT: &str = "agent.interrupt";
-pub const AGENT_ARCHIVE: &str = "agent.archive";
-pub const AGENT_RESUME: &str = "agent.resume";
-pub const AGENT_EVENTS: &str = "agent.events";
-pub const SCHEDULE_CREATE: &str = "schedule.create";
-pub const SCHEDULE_LIST: &str = "schedule.list";
-pub const SCHEDULE_GET: &str = "schedule.get";
-pub const SCHEDULE_PAUSE: &str = "schedule.pause";
-pub const SCHEDULE_RESUME: &str = "schedule.resume";
-pub const SCHEDULE_RUN: &str = "schedule.run";
-pub const SCHEDULE_REMOVE: &str = "schedule.remove";
-pub const SCRIPT_LIST: &str = "script.list";
-pub const SCRIPT_TRUST: &str = "script.trust";
-pub const SCRIPT_START: &str = "script.start";
-pub const SCRIPT_STOP: &str = "script.stop";
-pub const SCRIPT_LOGS: &str = "script.logs";
-pub const PERMISSION_LIST: &str = "permission.list";
-pub const PERMISSION_RESPOND: &str = "permission.respond";
-pub const SUBSCRIBE: &str = "subscribe";
-pub const UNSUBSCRIBE: &str = "unsubscribe";
 
 /// Notification carrying one `AgentEvent` as its params.
 pub const NOTIFY_EVENT: &str = "event";

@@ -30,10 +30,10 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use dgc_protocol::chunk_text;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, PermissionId, WorkspaceId};
 use dgc_protocol::methods::{
@@ -45,8 +45,10 @@ use dgc_protocol::model::{
     Workspace, WorkspaceState,
 };
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE, NOT_FOUND};
+use dgc_protocol::{MAX_AGENT_DEPTH, chunk_text};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, RwLockWriteGuard, broadcast, mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout_at};
 use tracing::{info, warn};
 
@@ -54,7 +56,7 @@ mod actor;
 
 use self::actor::{Command, Launch, Start, run_actor};
 use crate::config::{DaemonConfig, ProfileConfig};
-use crate::events_log::{EventLog, EventLogError};
+use crate::events_log::{EventHistory, EventLog, EventLogError};
 use crate::paths::{DaemonPaths, ensure_private_dir};
 use crate::provider::{McpLaunch, ProviderAdapter, ProviderError, non_auto_default_mode};
 use crate::store::{Store, write_atomic};
@@ -74,7 +76,10 @@ const MAX_MODEL_BYTES: usize = 256;
 /// How long archive (and a failing agent) waits for its session to end.
 const SESSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Extra time `shutdown_all` gives actors beyond the session grace.
-const SHUTDOWN_MARGIN: Duration = Duration::from_millis(500);
+pub(crate) const SHUTDOWN_MARGIN: Duration = Duration::from_millis(500);
+/// After the shutdown deadline, aborted actors get this long to drop their
+/// provider sessions (which kills each provider's process group).
+pub const ACTOR_ABORT_WAIT: Duration = Duration::from_secs(2);
 /// Default bound on `ProviderAdapter::start`.
 pub const PROVIDER_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default bound on each `ProviderSession` call other than `shutdown`.
@@ -341,6 +346,10 @@ struct Shared {
     live: Mutex<HashMap<AgentId, mpsc::Sender<Command>>>,
     logs: Mutex<LogCache>,
     permissions: Mutex<HashMap<PermissionId, PendingEntry>>,
+    /// Actor tasks by agent. Lock order: `live` before `actors`.
+    actors: Mutex<HashMap<AgentId, AbortHandle>>,
+    /// Set by `shutdown_all`; actors cancelled after it are stopped, not failed.
+    shutting_down: AtomicBool,
 }
 
 impl Shared {
@@ -384,6 +393,9 @@ impl Shared {
         lock(&self.logs).mark_live(&id);
         let shared = Arc::clone(self);
         let actor = tokio::spawn(run_actor(Arc::clone(self), launch, commands));
+        let abort = actor.abort_handle();
+        let task = abort.id();
+        lock(&self.actors).insert(id.clone(), abort);
         tokio::spawn(async move {
             // The actor future (including the provider session) has dropped
             // by the time the join completes.
@@ -394,6 +406,10 @@ impl Shared {
                 Err(_) => "cancelled",
             };
             shared.actor_stopped(&id, &identity, kind);
+            let mut actors = lock(&shared.actors);
+            if actors.get(&id).is_some_and(|handle| handle.id() == task) {
+                actors.remove(&id);
+            }
         });
     }
 
@@ -409,10 +425,18 @@ impl Shared {
             // This actor finished normally and a resume already replaced it.
             return;
         }
-        warn!(agent_id = %id, kind, "agent actor stopped unexpectedly");
+        let aborted_at_shutdown = kind == "cancelled" && self.shutting_down.load(Ordering::SeqCst);
+        if aborted_at_shutdown {
+            info!(agent_id = %id, "agent actor aborted at shutdown");
+        } else {
+            warn!(agent_id = %id, kind, "agent actor stopped unexpectedly");
+        }
         self.cancel_pending(id);
         self.unregister_live(&mut live, id);
         match self.store.get_agent(id) {
+            Ok(Some(mut agent)) if aborted_at_shutdown => {
+                self.record_final_state(&mut agent, AgentState::Stopped);
+            }
             Ok(Some(mut agent)) => {
                 agent.last_error = Some("actor stopped unexpectedly".to_owned());
                 self.record_final_state(&mut agent, AgentState::Failed);
@@ -656,6 +680,8 @@ impl AgentManager {
                 live: Mutex::new(HashMap::new()),
                 logs: Mutex::new(LogCache::default()),
                 permissions: Mutex::new(HashMap::new()),
+                actors: Mutex::new(HashMap::new()),
+                shutting_down: AtomicBool::new(false),
             }),
             workspace_starts: Arc::default(),
             #[cfg(test)]
@@ -1169,6 +1195,23 @@ impl AgentManager {
         self.load(id)
     }
 
+    pub(crate) fn is_strict_descendant(&self, caller: &AgentId, target: &AgentId) -> bool {
+        if caller == target {
+            return false;
+        }
+        let mut current = target.clone();
+        for _ in 0..MAX_AGENT_DEPTH {
+            let Some(parent) = self.load(&current).ok().and_then(|agent| agent.parent_id) else {
+                return false;
+            };
+            if &parent == caller {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
     pub fn list(&self) -> Result<Vec<Agent>, AgentError> {
         self.shared.store.list_agents().map_err(storage)
     }
@@ -1205,9 +1248,9 @@ impl AgentManager {
 
     /// One page of stored events, from a sequence cursor or the end of the log.
     pub fn events_page(&self, params: &AgentEventsParams) -> Result<Vec<AgentEvent>, AgentError> {
-        self.read_events(params, |log| match params.tail {
-            Some(n) => log.read_tail(n.min(MAX_EVENTS_LIMIT)),
-            None => log.read_page(params.since_seq, params.clamped_limit()),
+        self.read_events(params, |history| match params.tail {
+            Some(n) => history.tail(n.min(MAX_EVENTS_LIMIT), None),
+            None => history.page(params.since_seq, params.clamped_limit()),
         })
     }
 
@@ -1215,21 +1258,24 @@ impl AgentManager {
         &self,
         params: &AgentEventsParams,
     ) -> Result<Vec<AgentEvent>, AgentError> {
-        self.read_events(params, |log| {
-            log.read_before(params.since_seq, params.clamped_limit())
+        self.read_events(params, |history| {
+            history.tail(params.clamped_limit(), Some(params.since_seq))
         })
     }
 
     fn read_events(
         &self,
         params: &AgentEventsParams,
-        read: impl FnOnce(&EventLog) -> Result<Vec<AgentEvent>, EventLogError>,
+        read: impl FnOnce(&EventHistory) -> Result<Vec<AgentEvent>, EventLogError>,
     ) -> Result<Vec<AgentEvent>, AgentError> {
         self.load(&params.agent_id)?;
         let slot = self.shared.log_slot(&params.agent_id);
-        let mut slot = lock(&slot);
-        let log = self.shared.open_log(&params.agent_id, &mut slot)?;
-        read(log).map_err(storage)
+        // Keep both generations stable while reading, without creating or
+        // repairing logs merely because a client requested history.
+        let _guard = lock(&slot);
+        let history =
+            EventHistory::open(&self.shared.agent_dir(&params.agent_id)).map_err(storage)?;
+        read(&history).map_err(storage)
     }
 
     /// At daemon start no provider process exists: mark agents stored as
@@ -1275,26 +1321,57 @@ impl AgentManager {
     }
 
     /// Shut down every live session (daemon exit). Agents become `stopped`.
-    /// Waits at most `grace` plus a short margin.
+    /// Waits at most `grace` plus a short margin, then aborts actors that
+    /// did not answer and waits up to `ACTOR_ABORT_WAIT` for all actors.
     pub async fn shutdown_all(&self, grace: Duration) {
+        self.shared.shutting_down.store(true, Ordering::SeqCst);
         let senders: Vec<(AgentId, mpsc::Sender<Command>)> = lock(&self.shared.live)
             .iter()
             .map(|(id, sender)| (id.clone(), sender.clone()))
             .collect();
         let deadline = Instant::now() + grace + SHUTDOWN_MARGIN;
         let mut answers = Vec::with_capacity(senders.len());
+        let mut stuck = Vec::new();
         for (id, sender) in senders {
             let (reply, answer) = oneshot::channel();
             match timeout_at(deadline, sender.send(Command::Shutdown { grace, reply })).await {
                 Ok(Ok(())) => answers.push((id, answer)),
                 Ok(Err(_)) => {} // Already ended.
-                Err(_) => warn!(agent_id = %id, "agent did not accept shutdown in time"),
+                Err(_) => {
+                    warn!(agent_id = %id, "agent did not accept shutdown in time");
+                    stuck.push(id);
+                }
             }
         }
         for (id, answer) in answers {
             if timeout_at(deadline, answer).await.is_err() {
                 warn!(agent_id = %id, "agent did not shut down in time");
+                stuck.push(id);
             }
+        }
+        // An actor stuck in a provider call still owns its session. Aborting
+        // it drops the session, which kills the provider's process group, so
+        // detached descendants are reparented to the daemon (a subreaper on
+        // Linux) while it can still stop them.
+        {
+            let actors = lock(&self.shared.actors);
+            for id in &stuck {
+                if let Some(handle) = actors.get(id) {
+                    handle.abort();
+                }
+            }
+        }
+        let abort_deadline = Instant::now() + ACTOR_ABORT_WAIT;
+        loop {
+            let remaining = lock(&self.shared.actors).len();
+            if remaining == 0 {
+                break;
+            }
+            if Instant::now() >= abort_deadline {
+                warn!(remaining, "agent actors still running after shutdown");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -1350,8 +1427,12 @@ mod tests {
         std::fs::create_dir(&workspace_path).expect("workspace directory");
         assert!(
             local_command("git", &workspace_path)
-                .args(["init", "-q"])
-                .status()
+                .configure(|git| {
+                    git.args(["init", "-q"]);
+                })
+                .spawn(None)
+                .expect("spawn git init")
+                .wait()
                 .await
                 .expect("git init")
                 .success()
