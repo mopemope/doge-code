@@ -1292,3 +1292,26 @@ async fn schedule_list_fits_the_wire_at_the_field_limits() {
         wire.len()
     );
 }
+
+#[tokio::test]
+async fn schedule_titles_are_bounded() {
+    let h = Harness::default();
+    let prompt = "あ".repeat(6_000);
+    let schedule = h
+        .manager
+        .create_at(
+            ScheduleCreateParams {
+                name: None,
+                prompt: prompt.clone(),
+                ..h.params()
+            },
+            NOW,
+        )
+        .await
+        .expect("create schedule");
+    h.manager.tick(DUE).await;
+    let id = h.read(&schedule).last_agent_id.expect("launched agent");
+    let agent = wait_state(&h.agents, &id, AgentState::Stopped).await;
+    h.shutdown().await;
+    assert_eq!(agent.title, prompt[..255]);
+}

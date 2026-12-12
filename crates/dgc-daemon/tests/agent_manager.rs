@@ -3682,3 +3682,65 @@ async fn handoff_reading_a_cold_log_does_not_block_unrelated_appends() {
         !appended
     );
 }
+
+#[tokio::test]
+async fn long_titles_are_cut_at_a_char_boundary() {
+    let h = Harness::new(DEFAULT);
+    let mut params = h.create_params("prompt");
+    let title = "あ".repeat(333) + "x";
+    params.title.clone_from(&title);
+    let created = h.manager.create(params).await.expect("create agent");
+    h.manager.shutdown_all(WAIT).await;
+    let stored = h.manager.get(&created.id).expect("stored agent");
+    assert_eq!(stored.title, title[..255]);
+}
+
+#[tokio::test]
+async fn oversized_labels_are_rejected() {
+    let h = Harness::new(DEFAULT);
+    let mut accepted = Vec::new();
+    for labels in [
+        (0..33).map(|i| (i.to_string(), String::new())).collect(),
+        BTreeMap::from([("x".repeat(65), String::new())]),
+        BTreeMap::from([("x".to_owned(), "é".repeat(128) + "x")]),
+    ] {
+        let mut params = h.create_params("prompt");
+        params.labels = labels;
+        match h.manager.create(params).await {
+            Ok(agent) => accepted.push(agent.id),
+            Err(err) => assert_eq!(err.code(), dgc_protocol::rpc::INVALID_PARAMS),
+        }
+    }
+    h.manager.shutdown_all(WAIT).await;
+    assert!(
+        accepted.is_empty(),
+        "accepted {} oversized label sets",
+        accepted.len()
+    );
+    assert!(h.manager.list().expect("list agents").is_empty());
+}
+
+#[test]
+fn legacy_titles_are_only_cut_in_rpc_responses() {
+    let h = Harness::new(DEFAULT);
+    let agent: Agent = serde_json::from_value(serde_json::json!({
+        "id": AgentId::generate(), "workspace_id": h.workspace.id,
+        "title": "é".repeat(200), "provider": "codex", "state": "stopped",
+        "created_at": "2026-11-25T00:00:00Z", "labels": {}, "auto_approve": false
+    }))
+    .expect("legacy agent");
+    h.store.put_agent(&agent).expect("store legacy agent");
+    let get = dgc_daemon::handlers::agent_get(&h.manager, serde_json::json!({"id": agent.id}))
+        .expect("get");
+    let list = dgc_daemon::handlers::agent_list(&h.manager, serde_json::json!({})).expect("list");
+    assert_eq!(get["title"].as_str().expect("get title").len(), 256);
+    assert_eq!(list["agents"][0]["title"], get["title"]);
+    assert_eq!(
+        h.store
+            .get_agent(&agent.id)
+            .expect("load")
+            .expect("stored agent")
+            .title,
+        agent.title
+    );
+}

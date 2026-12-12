@@ -98,13 +98,13 @@
 **Interfaces:**
 - Produces: `dgc_protocol::truncate_title(&str) -> String`（文字境界で `MAX_TITLE_BYTES` 以内）、`MAX_TITLE_BYTES`
 
-- [ ] Step 1: 失敗するテストを書く。
+- [x] Step 1: 失敗するテストを書く。
   - `long_titles_are_cut_at_a_char_boundary`: 1,000 B のマルチバイトのタイトルで create すると、記録のタイトルが 256 B 以内で有効な UTF-8 になり、元の文字列の前方一致になる。
   - `schedule_titles_are_bounded`: 6,000 文字の 1 行プロンプトを持つスケジュールの実行で作られたエージェントのタイトルが 256 B 以内になる。
   - `oversized_labels_are_rejected`: 33 組、または値が 257 B のラベルは `INVALID_PARAMS`。
-- [ ] Step 2: `bash scripts/verify.sh test long_titles_are_cut_at_a_char_boundary` などで FAIL を確認する。
-- [ ] Step 3: 実装する。既存の長いタイトルは、`agent.get` と `agent.list` の応答でだけ切る。
-- [ ] Step 4: テストが通ることを確かめ、コミットする。`fix(daemon): bound agent titles and labels`
+- [x] Step 2: `bash scripts/verify.sh test long_titles_are_cut_at_a_char_boundary` などで FAIL を確認する。
+- [x] Step 3: 実装する。既存の長いタイトルは、`agent.get` と `agent.list` の応答でだけ切る。
+- [x] Step 4: テストが通ることを確かめ、コミットする。`fix(daemon): bound agent titles and labels`
 
 ### Task 2: `agent.list` のページングとフィルタ
 

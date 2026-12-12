@@ -45,7 +45,10 @@ use dgc_protocol::model::{
     Workspace, WorkspaceState,
 };
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE, NOT_FOUND};
-use dgc_protocol::{MAX_AGENT_DEPTH, chunk_text};
+use dgc_protocol::{
+    MAX_AGENT_DEPTH, MAX_AGENT_LABELS, MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, chunk_text,
+    truncate_title,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, RwLockWriteGuard, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -880,6 +883,16 @@ impl AgentManager {
         workspace: Workspace,
     ) -> Result<Agent, AgentError> {
         let kind = self.resolve_target(&mut params)?;
+        if params.labels.len() > MAX_AGENT_LABELS
+            || params.labels.iter().any(|(key, value)| {
+                key.len() > MAX_LABEL_KEY_BYTES || value.len() > MAX_LABEL_VALUE_BYTES
+            })
+        {
+            return Err(AgentError::InvalidParams(format!(
+                "labels allow at most {MAX_AGENT_LABELS} entries, with keys of up to \
+                 {MAX_LABEL_KEY_BYTES} bytes and values of up to {MAX_LABEL_VALUE_BYTES} bytes"
+            )));
+        }
         if params.parent_id.is_some() && params.mode.is_none() {
             params.mode = Some(non_auto_default_mode(kind).to_owned());
         }
@@ -896,7 +909,7 @@ impl AgentManager {
         let mut agent = Agent {
             id,
             workspace_id: params.workspace_id,
-            title: params.title,
+            title: truncate_title(&params.title),
             provider: kind,
             model: params.model,
             mode: params.mode,
@@ -967,10 +980,7 @@ impl AgentManager {
         params: AgentHandoffParams,
     ) -> Result<AgentHandoffResult, AgentError> {
         let (source, workspace) = self.handoff_source(&params.agent_id)?;
-        let title = crate::handoff::strip_controls(source.title.lines().next().unwrap_or_default())
-            .chars()
-            .take(120)
-            .collect::<String>();
+        let title = crate::handoff::strip_controls(source.title.lines().next().unwrap_or_default());
         let mut create = AgentCreateParams {
             workspace_id: workspace.id.clone(),
             title: format!("handoff: {title}"),

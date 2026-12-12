@@ -13,6 +13,7 @@ use dgc_protocol::methods::{
 };
 use dgc_protocol::model::AgentState;
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, RpcError};
+use dgc_protocol::truncate_title;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -233,13 +234,19 @@ pub fn agent_list(agents: &AgentManager, params: Value) -> Result<Value, RpcErro
         .list()?
         .into_iter()
         .filter(|agent| params.include_archived || agent.state != AgentState::Archived)
+        .map(|mut agent| {
+            agent.title = truncate_title(&agent.title);
+            agent
+        })
         .collect();
     Ok(json!({ "agents": listed }))
 }
 
 pub fn agent_get(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
     let params: AgentIdParams = parse(params)?;
-    encode(&agents.get(&params.id)?)
+    let mut agent = agents.get(&params.id)?;
+    agent.title = truncate_title(&agent.title);
+    encode(&agent)
 }
 
 pub async fn agent_send(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
