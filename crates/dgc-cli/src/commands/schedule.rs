@@ -57,6 +57,9 @@ pub enum ScheduleCommand {
         /// Provider permission mode.
         #[arg(long, value_name = "MODE")]
         mode: Option<String>,
+        /// Archive each new agent after its scheduled run finishes successfully.
+        #[arg(long)]
+        archive_when_done: bool,
         #[command(flatten)]
         options: CreateOptions,
     },
@@ -100,6 +103,7 @@ pub async fn run(command: ScheduleCommand, json: bool) -> CliResult<ExitCode> {
             profile,
             model,
             mode,
+            archive_when_done,
             options,
         } => {
             let target = ScheduleTargetParams::NewAgent {
@@ -109,7 +113,7 @@ pub async fn run(command: ScheduleCommand, json: bool) -> CliResult<ExitCode> {
                 model,
                 mode,
             };
-            create(&mut client, target, options, json).await?;
+            create(&mut client, target, options, archive_when_done, json).await?;
         }
         ScheduleCommand::Ls => list(&mut client, ScheduleKind::NewAgent, json).await?,
         ScheduleCommand::Show { id } => show(&mut client, id, json).await?,
@@ -136,7 +140,7 @@ pub async fn heartbeat(command: HeartbeatCommand, json: bool) -> CliResult<ExitC
     match command {
         HeartbeatCommand::Create { agent, options } => {
             let target = ScheduleTargetParams::Agent { agent_id: agent };
-            create(&mut client, target, options, json).await?;
+            create(&mut client, target, options, false, json).await?;
         }
         HeartbeatCommand::Ls => list(&mut client, ScheduleKind::Agent, json).await?,
         HeartbeatCommand::Show { id } => show(&mut client, id, json).await?,
@@ -159,6 +163,7 @@ async fn create(
     client: &mut Client,
     target: ScheduleTargetParams,
     options: CreateOptions,
+    archive_when_done: bool,
     json: bool,
 ) -> CliResult<()> {
     let heartbeat_mode = match &target {
@@ -173,6 +178,7 @@ async fn create(
         prompt: options.prompt,
         cron: options.cron,
         max_runs: options.max_runs,
+        archive_when_done,
         expires_at: options.expires_in,
     };
     let schedule: Schedule = client.call(SCHEDULE_CREATE, &params).await?;

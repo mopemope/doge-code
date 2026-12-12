@@ -5,7 +5,7 @@
 2026-12-12 の再調査で各項目を再検証し、新しい不足と合わせて[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)の作業パッケージに割り当てた。着手順はその計画に従う。
 
 ## 高
-1. **対応済み（WP5）。** タイトルとラベルに上限を設け、CLI・TUI・MCP の一覧をページングした。アーカイブ済みの記録と状態ファイルはユーザー専用の `dgc purge` または任意の保持期間で削除できる。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)
+1. **対応済み（WP5）。** タイトルとラベルに上限を設け、CLI・TUI・MCP の一覧をページングした。アーカイブ済みの記録と状態ファイルはユーザー専用の `dgc purge` または任意の保持期間で削除できる。新規エージェント用スケジュールは `--archive-when-done` で成功した実行だけを自動アーカイブできる。未指定の実行と失敗は記録が残る。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)
 2. **対応済み。** Codex の `workspace-write` から AF_UNIX でデーモンに接続できることを確認した。監督下の接続はサーバーで読み取りと許可された子孫操作に制限し、Linux では孤児も subreaper で引き取る。観測・判断・検証は [PROGRESS](PROGRESS.md#監督プロセスからのソケット認可) を参照。
 3. <a id="daemon-abnormal-exit"></a> デーモンの異常終了（SIGKILL、OOM、クラッシュ）でプロバイダーやスクリプトが生存すると、再開時の二重起動や、次のデーモンでのユーザー扱いにつながる。Linux の正常停止（SIGTERM、SIGINT、SIGHUP、`daemon stop`）では、応答しないプロバイダーを止めてから孤児を回収する。異常終了に備えてデーモンごとの cgroup または systemd scope にプロセスを収容し、`cgroup.kill` を使った終了と起動時の残存回収を検討する。[決定事項](PROGRESS.md#決定事項) [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 4. 権限待ち・完了の通知なし（`render.rs:427-450` は件数表示のみ）。方針: TUI のベル/OSC 9/777、明示設定時のみの `notify_command`（ID と種別だけ渡す）。

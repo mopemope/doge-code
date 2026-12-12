@@ -589,9 +589,19 @@ impl Shared {
     /// in one step under `live`, so a concurrent resume or archive sees either
     /// the live actor or the final state.
     fn finish(&self, agent: &mut Agent, state: AgentState) {
+        self.finish_with_archive(agent, state, false);
+    }
+
+    fn finish_with_archive(&self, agent: &mut Agent, state: AgentState, archive_when_done: bool) {
         let mut live = lock(&self.live);
         self.unregister_live(&mut live, &agent.id);
-        self.record_final_state(agent, state);
+        let recorded = self.record_final_state(agent, state);
+        if recorded
+            && archive_when_done
+            && let Err(err) = self.archive_record(agent)
+        {
+            warn!(agent_id = %agent.id, error_kind = err.kind(), "could not archive finished schedule agent");
+        }
     }
 
     fn unregister_live(&self, live: &mut HashMap<AgentId, mpsc::Sender<Command>>, id: &AgentId) {
@@ -599,20 +609,33 @@ impl Shared {
         lock(&self.logs).mark_not_live(id);
     }
 
-    fn record_final_state(&self, agent: &mut Agent, state: AgentState) {
-        if let Err(err) = self.store_state(agent, state) {
+    fn record_final_state(&self, agent: &mut Agent, state: AgentState) -> bool {
+        let result = if state == AgentState::Archived {
+            self.archive_record(agent)
+        } else {
+            self.store_state(agent, state)
+        };
+        if let Err(err) = &result {
             warn!(agent_id = %agent.id, ?state, error = %err, "could not store final agent state");
         }
-        if state == AgentState::Archived {
-            lock(&self.logs).forget(&agent.id);
-        }
         info!(agent_id = %agent.id, ?state, "agent is no longer live");
+        result.is_ok()
+    }
+
+    /// The lifecycle lock excludes a new actor, child creation and purge.
+    fn archive_record(&self, agent: &mut Agent) -> Result<(), AgentError> {
+        let archived = self.store_state(agent, AgentState::Archived);
+        lock(&self.logs).forget(&agent.id);
+        archived?;
+        info!(agent_id = %agent.id, "agent archived");
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CreateOptions {
     pub stop_when_idle: bool,
+    pub archive_when_done: bool,
 }
 
 type WorkspaceStartGates = Mutex<HashMap<WorkspaceId, Weak<WorkspaceStartGate>>>;
@@ -1107,6 +1130,7 @@ impl AgentManager {
                 cwd: workspace.path,
                 mcp,
                 started,
+                archive_when_done: options.archive_when_done,
                 start: Start::Create {
                     prompt: params.initial_prompt,
                 },
@@ -1241,6 +1265,7 @@ impl AgentManager {
             cwd: workspace.path,
             mcp,
             started: None,
+            archive_when_done: false,
             start: Start::Resume,
             queue,
             timeouts: self.timeouts,
@@ -1350,9 +1375,7 @@ impl AgentManager {
         if live.contains_key(id) || agent.state == AgentState::Archived {
             return Err(AgentError::state(agent.state));
         }
-        self.shared.store_state(&mut agent, AgentState::Archived)?;
-        lock(&self.shared.logs).forget(id);
-        info!(agent_id = %agent.id, "agent archived");
+        self.shared.archive_record(&mut agent)?;
         Ok(agent)
     }
 

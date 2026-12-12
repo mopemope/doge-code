@@ -535,6 +535,7 @@ fn schedule_files_are_private() {
         state: ScheduleState::Active,
         end_reason: None,
         max_runs: None,
+        archive_when_done: false,
         runs: 0,
         expires_at: None,
         next_run_at: Some(1_800_003_600),

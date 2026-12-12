@@ -147,6 +147,9 @@ impl ScheduleManager {
         let next_run_at = Some(self.next_run(&params.cron, now)?);
         let _gate = self.run_gate.read().await;
         let target = self.resolve_target(params.target)?;
+        if params.archive_when_done && matches!(target, ScheduleTarget::Agent { .. }) {
+            return Err(invalid("archive_when_done requires a new-agent schedule"));
+        }
         if let TargetStatus::Unavailable(reason) = self.target_status(&target)? {
             return Err(invalid(reason));
         }
@@ -163,6 +166,7 @@ impl ScheduleManager {
             state: ScheduleState::Active,
             end_reason: None,
             max_runs: params.max_runs,
+            archive_when_done: params.archive_when_done,
             runs: 0,
             expires_at: params.expires_at,
             next_run_at,
@@ -601,6 +605,7 @@ impl ScheduleManager {
                         params,
                         CreateOptions {
                             stop_when_idle: true,
+                            archive_when_done: schedule.archive_when_done,
                         },
                     )
                     .await
@@ -876,6 +881,7 @@ mod tests {
                     prompt: "synthetic scheduled turn".to_owned(),
                     cron: "* * * * *".to_owned(),
                     max_runs: None,
+                    archive_when_done: false,
                     expires_at: None,
                 },
                 1_800_000_015,

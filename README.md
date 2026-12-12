@@ -479,7 +479,7 @@ A schedule launches a new agent in a workspace on each run. A heartbeat sends
 the same prompt to an existing agent when it is idle.
 
 - `dgc schedule create --cron EXPR --workspace WS (--provider P | --profile N)
-  [--model M] [--mode MODE] [--name NAME] [--max-runs N] [--expires-in DUR]
+  [--model M] [--mode MODE] [--name NAME] [--max-runs N] [--expires-in DUR] [--archive-when-done]
   PROMPT` registers a schedule and prints its id. Choose exactly one of
   `--provider` and `--profile`. As with `dgc run`, pass the prompt as one
   positional argument and use shell quoting for spaces or line breaks.
@@ -535,8 +535,11 @@ earlier time as the next run.
 If saving a run fails after the provider accepted it, the daemon keeps the
 run in memory. `ls` and `show` include it while the daemon retries the save.
 
-A scheduled agent stops when it goes idle with an empty queue. If you start it
-again with `dgc resume AGENT`, that agent stays live when idle. A heartbeat
+A scheduled agent stops when it goes idle with an empty queue.
+`--archive-when-done` archives an opted-in schedule's agent after a successful
+run. Failed or interrupted runs remain available for inspection. Agents from
+schedules without the flag stay listed until you archive them. If you resume a
+stopped agent with `dgc resume AGENT`, that agent stays live when idle. A heartbeat
 ends if its agent is archived or disappears. Either registration ends if
 its workspace is archived or disappears.
 

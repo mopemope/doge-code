@@ -176,6 +176,7 @@ impl Harness {
             prompt: "first line\nsecond line".into(),
             cron: "* * * * *".into(),
             max_runs: None,
+            archive_when_done: false,
             expires_at: None,
         }
     }
@@ -1314,4 +1315,61 @@ async fn schedule_titles_are_bounded() {
     let agent = wait_state(&h.agents, &id, AgentState::Stopped).await;
     h.shutdown().await;
     assert_eq!(agent.title, prompt[..255]);
+}
+
+#[tokio::test]
+async fn schedule_archive_when_done_only_after_successful_turn() {
+    for (scenario, opt_in, expected) in [
+        ("complete", true, AgentState::Archived),
+        ("complete", false, AgentState::Stopped),
+        ("failed_turn", true, AgentState::Stopped),
+        ("fail_start", true, AgentState::Failed),
+    ] {
+        let h = Harness::new(scenario, DaemonConfig::default());
+        // Exercise the wire shape and legacy default as well as the actor.
+        let mut params = serde_json::to_value(h.params()).expect("schedule JSON");
+        if opt_in {
+            params["archive_when_done"] = serde_json::json!(true);
+        }
+        let schedule = h
+            .manager
+            .create_at(serde_json::from_value(params).expect("params"), NOW)
+            .await
+            .expect("create");
+        h.manager.tick(DUE).await;
+        let [agent] = h
+            .agents
+            .list()
+            .expect("agent records")
+            .try_into()
+            .expect("one agent");
+        timeout(WAIT, async {
+            loop {
+                let state = h.agents.get(&agent.id).expect("record").state;
+                if matches!(
+                    state,
+                    AgentState::Archived | AgentState::Stopped | AgentState::Failed
+                ) {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("natural terminal state");
+        h.shutdown().await;
+        let stored = h.agents.get(&agent.id).expect("record");
+        assert_eq!(
+            stored.state, expected,
+            "scenario {scenario}, opt-in {opt_in}"
+        );
+        assert_eq!(
+            stored.archived_at.is_some(),
+            expected == AgentState::Archived
+        );
+        assert_eq!(
+            serde_json::to_value(h.read(&schedule)).expect("stored schedule")["archive_when_done"],
+            opt_in
+        );
+    }
 }

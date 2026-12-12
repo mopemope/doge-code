@@ -155,6 +155,8 @@ pub struct Schedule {
     pub state: ScheduleState,
     pub end_reason: Option<String>,
     pub max_runs: Option<u32>,
+    #[serde(default)]
+    pub archive_when_done: bool,
     pub runs: u32,
     pub expires_at: Option<i64>,
     pub next_run_at: Option<i64>,

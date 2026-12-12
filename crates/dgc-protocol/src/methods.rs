@@ -170,6 +170,8 @@ pub struct ScheduleCreateParams {
     pub prompt: String,
     pub cron: String,
     pub max_runs: Option<u32>,
+    #[serde(default)]
+    pub archive_when_done: bool,
     pub expires_at: Option<i64>,
 }
 

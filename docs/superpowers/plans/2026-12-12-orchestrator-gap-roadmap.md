@@ -246,6 +246,7 @@ dgc 側の状況は次のとおり。
 2. `agent.list` は `workspace_id`、`descendants_of`、`after`、`limit` を受け取り、768 KiB を目安に `next` で続きを返す。CLI と TUI は全ページを取得する。MCP はアーカイブ済みも含む呼び出し元の子孫を取得する。
 3. ユーザー専用の `agent.purge` を `dgc purge ID...` と `dgc purge --archived-before DURATION` で呼び出せる。対象はアーカイブ済みの記録と状態ファイル。プレビューには `--dry-run` を使う。
 4. 未設定で無効の `archived_retention_days` を追加する。設定時には起動時と毎時、アーカイブ日時から保持期間を計算して purge する。
+5. 新規エージェント用スケジュールの `--archive-when-done` を指定すると、正常に停止した実行を自動でアーカイブする。既定では停止した記録が一覧に残る。失敗・中断した実行も確認用に残す。
 
 **受け入れ条件**
 - アーカイブ済み 1 万件と長いタイトルがあっても、`ls`、TUI、MCP が動く（テストで件数を作って確かめる）。

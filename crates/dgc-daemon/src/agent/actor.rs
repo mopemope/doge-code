@@ -87,6 +87,7 @@ pub(super) struct Launch {
     pub(super) mcp: Option<McpLaunch>,
     pub(super) start: Start,
     pub(super) started: Option<oneshot::Sender<Result<(), AgentError>>>,
+    pub(super) archive_when_done: bool,
     pub(super) queue: VecDeque<QueueItem>,
     pub(super) timeouts: ProviderTimeouts,
 }
@@ -105,6 +106,7 @@ pub(super) async fn run_actor(
         mcp,
         start,
         started,
+        archive_when_done,
         mut queue,
         timeouts,
     } = launch;
@@ -157,6 +159,7 @@ pub(super) async fn run_actor(
         timeouts,
         deferred_exit: None,
         wedged: None,
+        archive_when_done,
     };
     let begun = match start {
         Start::Create { prompt } => {
@@ -196,6 +199,8 @@ struct Actor {
     /// Message of a provider call that timed out; the main loop fails the
     /// agent once the current command has been answered.
     wedged: Option<String>,
+    /// Disabled for an unsuccessful or interrupted scheduled turn.
+    archive_when_done: bool,
 }
 
 impl Actor {
@@ -211,8 +216,12 @@ impl Actor {
                 && commands.is_empty()
                 && !self.has_pending()
             {
-                self.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
-                self.shared.finish(&mut self.agent, AgentState::Stopped);
+                let clean = self.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
+                self.shared.finish_with_archive(
+                    &mut self.agent,
+                    AgentState::Stopped,
+                    clean && self.archive_when_done,
+                );
                 break;
             }
             // Biased toward provider events: events already buffered are
@@ -281,12 +290,13 @@ impl Actor {
             .any(|entry| entry.permission.agent_id == self.agent.id)
     }
 
-    async fn shutdown_session(&mut self, grace: Duration) {
+    async fn shutdown_session(&mut self, grace: Duration) -> bool {
         match timeout(grace, self.session.shutdown()).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => return true,
             Ok(Err(_)) => warn!(agent_id = %self.agent.id, "provider shutdown failed"),
             Err(_) => warn!(agent_id = %self.agent.id, "provider shutdown timed out"),
         }
+        false
     }
 
     /// Mark the agent failed with `message` (also recorded as an `error`
@@ -445,6 +455,7 @@ impl Actor {
         behavior: SendBehavior,
     ) -> Result<SendOutcome, AgentError> {
         self.interrupt_session().await?;
+        self.archive_when_done = false;
         self.shared.cancel_pending(&self.agent.id);
         self.discard_queue();
         if self.deferred_exit.is_some() {
@@ -514,6 +525,7 @@ impl Actor {
         match self.agent.state {
             AgentState::Running | AgentState::WaitingPermission => {
                 self.interrupt_session().await?;
+                self.archive_when_done = false;
                 self.shared.cancel_pending(&self.agent.id);
                 self.discard_queue();
                 self.set_state(AgentState::Idle);
@@ -561,6 +573,9 @@ impl Actor {
                 Flow::Continue
             }
             ProviderEvent::Event(kind) => {
+                if matches!(&kind, EventKind::Error { .. }) {
+                    self.archive_when_done = false;
+                }
                 self.shared.emit_or_warn(&self.agent.id, kind);
                 Flow::Continue
             }

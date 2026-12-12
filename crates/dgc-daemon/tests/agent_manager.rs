@@ -2668,6 +2668,7 @@ async fn scheduled_agent_handles_a_waiting_send_before_stopping() {
             },
             CreateOptions {
                 stop_when_idle: true,
+                archive_when_done: false,
             },
         )
         .await

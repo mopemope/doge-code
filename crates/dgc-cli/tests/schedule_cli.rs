@@ -474,3 +474,16 @@ fn schedule_json_output_is_machine_readable() {
         json!({})
     );
 }
+
+#[test]
+fn schedule_cli_accepts_archive_when_done_flag() {
+    let env = ScheduleEnv::new();
+    let output = env.create(
+        &["--provider", "claude", "--archive-when-done", "--json"],
+        "Review",
+    );
+    let created = parse_json(&output);
+    assert_eq!(created["archive_when_done"], true);
+    let shown = parse_json(&env.run(&["schedule", "show", id(&created), "--json"]));
+    assert_eq!(shown["archive_when_done"], true);
+}
