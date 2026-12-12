@@ -23,7 +23,7 @@
 - 2026-12-12 に develop `d9ba23e` で不足機能の調査を行い、[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)を作成した。調査は読み取りのみの 3 本（プロバイダとの対話、長期運用と復旧、日常の作業の流れ）。
   - P0 として 2 件を見つけた。Claude の `plan` モードでは、auto mode の分類器が計画中のコマンドを承認し、権限中継を通らない（公式ドキュメントとコードで確認）。異常終了後に生き残った監督下のプロセスは、新しいデーモンを自動起動でき、その接続はユーザー扱いになる（実測）。
   - ユーザーは推奨順（WP1 → WP5 → WP2）と WP1 の方式 A を選んだ（決定事項 2026-12-12）。
-  - WP1 Task 1〜3 と Task 4 のローカル検証は完了。すべての Claude 起動で plan 中の分類器承認を無効にし、権限モードの遷移を履歴・CLI・TUI に表示する。次は明示した plan と `EnterPlanMode` 経由の plan を dgc 経由で実機確認し、検証済みバージョンを更新する。
+  - WP1 は Task 1〜4 まで完了。すべての Claude 起動で plan 中の分類器承認を無効にし、権限モードの遷移を履歴・CLI・TUI に表示する。明示した plan と `EnterPlanMode` 経由の plan を dgc 経由の実機で確認し、検証済みの Claude バージョンを 2.1.346 に更新した。独立レビューの後、計画書と WP1 を 1 つの PR にする。次は WP5（記録の削除と一覧ページング）。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -839,6 +839,11 @@
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
 
+- 2026-12-12 WP1 の実機確認（Linux 7.3.8、Claude Code 2.1.346、`--model haiku`（`claude-haiku-5-5`）、自動承認なし、一時 `DGC_STATE_ROOT` と使い捨てリポジトリ、デーモンの環境に `CLAUDE*` 変数なし）。このブランチの dgc で次を確認した。
+  - `--mode plan` で `python3 -c 'print(6*7)'` を依頼すると、`permission requested (command): Bash: ...` として届いた。deny で `tool error: Denied by dgc user` になり、コマンドは実行されなかった。修正前は同じ依頼が分類器の承認で実行された（fixture `plan_mode_classifier`）。
+  - モード指定なしで「EnterPlanMode を呼んでから Bash」を依頼すると、`permission mode changed to plan` が記録され、続く Bash は権限要求として届いた。deny した。
+  - 従来の流れ: `touch hello.txt` の allow で実行されファイルが作られた。中断後の追送は `ok` を返した。`daemon stop` 後の `resume` と追送で前のターンの内容（hello.txt）を答えた。`--mcp` 付きの起動も応答した。終了後に残ったプロセスはなかった。
+  - これらの結果から、検証済みの Claude バージョンを 2.1.346 に更新した。Codex は 0.173.0 のまま（WP1 は Codex を変更しない）。
 - 2026-12-12 WP1 Task 2〜4 のローカル検証（Linux、Rust 1.99.0、偽 Claude）。
   - `bash scripts/verify.sh test <名前>` を `claude_launch_disables_auto_mode_during_plan`、`claude_records_permission_mode_change`、`claude_flags_auto_approve_mode_change`、`permission_mode_change_marks_auto_approve_in_transcript` に実行した。実装前は各 1 件失敗。実装後は順に 1、1、1、2 件成功。Codex が追加した `dgc attach` は範囲外のため、レビュー前に取り除いた。
   - `cargo fmt --all`、`bash scripts/verify.sh rust`（整形・Clippy・872 件）、`bash scripts/verify.sh guidance`（文書・ログ検査・Python テスト 40 件）、`bash scripts/verify.sh tui-deps`、`git diff --check` は成功。

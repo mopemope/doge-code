@@ -132,7 +132,7 @@ dgc 側の状況は次のとおり。
   - 起動引数を組み立てる箇所（`claude.rs:245` 付近）に `--settings` を加える。`--mcp-config` と同じく、ユーザーの既存設定は残す。
   - `permissionMode` の変化をイベントにする。自動承認系への変化は、`auto_approve` と同じ表示（`warning:`、`[auto]`）にする。
   - README の「Security properties and limits」と、plan の説明を更新する。
-- [ ] **Task 4: 検証してコミットする**
+- [x] **Task 4: 検証してコミットする**（2026-12-12 完了。実機確認は PROGRESS「検証記録」）
   - `cargo fmt --all`、`bash scripts/verify.sh rust`、`bash scripts/verify.sh guidance` を実行する。
   - Task 1 の plan シナリオを dgc 経由の実機で確かめ直し、PROGRESS に記録する。
   - コミット: `fix(provider): relay Claude plan-mode commands instead of the auto-mode classifier`

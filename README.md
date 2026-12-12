@@ -42,7 +42,7 @@ Status and decisions: [PROGRESS](docs/orchestrator/PROGRESS.md).
 - Rust 1.94 or newer to build. The repository pins 1.99.0 in
   `rust-toolchain.toml`, which rustup uses automatically.
 - The `claude` and/or `codex` CLI, installed and logged in. Tested versions:
-  Claude Code 2.1.334 and codex-cli 0.173.0. Other versions work but the daemon
+  Claude Code 2.1.346 and codex-cli 0.173.0. Other versions work but the daemon
   logs a warning and `dgc daemon status` marks them `untested`.
 
 ## Install

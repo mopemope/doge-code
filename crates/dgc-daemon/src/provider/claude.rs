@@ -1,7 +1,8 @@
 //! ClaudeAdapter: drives Claude Code (`claude -p`) over stream-json stdio.
 //!
-//! The wire format is the one recorded from Claude Code 2.1.334
-//! (`tests/fixtures/README.md`, "Wire notes: Claude Code"). One process serves
+//! The wire format is the one recorded from Claude Code 2.1.334, with the
+//! plan-mode notes recorded from 2.1.346 (`tests/fixtures/README.md`,
+//! "Wire notes: Claude Code"). One process serves
 //! one session for many turns; stdin closes it.
 //!
 //! - Launch: `-p --input-format stream-json --output-format stream-json
@@ -102,7 +103,7 @@ use super::{
 };
 use crate::process::{ChildIo, ChildProcess, ChildSpec, LineEvent, TailBuffer};
 
-/// `--permission-mode` choices listed by Claude Code 2.1.334 `--help`.
+/// `--permission-mode` choices listed by Claude Code 2.1.334 and 2.1.346 `--help`.
 const MODES: [&str; 6] = [
     "acceptEdits",
     "auto",
