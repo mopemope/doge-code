@@ -2,6 +2,8 @@
 
 実プロバイダ受け入れ（2026-12-02）と並行して、読み取りのみの監査を 3 本（デーモンの信頼性、CLI/TUI の使い勝手、セキュリティ・運用・保守性）行った結果。[PROGRESS](PROGRESS.md) の保留台帳に無いものだけを載せる。行番号は develop `a710dac` 時点で、着手時にコードで再確認する。確度は監査時点の評価で、「要実機確認」は未検証。
 
+2026-12-12 の再調査で各項目を再検証し、新しい不足と合わせて[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)の作業パッケージに割り当てた。着手順はその計画に従う。
+
 ## 高
 1. エージェントのレコードを削除する経路が無い（`store.rs:201` `remove_agent` は本番未使用、確認済み）。`agent.list`（`handlers.rs:230-238`）は全件を 1 行で返し、送信側のサイズ検査なし、クライアントは `MAX_MESSAGE_BYTES`（1 MiB）超を拒否。NewAgent スケジュールは実行ごとにエージェントを作る。MCP `list_agents` は `include_archived: true` で全件取得（`mcp/tools.rs:336-343`）。→ 数週間で `dgc ls`・TUI・MCP が恒久的に失敗。events.jsonl（最大 2×32 MiB）も残り続ける。方針: list のフィルタ・ページング、送信側サイズ検査、`agent purge`/保持方針、タイトル長上限。
 2. **対応済み。** Codex の `workspace-write` から AF_UNIX でデーモンに接続できることを確認した。監督下の接続はサーバーで読み取りと許可された子孫操作に制限し、Linux では孤児も subreaper で引き取る。観測・判断・検証は [PROGRESS](PROGRESS.md#監督プロセスからのソケット認可) を参照。
@@ -25,6 +27,7 @@
 - 既存保留で優先度を上げるもの: `Client::call` 全体タイムアウトなし（M1 Task 6、`dgc mcp` に影響）、git タイムアウトが子孫を kill しない（Task 7）、lag 後のアイドル購読（Task 13）、biased select（Task 8）、systemd の cgroup 停止の注記（Task 14）。
 
 ## 低
+- テストのプロバイダ探索を隔離する。`crates/dgc-cli/tests/agent_cli.rs` に 17 か所ある `with_workspace(None)` では、デーモンが親の `PATH` を継承する。Codex の設定がないテストでも、デーモンが実 `codex --version` を照会する場合がある。
 - プロトコル版の完全一致でアップグレードのたびに全エージェント停止（`server.rs:596`）、`mcp_program` が旧 exe を指す（`agent.rs:667`）、README に systemd のアップグレード手順なし。
 - `daemon.log` のローテーションなし・権限締め直しなし（`lib.rs:287-302`）。
 - `StoreError::Json` の serde 文言（値を含みうる）が tracing に出る（`store.rs:37-41`、`workspace.rs:95-96`）、`load_queue` も同様（`agent.rs:207`）。

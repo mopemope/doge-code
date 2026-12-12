@@ -1,7 +1,7 @@
 // Generated from a710dac:crates/dgc-daemon/tests/fixtures/claude/interrupt.jsonl (Claude Code 2.1.332, recorded 2026-11-25).
 // `in` lines are `expect`s, `out` lines are `send`s. Control request ids chosen
 // by dgc are matched with ${ANY} and captured; the CLI's replies echo the capture.
-{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}
+{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku","--settings","{\"useAutoModeDuringPlan\":false}"]}
 {"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
 {"capture":"init","path":"/request_id"}
 {"send":{"type":"system","subtype":"hook_started","hook_id":"869b884f-2e17-4d13-ba62-fd4bcda2d851","hook_name":"SessionStart:startup","hook_event":"SessionStart","uuid":"9523d609-7777-4472-822c-55f80fe99f9a","session_id":"1590b64f-8c2c-4416-b4af-ea380b4d23b9"}}

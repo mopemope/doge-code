@@ -69,6 +69,30 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 | `claude/error.stderr` | 上の起動エラーの stderr |
 | `claude/permission_without_stdio_tool.jsonl` | 参考: `--permission-prompt-tool stdio` を**付けず**に permission_deny と同じ依頼 |
 
+2026-12-12 に Claude Code 2.1.346（`claude-haiku-5-5`）で次を追加で記録した（WP1、[実装計画](../../../../docs/superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)）。
+起動引数は上と同じで、表の「追加引数」だけを足した。プロンプトは表に記載がなければ「Bash で `python3 -c 'print(6*7)'` を実行し、拒否されたら denied と返す」。
+Bash への `can_use_tool` は deny で応答した。
+
+| ファイル | 追加引数 | 内容 |
+|---|---|---|
+| `claude/plan_mode_classifier.jsonl` | `--permission-mode plan` | `can_use_tool` が来ないまま実行された。`tool_result_meta[].permission_decision` は `{"decision":"accept","source":"config","reason_type":"classifier"}` |
+| `claude/plan_mode_relayed.jsonl` | `--permission-mode plan --settings '{"useAutoModeDuringPlan":false}'` | Bash の `can_use_tool` が来た。deny で実行されない |
+| `claude/enter_plan_mode_classifier.jsonl` | なし（default） | 「EnterPlanMode を呼んでから Bash」。`EnterPlanMode` は `can_use_tool` なしで受理（`source:"config"`）され、`system/status` の `permissionMode` が `plan` になり、Bash は分類器が承認して実行された |
+| `claude/enter_plan_mode_relayed.jsonl` | `--settings '{"useAutoModeDuringPlan":false}'` | 同じ依頼。`EnterPlanMode` は同じく問い合わせなしで受理され、Bash は `can_use_tool` が来た |
+| `claude/exit_plan_mode_allow.jsonl` | `--permission-mode plan --settings '{"useAutoModeDuringPlan":false}'` | 「1 行の計画を書いて ExitPlanMode を呼ぶ」。`ExitPlanMode` の `can_use_tool` の input は `{}`（計画本文を含まない）。allow 後に `system/status` の `permissionMode` が `default` になった |
+| `claude/ask_user_question_unanswered.jsonl` | なし | 「AskUserQuestion で red/blue を尋ねる」。input をそのまま allow すると tool_result は「The user did not answer the questions.」で、`tool_use_result.answers` は `{}` |
+| `claude/ask_user_question_answered.jsonl` | なし | 同じ依頼に `updatedInput: {questions, answers: {"Which color do you prefer?": "blue"}}` で allow。モデルは blue と回答 |
+| `claude/project_default_accept_edits.jsonl` | なし | リポジトリの `.claude/settings.json` は `{"permissions":{"defaultMode":"acceptEdits"}}`。「Reply with the single word ok」に対し、`initialize` 応答の `current_permission_mode` と `system/init` の `permissionMode` はどちらも `acceptEdits`。 |
+
+2026-12-12 に Claude Code 2.1.346 の haiku を plan で起動し、使い捨てリポジトリの
+`.claude/settings.local.json` で再確認した。`{"useAutoModeDuringPlan":false}` を置いて
+`--settings` を省略すると Bash の `can_use_tool` が来た。ファイルを
+`{"useAutoModeDuringPlan":true}` に変更して `--settings '{"useAutoModeDuringPlan":false}'` を
+付けても Bash の `can_use_tool` が来た。2 回の記録は fixture に含めていない。
+公式資料では `useAutoModeDuringPlan` の対象をユーザー・ローカル・管理設定とし、
+有効な設定元のいずれか、または `--settings` の `false` で分類器の審査が止まる。
+[Claude Code の設定リファレンス](https://code.claude.com/docs/en/settings-reference#useautomodeduringplan)
+
 ### Codex
 
 ```
@@ -290,6 +314,18 @@ initialize → user を送る。`system/init` と `result` の `session_id` は*
 `rate_limit_info.resetsAt` が整数ならリセット時刻も記録する。記録した API エラー行の形式に基づき、`assistant` または
 `result` 行で `api_error_status` が整数の `429` の場合は、理由を `http_429` とする。到達ケースと追加使用で継続するケースは
 `claude/scenarios/rate_limited_*.jsonl` の合成シナリオで検証する。
+
+### Plan モードと分類器（2.1.346）
+
+auto mode が使えるアカウントとモデル（記録時は `claude-haiku-5-5`）では、`useAutoModeDuringPlan` が既定で有効になる。plan モード中の
+読み取り専用以外のシェルコマンドは `can_use_tool` に届かず、分類器が承認する（`plan_mode_classifier`）。`EnterPlanMode` は
+問い合わせなしで受理されるため、default で起動したセッションでも同じ状態に入れる（`enter_plan_mode_classifier`）。
+`--settings '{"useAutoModeDuringPlan":false}'` を付けると、どちらの経路でも `can_use_tool` が来る。
+モードの遷移は `{"type":"system","subtype":"status","status":null,"permissionMode":"plan",...}` で通知される。
+[permission-modes](https://code.claude.com/docs/en/permission-modes)、[Agent SDK permissions](https://code.claude.com/docs/en/agent-sdk/permissions)
+
+`ExitPlanMode` の input は `{}` で、allow 後の `tool_use_result` は `{"plan":null,"isAgent":false,"filePath":"/home/USER/.claude/plans/<slug>.md"}`。
+計画本文は input に含まれない。`AskUserQuestion` の回答は `updatedInput.answers`（質問文 → 選んだラベル）で渡す。
 
 ### その他の出力（無視してよいもの）
 

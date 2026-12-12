@@ -67,10 +67,14 @@ struct AgentEnv {
 impl AgentEnv {
     /// `codex` may be `None`: no `codex_path` is configured then.
     fn new(claude: &str, codex: Option<&str>) -> Self {
+        Self::with_claude_fixture(&scenario(claude), codex)
+    }
+
+    fn with_claude_fixture(claude: &Path, codex: Option<&str>) -> Self {
         let env = TestEnv::new();
         let bin = env.dir.path().join("bin");
         fs::create_dir(&bin).expect("mkdir bin");
-        let claude = write_wrapper(&bin, "claude", CLAUDE_VERSION, &scenario(claude));
+        let claude = write_wrapper(&bin, "claude", CLAUDE_VERSION, claude);
         let mut config = format!("claude_path = \"{}\"\n", claude.display());
         if let Some(codex) = codex {
             let codex = write_wrapper(&bin, "codex", CODEX_VERSION, &scenario(codex));
@@ -531,6 +535,134 @@ fn send_queue_then_drain() {
     assert_eq!(json(&sent), serde_json::json!({"outcome": "sent"}));
 }
 
+fn claude_mode_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dgc-daemon/tests/fixtures/claude/scenarios")
+        .join(format!("{name}.jsonl"))
+}
+
+fn claude_mode_workspace(name: &str) -> (AgentEnv, PathBuf) {
+    let a = AgentEnv::with_claude_fixture(&claude_mode_fixture(name), None);
+    let empty_path = a.env.dir.path().join("empty-path");
+    fs::create_dir(&empty_path).expect("mkdir empty provider search path");
+    (a.with_workspace(Some(&empty_path)), empty_path)
+}
+
+fn recorded_permission_mode_changes(a: &AgentEnv, id: &str) -> Vec<Value> {
+    a.logs_json(&[id])
+        .into_iter()
+        .map(|mut event| event["kind"].take())
+        .filter(|kind| kind["type"] == "permission_mode_changed")
+        .collect()
+}
+
+#[test]
+fn claude_warns_about_initial_project_permission_mode() {
+    let (a, _) = claude_mode_workspace("project_default_accept_edits");
+    for mode in [&[][..], &["--mode", "acceptEdits"][..]] {
+        let args = [mode, &["--follow", "Reply with the single word ok"]].concat();
+        let followed = a.run_agent("claude", &args);
+        assert_success(&followed);
+        let id = created_id(&followed);
+        let logs = a.run(&["logs", &id]);
+        assert_success(&logs);
+        for output in [&followed, &logs] {
+            let human = stdout(output);
+            assert!(
+                human.contains("warning: [auto] permission mode: acceptEdits"),
+                "{human}"
+            );
+            assert!(human.contains("assistant: ok"), "{human}");
+        }
+        assert_eq!(
+            recorded_permission_mode_changes(&a, &id),
+            [serde_json::json!({
+                "type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true,
+            })]
+        );
+    }
+}
+
+#[test]
+fn claude_records_initial_plan_mode_after_resume() {
+    let (a, empty_path) = claude_mode_workspace("synthetic_permission_mode_before_resume");
+    let followed = a.run_agent("claude", &["--mode", "plan", "--follow", "First turn"]);
+    assert_success(&followed);
+    let id = created_id(&followed);
+    let default = serde_json::json!({
+        "type": "permission_mode_changed", "mode": "default", "auto_approve": false,
+    });
+    assert_eq!(
+        recorded_permission_mode_changes(&a, &id),
+        std::slice::from_ref(&default)
+    );
+
+    assert_success(&a.run(&["daemon", "stop"]));
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &claude_mode_fixture("synthetic_permission_mode_resume"),
+    );
+    let resumed = a
+        .env
+        .command(&["resume", &id])
+        .env("PATH", empty_path)
+        .output()
+        .expect("resume agent");
+    assert_success(&resumed);
+    a.wait_state(&id, "idle");
+    assert_success(&a.run(&["send", &id, "Second turn"]));
+    a.wait_state(&id, "idle");
+    assert_eq!(
+        recorded_permission_mode_changes(&a, &id),
+        [
+            default,
+            serde_json::json!({
+                "type": "permission_mode_changed", "mode": "plan", "auto_approve": false,
+            }),
+        ]
+    );
+}
+
+#[test]
+fn claude_flags_auto_approve_mode_change() {
+    let (a, _) = claude_mode_workspace("synthetic_permission_mode_change");
+    let followed = a.run_agent("claude", &["--follow", "Check permission mode"]);
+    assert_success(&followed);
+    let id = created_id(&followed);
+    let logs = a.run(&["logs", &id]);
+    assert_success(&logs);
+    for output in [&followed, &logs] {
+        let human = stdout(output);
+        let warnings: Vec<_> = human
+            .lines()
+            .filter_map(|line| line.split_once("warning: [auto] permission mode: "))
+            .map(|(_, mode)| mode.split_whitespace().next().expect("warned mode"))
+            .collect();
+        assert_eq!(
+            warnings,
+            ["acceptEdits", "unknown", "acceptEdits"],
+            "{human}"
+        );
+        assert_eq!(
+            human.matches("permission mode: default").count(),
+            1,
+            "{human}"
+        );
+        assert!(human.contains("assistant: done"), "{human}");
+    }
+    assert_eq!(
+        recorded_permission_mode_changes(&a, &id),
+        [
+            serde_json::json!({"type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true}),
+            serde_json::json!({"type": "permission_mode_changed", "mode": "unknown", "auto_approve": true}),
+            serde_json::json!({"type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true}),
+            serde_json::json!({"type": "permission_mode_changed", "mode": "default", "auto_approve": false}),
+        ]
+    );
+}
+
 #[test]
 fn logs_since_replays_history() {
     let a = AgentEnv::new("claude_turn", None).with_workspace(None);
@@ -810,7 +942,7 @@ fn status_lists_provider_versions() {
         claude["path"],
         a.env.dir.path().join("bin/claude").to_str().expect("utf8")
     );
-    assert_eq!(claude["version"], "2.1.334");
+    assert_eq!(claude["version"], "2.1.346");
     assert_eq!(claude["tested"], true);
     let codex = &providers[1];
     assert_eq!(codex["kind"], "codex");
@@ -820,7 +952,7 @@ fn status_lists_provider_versions() {
 
     let human = stdout(&a.run(&["daemon", "status"]));
     assert!(human.contains("claude: "), "{human}");
-    assert!(human.contains("2.1.334 (tested)"), "{human}");
+    assert!(human.contains("2.1.346 (tested)"), "{human}");
     assert!(human.contains("codex: not found"), "{human}");
 
     let refused = a.run_agent("codex", &["hello"]);

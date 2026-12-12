@@ -1,0 +1,18 @@
+// Derived from ../enter_plan_mode_relayed.jsonl (Claude Code 2.1.346).
+// Nonessential fields and messages omitted; EnterPlanMode itself raises no control request.
+{"expect_args":["--settings","{\"useAutoModeDuringPlan\":false}"]}
+{"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{}}}}
+{"expect":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Enter plan mode, then use Bash."}]}}}
+{"send":{"type":"system","subtype":"init","permissionMode":"default","session_id":"797a65c2-bb50-46c9-8317-b0c22592bcae"}}
+{"send":{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_01SHmSNGecfgRgGKcA5j3W5f","name":"EnterPlanMode","input":{}}]}}}
+{"send":{"type":"system","subtype":"status","status":null,"permissionMode":"plan","session_id":"797a65c2-bb50-46c9-8317-b0c22592bcae"}}
+{"send":{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_01SHmSNGecfgRgGKcA5j3W5f","content":"Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach."}]}}}
+{"send":{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_016qzHZXwFUpmBXndwfZcaWU","name":"Bash","input":{"command":"python3 -c 'print(6*7)'"}}]}}}
+{"send":{"type":"control_request","request_id":"706aac51-53e2-474a-8b2e-415c8d1f7433","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"python3 -c 'print(6*7)'"},"tool_use_id":"toolu_016qzHZXwFUpmBXndwfZcaWU"}}}
+{"expect":{"type":"control_response","response":{"subtype":"success","request_id":"706aac51-53e2-474a-8b2e-415c8d1f7433","response":{"behavior":"deny","message":"Denied by dgc user"}}}}
+{"send":{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_016qzHZXwFUpmBXndwfZcaWU","content":"Denied by dgc user","is_error":true}]}}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"denied"}]}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"result":"denied"}}
+{"expect_eof":true}

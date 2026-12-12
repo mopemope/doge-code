@@ -6,6 +6,8 @@
 - 設計書: [2026-11-25-orchestrator-design.md](../superpowers/specs/2026-11-25-orchestrator-design.md)
 - 計画: [M0](../superpowers/plans/2026-11-25-orchestrator-m0-scaffold.md) / [M1](../superpowers/plans/2026-11-25-orchestrator-m1-daemon.md) / [M2](../superpowers/plans/2026-11-26-orchestrator-m2-tui.md) / [M3](../superpowers/plans/2026-11-26-orchestrator-m3-cutover.md) / [M4](../superpowers/plans/2026-11-26-orchestrator-m4-profiles-handoff.md)
   / [M5](../superpowers/plans/2026-11-27-orchestrator-m5-schedules-scripts.md)
+  / [M6](../superpowers/plans/2026-11-27-orchestrator-m6-mcp-subagents.md)
+  / [不足機能の実装計画（2026-12-12）](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)
   （M2 以降の計画は、前のマイルストーン完了時に作成する）
 
 ## 運用ルール
@@ -18,6 +20,11 @@
 
 ## 現在の作業
 
+- 2026-12-12 に develop `d9ba23e` で不足機能の調査を行い、[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)を作成した。調査は読み取りのみの 3 本（プロバイダとの対話、長期運用と復旧、日常の作業の流れ）。
+  - P0 として 2 件を見つけた。Claude の `plan` モードでは、auto mode の分類器が計画中のコマンドを承認し、権限中継を通らない（公式ドキュメントとコードで確認）。異常終了後に生き残った監督下のプロセスは、新しいデーモンを自動起動でき、その接続はユーザー扱いになる（実測）。
+  - ユーザーは推奨順（WP1 → WP5 → WP2）と WP1 の方式 A を選んだ（決定事項 2026-12-12）。
+  - WP1 は Task 1〜4 と独立レビューへの対応まで完了。すべての Claude 起動で plan 中の分類器承認を無効にする。明示した plan と `EnterPlanMode` 経由の plan を dgc 経由の実機で確認し、検証済みの Claude バージョンを 2.1.346 に更新した。権限モードの履歴は、設定で決まった初回モード、再開時のモード、未知のモードも表示する。計画書と WP1 を 1 つの PR にする。次は WP5（記録の削除と一覧ページング）。
+  - WP1 の残る決定は、`--mode` 省略時に dgc が明示的な `--permission-mode` を渡すか。現行の起動ではリポジトリの `permissions.defaultMode: acceptEdits` が適用されうる。dgc は観測したモードを警告する。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -152,6 +159,8 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
+- 2026-12-12（WP1 のモード遷移）: `permission_mode_changed`（`mode`、`auto_approve`）を追加し、ソケットプロトコルを 4 から 5 に上げた。初回の `system/init` は起動指定との差異、自動承認、再開のいずれかで記録する。以後は変化を記録する。未知の文字列は `unknown` にまとめ、自動承認と同じ警告を CLI と TUI の履歴に表示する。
+- 2026-12-12（不足機能の調査と WP1 の方式）: ユーザーは[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)の推奨順（WP1 → WP5 → WP2）を選び、計画書は最初の実装 PR に含める。WP1 の方式は A を選んだ。Claude は常に `--settings '{"useAutoModeDuringPlan":false}'` 付きで起動する。`plan` は自動承認モードに加えない。Claude Code 2.1.346 の haiku で、明示した plan と `EnterPlanMode` 経由の plan の両方で `false` により Bash が `can_use_tool` になることを確認した。plan で `.claude/settings.local.json` に `{"useAutoModeDuringPlan":false}` を置き、フラグを省略しても Bash の要求が届いた。ローカル設定を `true` にして `--settings '{"useAutoModeDuringPlan":false}'` を付けた場合も届いた。再確認 2 回の記録は fixture に含めていない。公式資料では、ユーザー・ローカル・管理設定の有効な設定元のいずれか、または `--settings` の `false` で分類器の審査が止まる。[Claude Code の設定リファレンス](https://code.claude.com/docs/en/settings-reference#useautomodeduringplan)
 - 2026-12-07（ソケット認可の導入とレビュー対応）: 接続受理時のプロセス系譜と保存済みの親 ID で認可する。子孫への状態変更は、呼び出し元が MCP 有効かつ未アーカイブの場合に限る。拒否は既存の形式で `FORBIDDEN`（`-32011`）を返せるため、プロトコル版は 4 のまま。アップグレード時はデーモンを再起動して認可を有効にする。履歴取得と購読の補完は読み取り専用にし、信頼ディレクトリを準備する `script.list` はユーザー接続に限る。
 - 2026-12-07（停止時の孤児回収）: Linux の正常停止では、プロバイダーとスクリプトの停止後に登録外の子を終了・回収し、引き取った子孫を再走査する。独自セッションのリーダーでは、登録済みの子がいないグループも終了対象にする。回収は時間と回数で制限する。SIGKILL、OOM、クラッシュ後に生存した子孫はデーモンの外へ引き取られ、次のデーモンにユーザーとして分類されうる。起動時の永続的な回収は cgroup または systemd scope で管理する案を追跡する。[改善候補 高 3](improvements.md#daemon-abnormal-exit)
 - 2026-12-07（プロセスの識別と回収）: Linux の専用デーモンだけを subreaper にし、生成・登録と回収をプロセス共通のロックで調整する。回収器は `/proc` を分割して調べ、管理する待機ハンドルがない孤児を PID 指定で回収する。Linux では `SO_PEERPIDFD` を優先し、利用できない場合は受理と同じ tick 以前に起動して再照合時にも生存するピアを分類する。後者では受理までの待ち時間と tick の丸めの間に PID が再利用されると誤認しうる。macOS は `LOCAL_PEERPID` と `proc_pidinfo` を使うベストエフォートの系譜確認で、他の Unix は UID で照合する。固定済みの `libc` と Tokio で実装した。[Linux の subreaper](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html) [proc_pid_stat(5)](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
@@ -831,6 +840,20 @@
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
 
+- 2026-12-12 WP1 再レビューの nit 対応（Linux、Rust 1.99.0）。初回の `system/init` より前に `system/status` が来た場合は、それを基準にして同じモードを二重に記録しない（新規 `a_status_before_the_first_init_sets_the_permission_mode_baseline`。判定を戻すと失敗）。人間向けの表示を、変化しない初回記録にも合う `permission mode: MODE` に改め、文字列でないモードは無視すると README に明記した。`bash scripts/verify.sh rust` と `guidance` は成功。
+- 2026-12-12 WP1 独立レビューへの対応（Linux、Rust 1.99.0、偽 Claude、実 CLI を除いた `PATH`）。
+  - `bash scripts/verify.sh test <名前>` で `claude_warns_about_initial_project_permission_mode`、`claude_records_initial_plan_mode_after_resume`、`claude_flags_auto_approve_mode_change`、`claude_records_mode_from_second_turn_init` は修正前に各 1 件失敗し、修正後に各 1 件成功。第 2 ターンの `init` の処理と中断後のモード通知の保持を個別に外すと、対応するテストが各 1 件失敗した。保持を戻した `claude_interrupt_keeps_late_permission_mode_change` と、新しい再開通知を確認する `claude_resume_passes_session_id` は各 1 件成功。
+  - `cargo fmt --all`、`bash scripts/verify.sh rust`（整形・Clippy・876 件）、`bash scripts/verify.sh guidance`（文書・ログ検査・Python テスト 40 件）、`bash scripts/verify.sh tui-deps`、`git diff --check` は成功。新規 fixture を一時 `DGC_STATE_ROOT` で再生し、TUI の初回 `acceptEdits` 警告を `tmux capture-pane -p` で記録した。今回の確認は実 CLI と macOS を使用していない。
+- 2026-12-12 WP1 の実機確認（Linux 7.3.8、Claude Code 2.1.346、`--model haiku`（`claude-haiku-5-5`）、自動承認なし、一時 `DGC_STATE_ROOT` と使い捨てリポジトリ、デーモンの環境に `CLAUDE*` 変数なし）。このブランチの dgc で次を確認した。
+  - `--mode plan` で `python3 -c 'print(6*7)'` を依頼すると、`permission requested (command): Bash: ...` として届いた。deny で `tool error: Denied by dgc user` になり、コマンドは実行されなかった。修正前は同じ依頼が分類器の承認で実行された（fixture `plan_mode_classifier`）。
+  - モード指定なしで「EnterPlanMode を呼んでから Bash」を依頼すると、`permission mode changed to plan` が記録され、続く Bash は権限要求として届いた。deny した。
+  - 従来の流れ: `touch hello.txt` の allow で実行されファイルが作られた。中断後の追送は `ok` を返した。`daemon stop` 後の `resume` と追送で前のターンの内容（hello.txt）を答えた。`--mcp` 付きの起動も応答した。終了後に残ったプロセスはなかった。
+  - これらの結果から、検証済みの Claude バージョンを 2.1.346 に更新した。Codex は 0.173.0 のまま（WP1 は Codex を変更しない）。
+- 2026-12-12 WP1 Task 2〜4 のローカル検証（Linux、Rust 1.99.0、偽 Claude）。
+  - `bash scripts/verify.sh test <名前>` を `claude_launch_disables_auto_mode_during_plan`、`claude_records_permission_mode_change`、`claude_flags_auto_approve_mode_change`、`permission_mode_change_marks_auto_approve_in_transcript` に実行した。実装前は各 1 件失敗。実装後は順に 1、1、1、2 件成功。Codex が追加した `dgc attach` は範囲外のため、レビュー前に取り除いた。
+  - `cargo fmt --all`、`bash scripts/verify.sh rust`（整形・Clippy・872 件）、`bash scripts/verify.sh guidance`（文書・ログ検査・Python テスト 40 件）、`bash scripts/verify.sh tui-deps`、`git diff --check` は成功。
+  - 一時 `DGC_STATE_ROOT` の合成シナリオで TUI を起動し、`tmux capture-pane -p` で `acceptEdits` の `[auto]` 警告と `default` への復帰を記録した。
+  - 初回検証ではデーモンの自動検出が継承 `PATH` 上の実 CLI に `--version` を照会する構成だった。新規 CLI テストの探索先を空にし、実 CLI を含まない `PATH` で全ローカルゲートを再実行した。実セッションと macOS は未検証。
 - <a id="監督プロセスからのソケット認可"></a> 2026-12-07 監督プロセスからのソケット認可の導入（Linux、Rust 1.99.0）。
   - 2026-12-02 の記録では、Codex 0.173.0 の `workspace-write` で承認要求なしに `dgc permit ls --json` が応答した。ホスト PID の系譜は Codex のサンドボックスを経由して app-server とデーモンに到達した。`read-only` では `EPERM`、Codex の `untrusted` と Claude の既定モードでは承認要求を観測した。
   - 導入時は `bash scripts/verify.sh test socket_auth` の 12 件と `bash scripts/verify.sh rust` の整形・Clippy・858 件が成功した。`bash scripts/verify.sh guidance` は文書・ログの検査と Python テスト 40 件が成功。ユーザー専用 RPC の判定を一時的に緩めると Linux の統合 2 件が失敗し、元の判定では両方成功した。

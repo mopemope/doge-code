@@ -1,7 +1,8 @@
 //! ClaudeAdapter: drives Claude Code (`claude -p`) over stream-json stdio.
 //!
-//! The wire format is the one recorded from Claude Code 2.1.334
-//! (`tests/fixtures/README.md`, "Wire notes: Claude Code"). One process serves
+//! The wire format is the one recorded from Claude Code 2.1.334, with the
+//! plan-mode notes recorded from 2.1.346 (`tests/fixtures/README.md`,
+//! "Wire notes: Claude Code"). One process serves
 //! one session for many turns; stdin closes it.
 //!
 //! - Launch: `-p --input-format stream-json --output-format stream-json
@@ -102,7 +103,7 @@ use super::{
 };
 use crate::process::{ChildIo, ChildProcess, ChildSpec, LineEvent, TailBuffer};
 
-/// `--permission-mode` choices listed by Claude Code 2.1.334 `--help`.
+/// `--permission-mode` choices listed by Claude Code 2.1.334 and 2.1.346 `--help`.
 const MODES: [&str; 6] = [
     "acceptEdits",
     "auto",
@@ -113,6 +114,7 @@ const MODES: [&str; 6] = [
 ];
 /// Modes that let Claude act without asking.
 const AUTO_APPROVE_MODES: [&str; 3] = ["bypassPermissions", "auto", "acceptEdits"];
+const PLAN_MODE_SETTINGS: &str = r#"{"useAutoModeDuringPlan":false}"#;
 
 pub(super) fn validate_mode(mode: Option<&str>) -> Result<bool, String> {
     match mode {
@@ -265,6 +267,7 @@ impl ClaudeAdapter {
             });
             args.extend(["--mcp-config".to_owned(), config.to_string()]);
         }
+        args.extend(["--settings".to_owned(), PLAN_MODE_SETTINGS.to_owned()]);
         Ok(args)
     }
 }
@@ -293,7 +296,14 @@ impl ProviderAdapter for ClaudeAdapter {
             debug!(agent_id = %spec.agent_id, "claude process started");
             // From here the session owns the process: an early return or a
             // cancelled future kills it.
-            let mut session = ClaudeSession::new(process, io);
+            let initial_mode = InitialPermissionMode {
+                requested: match spec.mode {
+                    Some(mode) if mode != "manual" => mode,
+                    _ => "default".to_owned(),
+                },
+                resumed: spec.resume_session_id.is_some(),
+            };
+            let mut session = ClaudeSession::new(process, io, initial_mode);
             if let Err(err) = session.initialize().await {
                 return Err(session.startup_failure(err).await);
             }
@@ -334,6 +344,11 @@ struct InFlightPrompt {
     skip_unstarted: bool,
 }
 
+struct InitialPermissionMode {
+    requested: String,
+    resumed: bool,
+}
+
 #[derive(Default)]
 struct State {
     /// dgc's control requests awaiting a response.
@@ -343,6 +358,8 @@ struct State {
     /// User messages awaiting a result, in wire order. All have a UUID.
     prompts: VecDeque<InFlightPrompt>,
     rate_limit_emitted: bool,
+    initial_mode: Option<InitialPermissionMode>,
+    permission_mode: Option<&'static str>,
     /// Reader backlog after the events already in the channel.
     pending: VecDeque<BufferedEvent>,
     /// `result`s still to arrive for interrupted turns; they are dropped.
@@ -359,6 +376,33 @@ struct State {
 }
 
 impl State {
+    fn update_permission_mode(&mut self, mode: &Value, init: bool) -> Option<ProviderEvent> {
+        let reported = mode.as_str()?;
+        // Claude reports "default" on the wire but doesn't take it as a flag.
+        let mode = MODES
+            .into_iter()
+            .chain(["default"])
+            .find(|mode| *mode == reported)
+            .unwrap_or("unknown");
+        let auto_approve = mode == "unknown" || AUTO_APPROVE_MODES.contains(&mode);
+        let previous = self.permission_mode.replace(mode);
+        let initial = if init { self.initial_mode.take() } else { None };
+        let report = match initial {
+            // A notice before the first init already set the baseline.
+            Some(initial) if previous.is_none() => {
+                let actual = if mode == "manual" { "default" } else { mode };
+                initial.resumed || auto_approve || actual != initial.requested
+            }
+            _ => previous != Some(mode),
+        };
+        report.then(|| {
+            ProviderEvent::Event(EventKind::PermissionModeChanged {
+                mode: mode.to_owned(),
+                auto_approve,
+            })
+        })
+    }
+
     fn rate_limited(&mut self, reason: &str, resets_at: Option<i64>) -> Option<ProviderEvent> {
         if self.rate_limit_emitted {
             return None;
@@ -416,7 +460,9 @@ impl State {
                 .is_some_and(|wait| wait.prior_results == 0 && now < wait.deadline);
         let control_wait = !self.controls.is_empty();
         for event in events {
-            let content = matches!(event, ProviderEvent::Event(_));
+            // A provider's mode still applies after an interrupt.
+            let content = matches!(&event, ProviderEvent::Event(kind)
+                if !matches!(kind, EventKind::PermissionModeChanged { .. }));
             if self.pending.len() >= CONTROL_WAIT_BACKLOG_LIMIT && !(drop_content && content) {
                 if control_wait {
                     return true;
@@ -533,7 +579,7 @@ struct ClaudeSession {
 }
 
 impl ClaudeSession {
-    fn new(process: ChildProcess, io: ChildIo) -> Self {
+    fn new(process: ChildProcess, io: ChildIo, initial_mode: InitialPermissionMode) -> Self {
         let ChildIo {
             stdin,
             lines,
@@ -541,7 +587,10 @@ impl ClaudeSession {
         } = io;
         let shared = Arc::new(Shared {
             stdin: Mutex::new(Some(stdin)),
-            state: StdMutex::new(State::default()),
+            state: StdMutex::new(State {
+                initial_mode: Some(initial_mode),
+                ..State::default()
+            }),
             control_changed: Notify::new(),
             settlement_changed: Notify::new(),
         });
@@ -1010,7 +1059,7 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
         "system" => match message["subtype"].as_str() {
             Some("init") => {
                 turn_started(&mut state);
-                match message["session_id"].as_str() {
+                let mut events = match message["session_id"].as_str() {
                     Some(id) => vec![ProviderEvent::SessionStarted {
                         session_id: id.to_owned(),
                     }],
@@ -1018,8 +1067,14 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
                         debug!("claude system/init without session_id");
                         Vec::new()
                     }
-                }
+                };
+                events.extend(state.update_permission_mode(&message["permissionMode"], true));
+                events
             }
+            Some("status") => state
+                .update_permission_mode(&message["permissionMode"], false)
+                .into_iter()
+                .collect(),
             subtype => {
                 debug!(subtype, "ignoring claude system message");
                 Vec::new()
@@ -1361,5 +1416,54 @@ mod tests {
             joined.push_str(text);
         }
         assert_eq!(joined, text);
+    }
+
+    fn reported_mode(event: Option<ProviderEvent>) -> Option<(String, bool)> {
+        match event {
+            Some(ProviderEvent::Event(EventKind::PermissionModeChanged { mode, auto_approve })) => {
+                Some((mode, auto_approve))
+            }
+            None => None,
+            Some(other) => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_status_before_the_first_init_sets_the_permission_mode_baseline() {
+        let initial = || InitialPermissionMode {
+            requested: "default".to_owned(),
+            resumed: true,
+        };
+        let mode = |value: &str| serde_json::json!(value);
+
+        // The same mode in the init after the status is not recorded twice,
+        // even for a resumed process.
+        let mut state = State {
+            initial_mode: Some(initial()),
+            ..State::default()
+        };
+        assert_eq!(
+            reported_mode(state.update_permission_mode(&mode("plan"), false)),
+            Some(("plan".to_owned(), false))
+        );
+        assert_eq!(
+            reported_mode(state.update_permission_mode(&mode("plan"), true)),
+            None
+        );
+
+        // An init that matches the requested mode still records the change
+        // away from an auto-approve status, so the history is not stale.
+        let mut state = State {
+            initial_mode: Some(initial()),
+            ..State::default()
+        };
+        assert_eq!(
+            reported_mode(state.update_permission_mode(&mode("acceptEdits"), false)),
+            Some(("acceptEdits".to_owned(), true))
+        );
+        assert_eq!(
+            reported_mode(state.update_permission_mode(&mode("default"), true)),
+            Some(("default".to_owned(), false))
+        );
     }
 }

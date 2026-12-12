@@ -42,7 +42,7 @@ Status and decisions: [PROGRESS](docs/orchestrator/PROGRESS.md).
 - Rust 1.94 or newer to build. The repository pins 1.99.0 in
   `rust-toolchain.toml`, which rustup uses automatically.
 - The `claude` and/or `codex` CLI, installed and logged in. Tested versions:
-  Claude Code 2.1.334 and codex-cli 0.173.0. Other versions work but the daemon
+  Claude Code 2.1.346 and codex-cli 0.173.0. Other versions work but the daemon
   logs a warning and `dgc daemon status` marks them `untested`.
 
 ## Install
@@ -339,6 +339,9 @@ mode = "full-access"
 notes = "Runs commands and edits files without asking"
 ```
 
+The `review` profile starts Claude in plan mode with shell commands that
+require approval relayed to you.
+
 Names contain 1–32 ASCII letters, digits, underscores, or hyphens. `provider`
 must be `claude` or `codex`. `model`, `mode`, and `notes` are optional
 strings. `mcp` is an optional boolean that defaults to false. The profile's
@@ -381,6 +384,7 @@ still returns that event. `--follow` keeps streaming until Ctrl-C or the daemon 
 `tool result: SUMMARY` / `tool error: SUMMARY`,
 `permission requested PERM_ID (KIND): SUMMARY`,
 `permission resolved PERM_ID: allow|allow_for_session|deny|cancelled`,
+`permission mode: MODE`, `warning: [auto] permission mode: MODE (...)`,
 `turn started`, `turn completed`, `rate limited: DETAIL`, `error: MESSAGE`,
 `state: STATE`, `queued message discarded: TEXT`. Continuation lines of
 multi-line text are indented by four spaces. A prompt or reply longer than
@@ -389,6 +393,12 @@ multi-line text are indented by four spaces. A prompt or reply longer than
 daemon-supplied text (agent output, summaries, errors) escaped (`\r`, `\t`,
 `\x1b`, `\u{202e}`; newlines are kept only where text may span lines), so a
 terminal escape cannot hide or rewrite what is displayed.
+
+When Claude first reports a mode during initialization, dgc records it if it
+differs from the requested mode, allows auto-approval, or comes from a resumed process.
+For this comparison, an omitted mode and `manual` both mean `default`.
+Later notices record changes. An unrecognized mode name is shown as `unknown`
+with the auto-approval warning; a notice whose mode is not a string is ignored.
 
 ### Handoff between providers
 
@@ -819,9 +829,8 @@ Root agents have depth 0.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc so it runs the new authorization
-  checks. The socket protocol version remains 4, so a new client can connect
-  to a daemon started before the upgrade.
+- Restart the daemon after upgrading dgc to socket protocol 5. Every command
+  that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment
   (including any API keys in it). Prompts and agent output are stored as-is in
@@ -845,6 +854,11 @@ Root agents have depth 0.
   `--mode manual` (Claude) are the modes that ask; requests then wait for
   `permit allow|deny` (the provider's own built-in safe-command and allow-rule
   exceptions still apply).
+- dgc starts Claude with `useAutoModeDuringPlan` set to `false`. Shell commands
+  that require approval in plan mode reach the permission relay. Claude can
+  enter plan mode on its own. `dgc logs` and the TUI stream show
+  reported permission-mode changes. Changes to auto-approve modes carry a
+  `warning:` and an `[auto]` marker.
 - dgc deletes a worktree only when it created it, inside its managed
   directory, and (without `--force`) only when no work would be lost; see
   [Projects and workspaces](#projects-and-workspaces).

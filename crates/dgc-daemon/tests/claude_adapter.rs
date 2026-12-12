@@ -23,9 +23,11 @@ use dgc_daemon::provider::{
 use dgc_daemon::store::Store;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, ProjectId, WorkspaceId};
-use dgc_protocol::methods::{AgentCreateParams, AgentEventsParams, AgentSendParams};
+use dgc_protocol::methods::{
+    AgentCreateParams, AgentEventsParams, AgentSendParams, PermissionRespondParams,
+};
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, SendBehavior,
+    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, Resolution, SendBehavior,
     SendOutcome, Workspace, WorkspaceState,
 };
 use serde_json::{Value, json};
@@ -87,8 +89,9 @@ const ORIGINAL_ARGS: &[&str] = &[
     "--permission-mode",
     "manual",
 ];
+const PLAN_MODE_ARGS: &[&str] = &["--settings", r#"{"useAutoModeDuringPlan":false}"#];
 
-async fn launch_args(dir: &TempDir, mcp: Option<McpLaunch>) -> Vec<String> {
+async fn launch_args(dir: &TempDir, mode: Option<&str>, mcp: Option<McpLaunch>) -> Vec<String> {
     let capture = dir.path().join("claude.argv");
     let (program, prefix) = capture_args(&capture, &scenario("simple_turn"));
     let adapter = ClaudeAdapter::with_program(program, prefix);
@@ -96,13 +99,27 @@ async fn launch_args(dir: &TempDir, mcp: Option<McpLaunch>) -> Vec<String> {
         &adapter,
         AgentSpec {
             mcp,
-            mode: Some("manual".to_owned()),
+            mode: mode.map(str::to_owned),
             ..spec(dir, Some("haiku"), None)
         },
     )
     .await;
     shutdown_quietly(session).await;
     read_args(&capture)
+}
+
+#[tokio::test]
+async fn claude_launch_disables_auto_mode_during_plan() {
+    let dir = tempdir().expect("tempdir");
+    for mode in [None, Some("plan")] {
+        let argv = launch_args(&dir, mode, None).await;
+        let permission_mode = argv
+            .windows(2)
+            .find(|args| args[0] == "--permission-mode")
+            .map(|args| args[1].as_str());
+        assert_eq!(permission_mode, mode, "{argv:?}");
+        assert_eq!(&argv[argv.len() - PLAN_MODE_ARGS.len()..], PLAN_MODE_ARGS);
+    }
 }
 
 #[tokio::test]
@@ -116,6 +133,7 @@ async fn claude_launch_args_include_mcp_config_only_when_enabled() {
     ];
     let argv = launch_args(
         &dir,
+        Some("manual"),
         Some(McpLaunch {
             command: command.clone(),
             args: args.clone(),
@@ -123,8 +141,10 @@ async fn claude_launch_args_include_mcp_config_only_when_enabled() {
         }),
     )
     .await;
-    let (base, mcp) = argv.split_at(ORIGINAL_ARGS.len());
+    let (base, extra) = argv.split_at(ORIGINAL_ARGS.len());
     assert_eq!(base, ORIGINAL_ARGS);
+    let (mcp, settings) = extra.split_at(2);
+    assert_eq!(settings, PLAN_MODE_ARGS);
     let [flag, config] = mcp else {
         panic!("expected one MCP flag and config: {mcp:?}")
     };
@@ -136,13 +156,15 @@ async fn claude_launch_args_include_mcp_config_only_when_enabled() {
                                    "env": {"DGC_STATE_ROOT": "/tmp/dgc state"}}}
         })
     );
-    assert_eq!(launch_args(&dir, None).await, ORIGINAL_ARGS);
 }
 
 #[tokio::test]
-async fn agents_without_mcp_keep_their_launch_args() {
+async fn agents_without_mcp_get_base_args_and_plan_settings() {
     let dir = tempdir().expect("tempdir");
-    assert_eq!(launch_args(&dir, None).await, ORIGINAL_ARGS);
+    assert_eq!(
+        launch_args(&dir, Some("manual"), None).await,
+        [ORIGINAL_ARGS, PLAN_MODE_ARGS].concat()
+    );
 }
 
 async fn start(adapter: &ClaudeAdapter, spec: AgentSpec) -> Box<dyn ProviderSession> {
@@ -205,6 +227,13 @@ fn text(text: &str) -> ProviderEvent {
     ProviderEvent::Event(EventKind::AssistantText {
         text: text.to_owned(),
         final_: true,
+    })
+}
+
+fn permission_mode_changed(mode: &str) -> ProviderEvent {
+    ProviderEvent::Event(EventKind::PermissionModeChanged {
+        mode: mode.to_owned(),
+        auto_approve: false,
     })
 }
 
@@ -1116,11 +1145,49 @@ async fn claude_resume_passes_session_id() {
         .expect("send_user");
     let events = turn_events(&mut session).await;
     assert_no_rate_limited(&events);
-    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events.len(), 4, "{events:?}");
     assert_eq!(events[0], session_started(RESUME_SESSION));
-    assert_eq!(events[1], text("BLUEFISH"));
-    assert!(matches!(events[2], ProviderEvent::TurnCompleted { .. }));
+    assert_eq!(events[1], permission_mode_changed("default"));
+    assert_eq!(events[2], text("BLUEFISH"));
+    assert!(matches!(events[3], ProviderEvent::TurnCompleted { .. }));
     shutdown_quietly(session).await;
+}
+
+#[tokio::test]
+async fn claude_records_mode_from_second_turn_init() {
+    let dir = tempdir().expect("tempdir");
+    let adapter = fake_adapter("synthetic_permission_mode_second_init");
+    for mode in [None, Some("manual"), Some("plan")] {
+        let mut session = start(
+            &adapter,
+            AgentSpec {
+                mode: mode.map(str::to_owned),
+                ..spec(&dir, None, None)
+            },
+        )
+        .await;
+        session.send_user("first").await.expect("send first");
+        let first = turn_events(&mut session).await;
+        session.send_user("second").await.expect("send second");
+        let second = turn_events(&mut session).await;
+        shutdown_quietly(session).await;
+
+        let mut expected_first = vec![session_started("session")];
+        if mode == Some("plan") {
+            expected_first.push(permission_mode_changed("default"));
+        }
+        expected_first.push(ProviderEvent::TurnCompleted { usage: None });
+        assert_eq!(first, expected_first, "launch mode: {mode:?}");
+        assert_eq!(
+            second,
+            [
+                session_started("session"),
+                permission_mode_changed("plan"),
+                ProviderEvent::TurnCompleted { usage: None },
+            ],
+            "launch mode: {mode:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1445,6 +1512,7 @@ fn content_history(h: &Harness, id: &AgentId) -> Vec<String> {
             EventKind::ToolCall { name, .. } => Some(name),
             EventKind::ToolResult { summary, .. } => Some(summary),
             EventKind::Error { message } => Some(message),
+            EventKind::PermissionModeChanged { mode, .. } => Some(format!("mode {mode}")),
             EventKind::StateChanged {
                 state: AgentState::Idle,
             } => Some("idle".to_owned()),
@@ -1688,6 +1756,32 @@ async fn claude_interrupt_content_order_drops_late_text_without_result() {
 }
 
 #[tokio::test]
+async fn claude_interrupt_keeps_late_permission_mode_change() {
+    let dir = tempdir().expect("tempdir");
+    // The interrupted turn never sends a result. The replacement prompt
+    // reaches the fake only after the actor's interrupt has returned.
+    let late = format!(
+        "{}\n{}",
+        text_step("too late"),
+        r#"{"send":{"type":"system","subtype":"status","permissionMode":"plan"}}"#
+    );
+    let path = interrupt_order_scenario(&dir, "", "", &late);
+    assert_eq!(
+        interrupt_history(&path, None).await,
+        [
+            "user first",
+            "turn started",
+            "idle",
+            "user next",
+            "turn started",
+            "mode plan",
+            "next text",
+            "idle",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn claude_interrupt_content_order_when_first_turn_never_started() {
     let dir = tempdir().expect("tempdir");
     let path = expanded_scenario(
@@ -1875,6 +1969,63 @@ async fn claude_interrupt_drops_buffered_cancelled_permission() {
         ["Bash: echo visible"],
         "cancelled permission reached the actor"
     );
+}
+
+#[tokio::test]
+async fn claude_records_permission_mode_change() {
+    let h = Harness::new(fake_adapter("enter_plan_mode_relayed"));
+    let agent = h.create(None, "Enter plan mode, then use Bash.").await;
+    h.wait_state(&agent.id, AgentState::WaitingPermission, EVENT_WAIT)
+        .await;
+    let pending = h.manager.pending_permissions(Some(agent.id.clone()));
+    let [permission] = pending.as_slice() else {
+        panic!("expected one Bash permission: {pending:?}");
+    };
+    assert_eq!(permission.kind, PermissionKind::Command);
+    assert_eq!(permission.summary, "Bash: python3 -c 'print(6*7)'");
+    h.manager
+        .respond_permission(PermissionRespondParams {
+            id: permission.id.clone(),
+            decision: Decision::Deny,
+        })
+        .await
+        .expect("deny Bash");
+    h.wait_state(&agent.id, AgentState::Idle, EVENT_WAIT).await;
+    h.manager.shutdown_all(EVENT_WAIT).await;
+
+    let events = h.events(&agent.id);
+    assert!(
+        events.contains(&EventKind::PermissionResolved {
+            id: permission.id.clone(),
+            resolution: Resolution::Decided(Decision::Deny),
+        }),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&EventKind::AssistantText {
+            text: "denied".to_owned(),
+            final_: true,
+        }),
+        "{events:?}"
+    );
+    let recorded: Vec<Value> = events.iter().map(|kind| json!(kind)).collect();
+    let relevant: Vec<&Value> = recorded
+        .iter()
+        .filter(|kind| {
+            matches!(
+                kind["type"].as_str(),
+                Some("permission_mode_changed" | "permission_requested")
+            )
+        })
+        .collect();
+    let [mode, request] = relevant.as_slice() else {
+        panic!("expected a mode change followed by one Bash permission: {relevant:?}");
+    };
+    assert_eq!(
+        **mode,
+        json!({"type":"permission_mode_changed", "mode":"plan", "auto_approve":false})
+    );
+    assert_eq!(request["permission"]["id"], json!(permission.id));
 }
 
 #[tokio::test]

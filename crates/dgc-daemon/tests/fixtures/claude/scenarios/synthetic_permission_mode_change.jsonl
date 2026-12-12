@@ -1,0 +1,19 @@
+// Synthetic; Claude switches between acceptEdits, an unknown mode, and default.
+// Redundant and malformed status rows do not hide or duplicate transitions.
+{"expect_args":["--settings","{\"useAutoModeDuringPlan\":false}"]}
+{"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{}}}}
+{"expect":{"type":"user"}}
+{"send":{"type":"system","subtype":"init","session_id":"synthetic-session","permissionMode":"default"}}
+{"send":{"type":"system","subtype":"status","status":null,"permissionMode":"default"}}
+{"send":{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits","futureField":{"ignored":true}}}
+{"send":{"type":"system","subtype":"status","permissionMode":{"mode":"acceptEdits"}}}
+{"send":{"type":"system","subtype":"status","permissionMode":"unknown\u001b[2J\u202e"}}
+{"send":{"type":"system","subtype":"status","permissionMode":"unknown\u001b[2J\u202e"}}
+{"send":{"type":"system","subtype":"status","status":"compacting"}}
+{"send":{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}}
+{"send":{"type":"system","subtype":"status","status":null,"permissionMode":"default"}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"result":"done"}}
+{"expect_eof":true}

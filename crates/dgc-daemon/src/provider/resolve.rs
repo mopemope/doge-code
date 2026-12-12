@@ -23,7 +23,7 @@ use crate::config::DaemonConfig;
 use crate::spawn_registry::Command;
 
 /// Claude Code version the adapter was recorded and tested against.
-pub const CLAUDE_TESTED_VERSION: &str = "2.1.334";
+pub const CLAUDE_TESTED_VERSION: &str = "2.1.346";
 /// codex-cli version the adapter was recorded and tested against.
 pub const CODEX_TESTED_VERSION: &str = "0.173.0";
 /// Bound on `<provider> --version`. The daemon probes before it accepts
@@ -224,10 +224,10 @@ mod tests {
     #[tokio::test]
     async fn configured_path_wins_and_version_decides_tested() {
         let tmp = tempdir().expect("tempdir");
-        let tested = script(tmp.path(), "c1", "echo '2.1.334 (Claude Code)'", 0o700);
+        let tested = script(tmp.path(), "c1", "echo '2.1.346 (Claude Code)'", 0o700);
         let status = resolve_provider(ProviderKind::Claude, Some(&tested), None).await;
         assert_eq!(status.path.as_deref(), Some(tested.as_path()));
-        assert_eq!(status.version.as_deref(), Some("2.1.334"));
+        assert_eq!(status.version.as_deref(), Some("2.1.346"));
         assert!(status.tested);
 
         let other = script(tmp.path(), "c2", "echo 'codex-cli 0.171.0'", 0o700);
