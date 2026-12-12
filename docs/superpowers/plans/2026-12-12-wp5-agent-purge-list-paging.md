@@ -116,15 +116,15 @@
 - Consumes: Task 1 の `truncate_title`
 - Produces: `AgentListResult`、`dgc_client::list_agents(&mut Client, AgentListParams) -> Result<Vec<Agent>, ClientError>`
 
-- [ ] Step 1: 失敗するテストを書く。
+- [x] Step 1: 失敗するテストを書く。
   - `agent_list_pages_stay_under_the_budget`: アーカイブ済みのエージェントを 3,000 件、`Store::put_agent` で直接作る。各ページの JSON が `AGENT_LIST_PAGE_BYTES` 以下になり、全ページの和が全件と一致し、ID 順で重複がない。
   - `agent_list_limit_and_after`: `limit` の境界、`after` が削除済みの ID でも続きから返る、`limit: 0` は `INVALID_PARAMS`。
   - `agent_list_filters_descendants_and_workspace`: `descendants_of` がアーカイブ済みの中間を経由する孫を含み、自分自身と無関係なエージェントを含まない。`workspace_id` で絞れる。
   - `ls_all_lists_thousands_of_agents`（CLI）: 3,000 件の記録で `dgc ls --all` と `--json` が成功する（修正前は 1 MiB 超過で失敗する）。
   - MCP の既存テストが通り、`list_agents` の出力形が変わらない。
-- [ ] Step 2: FAIL を確認する。
-- [ ] Step 3: 実装する。クライアントは `list_agents` で `next` を辿る。同じ `next` が 2 回続いたらエラーにする。
-- [ ] Step 4: テストが通ることを確かめ、コミットする。`feat(daemon): page agent.list and filter it on the server`
+- [x] Step 2: FAIL を確認する。
+- [x] Step 3: 実装する。クライアントは `list_agents` で `next` を辿る。同じ `next` が 2 回続いたらエラーにする。
+- [x] Step 4: テストが通ることを確かめ、コミットする。`feat(daemon): page agent.list and filter it on the server`
 
 ### Task 3: `archived_at` と `agent.purge`
 

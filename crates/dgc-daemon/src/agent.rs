@@ -75,6 +75,16 @@ const QUEUE_FILE: &str = "queue.json";
 const MAX_IDLE_LOG_HANDLES: usize = 64;
 /// Directory under the state dir holding agent records (same as `Store`).
 const AGENTS_DIR: &str = "agents";
+
+/// Walk stored parent IDs, including archived intermediates. Bound the walk
+/// even when a malformed record contains a cycle.
+pub(crate) fn ancestors<'a>(
+    parents: &'a HashMap<AgentId, AgentId>,
+    id: &AgentId,
+) -> impl Iterator<Item = &'a AgentId> {
+    std::iter::successors(parents.get(id), |parent| parents.get(*parent))
+        .take(MAX_AGENT_DEPTH as usize)
+}
 const MAX_MODEL_BYTES: usize = 256;
 /// How long archive (and a failing agent) waits for its session to end.
 const SESSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);

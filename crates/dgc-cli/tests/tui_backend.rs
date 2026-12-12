@@ -756,7 +756,7 @@ async fn backend_coalesces_queued_snapshot_requests() {
         |method| match method {
             PROJECT_LIST => Some(Ok(json!({"projects": []}))),
             WORKSPACE_LIST => Some(Ok(json!({"workspaces": []}))),
-            AGENT_LIST => Some(Ok(json!({"agents": []}))),
+            AGENT_LIST => Some(Ok(json!({"agents": [], "next": null}))),
             PERMISSION_LIST => Some(Ok(json!({"permissions": []}))),
             _ => Some(Ok(json!({}))),
         },
@@ -812,7 +812,7 @@ async fn backend_reports_a_snapshot_it_cannot_load() {
     let server = fake_daemon(&paths, |method| match method {
         PROJECT_LIST => Some(Ok(json!({"projects": []}))),
         WORKSPACE_LIST => Some(Ok(json!({"workspaces": []}))),
-        AGENT_LIST => Some(Ok(json!({"agents": []}))),
+        AGENT_LIST => Some(Ok(json!({"agents": [], "next": null}))),
         PERMISSION_LIST => Some(Err(RpcError::new(
             METHOD_NOT_FOUND,
             "unknown method permission.list",
@@ -938,7 +938,7 @@ async fn backend_gives_mutating_calls_longer_than_reads() {
         &paths,
         |method| match method {
             AGENT_SEND => Some(Ok(json!({"outcome": "queued"}))),
-            AGENT_LIST => Some(Ok(json!({"agents": []}))),
+            AGENT_LIST => Some(Ok(json!({"agents": [], "next": null}))),
             _ => Some(Ok(json!({}))),
         },
         |method| match method {

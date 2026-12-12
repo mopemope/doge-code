@@ -14,7 +14,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use dgc_daemon::paths::{DaemonPaths, ensure_private_dir};
-use dgc_protocol::methods::{HELLO, HelloParams, SUBSCRIBE, SubscribeParams};
+use dgc_protocol::methods::{
+    AGENT_LIST, AgentListParams, AgentListResult, HELLO, HelloParams, SUBSCRIBE, SubscribeParams,
+};
+use dgc_protocol::model::Agent;
 use dgc_protocol::rpc::{Notification, Request, Response, RpcError, VERSION_MISMATCH};
 use dgc_protocol::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION};
 use serde::Serialize;
@@ -274,6 +277,27 @@ impl Client {
             }
         });
         Ok(rx)
+    }
+}
+
+/// Collect every page matching the query, starting after any supplied cursor.
+pub async fn list_agents(
+    client: &mut Client,
+    mut params: AgentListParams,
+) -> Result<Vec<Agent>, ClientError> {
+    let mut agents = Vec::new();
+    loop {
+        let page: AgentListResult = client.call(AGENT_LIST, &params).await?;
+        agents.extend(page.agents);
+        let Some(next) = page.next else {
+            return Ok(agents);
+        };
+        if params.after.as_ref() == Some(&next) {
+            return Err(ClientError::Protocol(
+                "agent.list repeated its cursor".to_owned(),
+            ));
+        }
+        params.after = Some(next);
     }
 }
 

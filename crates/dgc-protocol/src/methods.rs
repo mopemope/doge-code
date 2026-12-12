@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, PermissionId, ProjectId, ScheduleId, WorkspaceId};
 use crate::model::{
-    Decision, Isolation, ProviderKind, ScheduleState, ScheduleTarget, SendBehavior, Workspace,
+    Agent, Decision, Isolation, ProviderKind, ScheduleState, ScheduleTarget, SendBehavior,
+    Workspace,
 };
 
 // One list defines the wire constants and the closed set used by the daemon.
@@ -340,6 +341,20 @@ pub struct AgentListParams {
     /// Also list archived agents (default: only the others).
     #[serde(default)]
     pub include_archived: bool,
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub descendants_of: Option<AgentId>,
+    #[serde(default)]
+    pub after: Option<AgentId>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentListResult {
+    pub agents: Vec<Agent>,
+    pub next: Option<AgentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -761,6 +761,7 @@ async fn profile_provider_conflict_is_invalid_params() {
         errors.push((response, message));
     }
     let listed = client.call_ok("agent.list", json!({})).await;
+    assert_eq!(listed.get("next"), Some(&Value::Null));
     daemon.stop().await.expect("stop");
     for (response, message) in errors {
         assert_eq!(
@@ -871,6 +872,7 @@ async fn agent_and_permission_methods_map_results_and_errors() {
     wait_state(&mut client, &agent, "idle").await;
 
     let listed = client.call_ok("agent.list", json!({})).await;
+    assert_eq!(listed.get("next"), Some(&Value::Null));
     assert_eq!(listed["agents"][0]["id"], agent.as_str());
     let page = client
         .call_ok("agent.events", json!({"agent_id": agent, "limit": 2}))
@@ -899,10 +901,11 @@ async fn agent_and_permission_methods_map_results_and_errors() {
     let archived = client.call_ok("agent.archive", json!({"id": agent})).await;
     assert_eq!(archived["state"], "archived");
     let active = client.call_ok("agent.list", json!({})).await;
-    assert_eq!(active, json!({"agents": []}));
+    assert_eq!(active, json!({"agents": [], "next": null}));
     let all = client
         .call_ok("agent.list", json!({"include_archived": true}))
         .await;
+    assert_eq!(all.get("next"), Some(&Value::Null));
     assert_eq!(all["agents"][0]["state"], "archived");
     daemon.stop().await.expect("clean stop");
 }

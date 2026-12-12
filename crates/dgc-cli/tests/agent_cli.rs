@@ -1198,3 +1198,43 @@ fn handoff_with_profile_and_explicit_overrides() {
     assert_eq!(json(&output)["agent"]["model"], "profile-model");
     assert_eq!(json(&output)["agent"]["auto_approve"], true);
 }
+
+#[test]
+fn ls_all_lists_thousands_of_agents() {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::ids::{AgentId, WorkspaceId};
+    use dgc_protocol::model::Agent;
+
+    let env = TestEnv::new();
+    let store = Store::open(&env.paths.state_dir).expect("store");
+    let workspace = WorkspaceId::generate();
+    for _ in 0..3000 {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": AgentId::generate(), "workspace_id": workspace,
+            "title": "x".repeat(256), "provider": "codex", "state": "archived",
+            "created_at": "2026-12-12T00:00:00Z", "labels": {}, "auto_approve": false
+        }))
+        .expect("fixture agent");
+        store.put_agent(&agent).expect("store agent");
+    }
+    let text = env
+        .command(&["ls", "--all"])
+        .env("PATH", "")
+        .output()
+        .expect("run ls");
+    let structured = env.run(&["--json", "ls", "--all"]);
+    assert!(
+        text.status.success() && structured.status.success(),
+        "ls: {}; JSON: {}",
+        stderr(&text),
+        stderr(&structured)
+    );
+    assert_eq!(stdout(&text).lines().count(), 3000);
+    assert_eq!(
+        json(&structured)["agents"]
+            .as_array()
+            .expect("agents")
+            .len(),
+        3000
+    );
+}

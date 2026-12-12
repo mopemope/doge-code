@@ -4,12 +4,12 @@
 use std::process::ExitCode;
 
 use clap::{Subcommand, ValueEnum};
-use dgc_client::Client;
+use dgc_client::{Client, list_agents};
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, WorkspaceId};
 use dgc_protocol::methods::{
-    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_LIST,
-    AGENT_RESUME, AGENT_SEND, AgentCreateParams, AgentEventsParams, AgentIdParams, AgentListParams,
+    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_RESUME,
+    AGENT_SEND, AgentCreateParams, AgentEventsParams, AgentIdParams, AgentListParams,
     AgentSendParams, LaggedParams, MAX_EVENTS_LIMIT, NOTIFY_EVENT, NOTIFY_LAGGED, SubscribeParams,
 };
 use dgc_protocol::model::{Agent, AgentState, ProviderKind, SendBehavior, SendOutcome};
@@ -164,18 +164,18 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             }
         }
         AgentCommand::Ls { all } => {
-            let result: Value = client
-                .call(
-                    AGENT_LIST,
-                    &AgentListParams {
-                        include_archived: all,
-                    },
-                )
-                .await?;
+            let agents = list_agents(
+                &mut client,
+                AgentListParams {
+                    include_archived: all,
+                    ..AgentListParams::default()
+                },
+            )
+            .await?;
             if json {
+                let result = serde_json::json!({"agents": agents});
                 write_line!("{}", output::escape_json_line(&result.to_string()))?;
             } else {
-                let agents: Vec<Agent> = serde_json::from_value(result["agents"].clone())?;
                 for entry in output::agent_tree(&agents) {
                     write_line!("{}", output::agent_tree_line(&entry))?;
                 }
