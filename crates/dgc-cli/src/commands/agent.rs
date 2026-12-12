@@ -13,7 +13,8 @@ use dgc_protocol::methods::{
     AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_PURGE,
     AGENT_RESUME, AGENT_SEND, AgentCreateParams, AgentEventsParams, AgentIdParams, AgentListParams,
     AgentPurgeParams, AgentPurgeResult, AgentSendParams, LaggedParams, MAX_EVENTS_LIMIT,
-    NOTIFY_EVENT, NOTIFY_LAGGED, SubscribeParams,
+    NOTIFY_EVENT, NOTIFY_LAGGED, NOTIFY_SUBSCRIPTION_ENDED, SubscribeParams,
+    SubscriptionEndedParams,
 };
 use dgc_protocol::model::{Agent, AgentState, ProviderKind, SendBehavior, SendOutcome};
 use serde_json::Value;
@@ -510,6 +511,13 @@ async fn follow_events<T>(
                     if notice.agent_id.as_ref().is_none_or(|agent| agent == id) {
                         lagged = true;
                         break;
+                    }
+                }
+                NOTIFY_SUBSCRIPTION_ENDED => {
+                    let ended: SubscriptionEndedParams =
+                        serde_json::from_value(notification.params)?;
+                    if ended.agent_id == *id {
+                        return Err(format!("agent {id} was purged").into());
                     }
                 }
                 _ => {}

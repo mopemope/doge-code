@@ -1485,26 +1485,24 @@ async fn purge_archived_before_uses_archived_at() {
         let found = client.call_ok("agent.get", json!({"id":id})).await;
         assert_eq!(found["archived_at"], stamp);
     }
-    let persisted: Value = serde_json::from_slice(
-        &std::fs::read(
-            paths
-                .state_dir
-                .join("agents")
-                .join(format!("{legacy}.json")),
-        )
-        .expect("legacy record remains"),
-    )
-    .expect("saved legacy record");
-    let backfill = persisted["data"]["archived_at"]
-        .as_str()
-        .expect("backfill saved");
+    let backfill = timeout(WAIT, async {
+        loop {
+            let found = client.call_ok("agent.get", json!({"id":legacy})).await;
+            if let Some(stamp) = found["archived_at"].as_str() {
+                break stamp.to_owned();
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("backfill saved");
     let status = client.call_ok("daemon.status", json!({})).await;
     let started = status["started_at"].as_str().expect("daemon started time");
     assert_eq!(backfill, started);
 
     let stopped = purge_fixture(&paths, "stopped", None, None);
     let archived = client.call_ok("agent.archive", json!({"id":stopped})).await;
-    assert!(archived["archived_at"].as_str().expect("archive timestamp") >= backfill);
+    assert!(archived["archived_at"].as_str().expect("archive timestamp") >= backfill.as_str());
     daemon.stop().await.expect("stop daemon");
 }
 
@@ -1607,12 +1605,17 @@ async fn retention_purges_old_archived_agents_at_startup() {
     };
     let daemon = start_with(root, config).await;
     let mut client = purge_test_client(&daemon).await;
-    let (response, _) = client.call_collect("agent.get", json!({"id": old})).await;
-    assert_eq!(
-        response["error"]["code"],
-        rpc::NOT_FOUND,
-        "old archived record must be purged before serving"
-    );
+    timeout(WAIT, async {
+        loop {
+            let (response, _) = client.call_collect("agent.get", json!({"id": old})).await;
+            if response["error"]["code"] == rpc::NOT_FOUND {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("startup retention eventually removes old records");
     assert!(
         !dir.join(old.as_str()).exists(),
         "old archived state must be purged"
@@ -1781,4 +1784,80 @@ async fn purge_reports_a_target_failure_and_continues() {
     assert!(dir.join(format!("{blocked}.json")).exists());
     assert!(!dir.join(format!("{good}.json")).exists());
     daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn archive_and_resume_rpc_bound_legacy_titles() {
+    use dgc_daemon::store::Store;
+
+    let scenario = claude_scenario(&[text_turn(&["done"])]);
+    let (daemon, mut client, ws) = start_agents(&scenario).await;
+    let store = Store::open(&daemon.paths.state_dir).expect("store");
+    for method in ["agent.archive", "agent.resume"] {
+        let id = purge_fixture(&daemon.paths, "stopped", None, None);
+        let mut agent = store.get_agent(&id).expect("load").expect("record");
+        agent.workspace_id = ws.parse().expect("workspace");
+        agent.provider = dgc_protocol::model::ProviderKind::Claude;
+        agent.title = "あ".repeat(100);
+        store.put_agent(&agent).expect("save old title");
+        std::fs::write(
+            daemon
+                .paths
+                .state_dir
+                .join("agents")
+                .join(id.as_str())
+                .join("queue.json"),
+            br#"{"version":1,"items":[]}"#,
+        )
+        .expect("valid empty queue");
+        let response = client.call_ok(method, json!({"id":id})).await;
+        assert_eq!(response["title"], agent.title[..255], "{method}");
+        assert_eq!(
+            store.get_agent(&id).expect("load").expect("record").title,
+            agent.title
+        );
+    }
+    daemon.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn accepts_connections_while_backfilling_archive_times() {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::{
+        ids::{AgentId, WorkspaceId},
+        model::Agent,
+    };
+    let root = tempdir().expect("root");
+    let paths = DaemonPaths::under(root.path());
+    let store = Store::open(&paths.state_dir).expect("store");
+    let mut agent: Agent = serde_json::from_value(json!({
+        "id":AgentId::generate(), "workspace_id":WorkspaceId::generate(), "title":"fixture",
+        "provider":"codex", "state":"archived", "created_at":"2000-01-01T00:00:00Z",
+        "labels":{}, "auto_approve":false,
+    }))
+    .expect("legacy record");
+    for _ in 0..3000 {
+        agent.id = AgentId::generate();
+        store.put_agent(&agent).expect("write legacy record");
+    }
+    let daemon = start_in(root).await;
+    let mut client = purge_test_client(&daemon).await;
+    assert!(
+        client.call_ok("agent.get", json!({"id":agent.id})).await["archived_at"].is_null(),
+        "hello should be served before the last backfill write"
+    );
+    timeout(WAIT, async {
+        while store
+            .get_agent(&agent.id)
+            .expect("read")
+            .expect("record")
+            .archived_at
+            .is_none()
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("backfill eventually finishes");
+    daemon.stop().await.expect("stop");
 }

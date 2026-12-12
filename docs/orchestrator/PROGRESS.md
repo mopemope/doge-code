@@ -26,7 +26,7 @@
   - ユーザーは推奨順（WP1 → WP5 → WP2）と WP1 の方式 A を選んだ（決定事項 2026-12-12）。
   - WP1 は Task 1〜4 と独立レビューへの対応まで完了。すべての Claude 起動で plan 中の分類器承認を無効にする。明示した plan と `EnterPlanMode` 経由の plan を dgc 経由の実機で確認し、検証済みの Claude バージョンを 2.1.346 に更新した。権限モードの履歴は、設定で決まった初回モード、再開時のモード、未知のモードも表示する。計画書と WP1 は [PR #199](https://github.com/mopemope/doge-code/pull/199) で 2026-12-12 に develop へマージされた（`377be1a`、CI 7 ジョブ成功）。
   - WP1 の残る決定は、`--mode` 省略時に dgc が明示的な `--permission-mode` を渡すか。現行の起動ではリポジトリの `permissions.defaultMode: acceptEdits` が適用されうる。dgc は観測したモードを警告する。
-  - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜4 完了。タイトル・ラベル上限、一覧ページング、ユーザー専用の明示 purge、保持期間を実装した。プロトコル 6 の適用にはデーモンの再起動が必要。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。 独立レビュー対応で purge の排他・応答上限を修正した。成功したスケジュール実行を任意でアーカイブできる。次は一覧の走査と起動・購読の修正。
+  - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜4 完了。タイトル・ラベル上限、一覧ページング、ユーザー専用の明示 purge、保持期間を実装した。プロトコル 6 の適用にはデーモンの再起動が必要。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。独立レビュー対応を完了した。purge を対象ごとの排他と応答予算に変更し、成功したスケジュール実行の任意アーカイブ、一覧の遅延読み込み、起動時のバックグラウンド処理、購読終了を実装した。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -160,6 +160,8 @@
 ## 決定事項
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-12（WP5 レビュー、起動と一覧）: 時計が最新の作成時刻より遅い場合は補完と保持処理を次回へ送る。接続を受け付けながら補完と初回保持処理を実行する。一覧はカーソルより後のファイル名を並べ、ページに必要な記録だけを開く。子孫判定は保存済みの親 ID を使う。クライアントは同値・降順カーソルを拒否する。
 
 - 2026-12-12（WP5 レビュー、スケジュール）: 新規エージェント用スケジュールに `archive_when_done`（既定 false）を保存する。成功して idle から停止したときだけ、同じ排他内で通常のアーカイブ処理を行う。失敗・中断は調査用に残す。
 
@@ -845,6 +847,11 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-12 WP5 レビュー最終検証（Linux、実 CLI のない `PATH`）。
+  - `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt・Clippy・913 件）、`bash scripts/verify.sh guidance`（ログ検査・Python 40 件）、`bash scripts/verify.sh tui-deps`、`bash scripts/verify.sh msrv`（Rust 1.94.0）、`git diff --check` は成功。
+  - `bash scripts/verify.sh test <名前>` で `agent_list_exact_budget_includes_next_cursor`、`subscription_ended_closes_only_the_matching_stream`、`list_agents_rejects_equal_and_descending_cursors`、`retention_skips_entire_pass_when_clock_is_behind` は各 1 件成功。カーソルの計上、購読の終了、降順の拒否、時計の比較を個別に外すと各 1 件失敗した。接続中の補完、purge 後のログ終了コード、archive・resume の旧タイトルにも回帰テストを追加した。
+  - `cargo build --locked -p dgc-cli` のデバッグビルドで、28,000 件の purge 中の別エージェントへの send は 1,798.2 ms → 5.2 ms。dry-run と実削除の応答は 786,361 B。40,000 件の ls は 47.673 s → 3.945 s。実プロバイダーと macOS は未実施。
 
 - 2026-12-12 WP5 レビュー対応（スケジュール）。`bash scripts/verify.sh test schedule_archive_when_done_only_after_successful_turn` と `bash scripts/verify.sh test schedule_cli_accepts_archive_when_done_flag` は変更前に各 1 件失敗（正常終了時も停止、未登録のフラグ）、変更後は各 1 件成功。失敗通知でアーカイブを抑止する判定を外すと、失敗ターンが `archived` になり 1 件失敗。
 

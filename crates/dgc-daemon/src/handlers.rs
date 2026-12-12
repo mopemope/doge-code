@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
     AgentCreateParams, AgentEventsQuery, AgentHandoffParams, AgentIdParams, AgentListParams,
     AgentListResult, AgentPurgeParams, AgentSendParams, PermissionListParams,
@@ -12,17 +13,18 @@ use dgc_protocol::methods::{
     ScriptListParams, ScriptLogsParams, ScriptNameParams, ScriptTrustParams, SubscribeParams,
     UnsubscribeParams, WorkspaceArchiveParams, WorkspaceCreateParams, WorkspaceListParams,
 };
-use dgc_protocol::model::AgentState;
+use dgc_protocol::model::{Agent, AgentState};
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, NOT_FOUND, RpcError};
 use dgc_protocol::{
-    AGENT_LIST_PAGE_BYTES, DEFAULT_AGENT_LIST_LIMIT, MAX_AGENT_LIST_LIMIT, truncate_title,
+    AGENT_LIST_PAGE_BYTES, DEFAULT_AGENT_LIST_LIMIT, MAX_AGENT_DEPTH, MAX_AGENT_LIST_LIMIT,
+    truncate_title,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::agent::{AgentError, AgentManager, ancestors};
+use crate::agent::{AgentError, AgentManager};
 use crate::config::DaemonConfig;
 use crate::schedule::{ScheduleError, ScheduleManager};
 use crate::script::{ScriptError, ScriptManager};
@@ -221,14 +223,21 @@ pub fn profile_list(config: &DaemonConfig) -> Result<Value, RpcError> {
     encode(&ProfileListResult { profiles })
 }
 
+fn agent_for_response(mut agent: Agent) -> Agent {
+    agent.title = truncate_title(&agent.title);
+    agent
+}
+
 pub async fn agent_create(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
     let params: AgentCreateParams = parse(params)?;
-    encode(&agents.create(params).await?)
+    encode(&agent_for_response(agents.create(params).await?))
 }
 
 pub async fn agent_handoff(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
     let params: AgentHandoffParams = parse(params)?;
-    encode(&agents.handoff(params).await?)
+    let mut result = agents.handoff(params).await?;
+    result.agent = result.agent.map(agent_for_response);
+    encode(&result)
 }
 
 pub fn agent_list(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
@@ -240,43 +249,31 @@ pub fn agent_list(agents: &AgentManager, params: Value) -> Result<Value, RpcErro
     if limit == 0 {
         return Err(RpcError::new(INVALID_PARAMS, "limit must be positive"));
     }
-    let mut stored = agents.list()?;
-    let parents: HashMap<_, _> = if let Some(root) = &params.descendants_of {
-        if !stored.iter().any(|agent| &agent.id == root) {
-            return Err(RpcError::new(NOT_FOUND, "ancestor agent not found"));
-        }
-        stored
-            .iter()
-            .filter_map(|agent| {
-                agent
-                    .parent_id
-                    .clone()
-                    .map(|parent| (agent.id.clone(), parent))
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    stored.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    let mut matching = stored
-        .into_iter()
+    if let Some(root) = &params.descendants_of
+        && agents.get(root).is_err()
+    {
+        return Err(RpcError::new(NOT_FOUND, "ancestor agent not found"));
+    }
+    let mut parents = HashMap::new();
+    let mut matching = agents
+        .list_after(params.after.as_ref())?
         .filter(|agent| {
             (params.include_archived || agent.state != AgentState::Archived)
                 && params
                     .workspace_id
                     .as_ref()
                     .is_none_or(|id| *id == agent.workspace_id)
-                && params.after.as_ref().is_none_or(|id| agent.id > *id)
                 && params.descendants_of.as_ref().is_none_or(|root| {
-                    agent.id != *root && ancestors(&parents, &agent.id).any(|parent| parent == root)
+                    parents.insert(agent.id.clone(), agent.parent_id.clone());
+                    agent.id != *root && listed_descendant(agents, &mut parents, root, agent)
                 })
         })
         .peekable();
     let mut page = AgentListResult::default();
     let mut bytes = b"{\"agents\":[],\"next\":null}".len();
     let mut has_more = false;
-    while let Some(mut agent) = matching.next() {
-        agent.title = truncate_title(&agent.title);
+    while let Some(agent) = matching.next() {
+        let agent = agent_for_response(agent);
         let agent_bytes = serde_json::to_vec(&agent)
             .map_err(|err| RpcError::new(INTERNAL, format!("cannot encode result: {err}")))?
             .len();
@@ -302,11 +299,29 @@ pub fn agent_list(agents: &AgentManager, params: Value) -> Result<Value, RpcErro
     encode(&page)
 }
 
+fn listed_descendant(
+    agents: &AgentManager,
+    parents: &mut HashMap<AgentId, Option<AgentId>>,
+    root: &AgentId,
+    agent: &Agent,
+) -> bool {
+    let mut parent = agent.parent_id.clone();
+    for _ in 0..MAX_AGENT_DEPTH {
+        let Some(id) = parent else { break };
+        if &id == root {
+            return true;
+        }
+        parent = parents
+            .entry(id)
+            .or_insert_with_key(|id| agents.list_parent(id))
+            .clone();
+    }
+    false
+}
+
 pub fn agent_get(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
     let params: AgentIdParams = parse(params)?;
-    let mut agent = agents.get(&params.id)?;
-    agent.title = truncate_title(&agent.title);
-    encode(&agent)
+    encode(&agent_for_response(agents.get(&params.id)?))
 }
 
 pub async fn agent_send(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
@@ -322,7 +337,7 @@ pub async fn agent_interrupt(agents: &AgentManager, params: Value) -> Result<Val
 
 pub async fn agent_archive(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
     let params: AgentIdParams = parse(params)?;
-    encode(&agents.archive(&params.id).await?)
+    encode(&agent_for_response(agents.archive(&params.id).await?))
 }
 
 pub async fn agent_purge(agents: &Arc<AgentManager>, params: Value) -> Result<Value, RpcError> {
@@ -336,7 +351,7 @@ pub async fn agent_purge(agents: &Arc<AgentManager>, params: Value) -> Result<Va
 
 pub async fn agent_resume(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
     let params: AgentIdParams = parse(params)?;
-    encode(&agents.resume(&params.id).await?)
+    encode(&agent_for_response(agents.resume(&params.id).await?))
 }
 
 /// One page of stored events. `tail` replaces forward paging when supplied.
@@ -397,7 +412,7 @@ pub fn unsubscribe(conn: &ConnCtx, params: Value) -> Result<Value, RpcError> {
 mod tests {
     use std::sync::Arc;
 
-    use dgc_protocol::ids::{AgentId, WorkspaceId};
+    use dgc_protocol::ids::WorkspaceId;
     use tempfile::tempdir;
 
     use super::*;
@@ -455,6 +470,49 @@ mod tests {
         .expect("fixture agent");
         store.put_agent(&agent).expect("store agent");
         agent.id
+    }
+
+    #[test]
+    fn agent_list_exact_budget_includes_next_cursor() {
+        let root = tempdir().expect("tempdir");
+        let paths = crate::paths::DaemonPaths::under(root.path());
+        let store = Store::open(&paths.state_dir).expect("store");
+        let manager = agents(root.path());
+        let ws = WorkspaceId::generate();
+        let mut ids = [
+            stored_agent(&store, &ws, None, false),
+            stored_agent(&store, &ws, None, false),
+            stored_agent(&store, &ws, None, false),
+        ];
+        ids.sort();
+        let first = store.get_agent(&ids[0]).expect("read").expect("first");
+        let mut second = store.get_agent(&ids[1]).expect("read").expect("second");
+        second.provider_session_id = Some(String::new());
+        let sample = AgentListResult {
+            agents: vec![first, second.clone()],
+            next: Some(ids[1].clone()),
+        };
+        let base_bytes = serde_json::to_vec(&sample).expect("JSON").len();
+        for extra in [0, 1] {
+            second.provider_session_id =
+                Some("x".repeat(AGENT_LIST_PAGE_BYTES - base_bytes + extra));
+            store.put_agent(&second).expect("second record");
+            let response = agent_list(&manager, json!({})).expect("list");
+            let bytes = serde_json::to_vec(&response).expect("JSON").len();
+            let agent_count = response["agents"].as_array().expect("agents").len();
+            if extra == 0 {
+                assert_eq!(bytes, AGENT_LIST_PAGE_BYTES);
+                assert_eq!(agent_count, 2);
+                assert_eq!(response["next"], json!(ids[1]));
+            } else {
+                assert!(
+                    bytes <= AGENT_LIST_PAGE_BYTES,
+                    "the cursor makes the page too large"
+                );
+                assert_eq!(agent_count, 1);
+                assert_eq!(response["next"], json!(ids[0]));
+            }
+        }
     }
 
     #[test]

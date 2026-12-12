@@ -1302,3 +1302,71 @@ fn purge_cli_reports_ids_dry_run_and_age_cutoff() {
         assert!(!env.run(&args).status.success(), "{args:?}");
     }
 }
+
+#[tokio::test]
+async fn logs_follow_reports_when_agent_is_purged() {
+    use dgc_protocol::rpc::{Notification, Request, Response};
+    use dgc_protocol::{
+        PROTOCOL_VERSION,
+        ids::AgentId,
+        methods::{HELLO, NOTIFY_SUBSCRIPTION_ENDED, SUBSCRIBE},
+    };
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::time::timeout;
+
+    let env = TestEnv::new();
+    let id = AgentId::generate();
+    fs::create_dir_all(env.paths.socket.parent().expect("socket dir")).expect("mkdir");
+    let listener = UnixListener::bind(&env.paths.socket).expect("listen");
+    let command = env.command(&["logs", id.as_str(), "--follow"]);
+    let mut command = tokio::process::Command::from(command);
+    command.env("PATH", "").kill_on_drop(true);
+    let server = async {
+        for subscribed in [false, true] {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let (read, mut write) = socket.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("hello");
+            let req: Request = serde_json::from_str(&line).expect("request");
+            assert_eq!(req.method, HELLO);
+            let hello = Response::ok(
+                req.id,
+                json!({"protocol_version":PROTOCOL_VERSION,"daemon_pid":42}),
+            );
+            write
+                .write_all(format!("{}\n", serde_json::to_string(&hello).expect("JSON")).as_bytes())
+                .await
+                .expect("hello reply");
+            if subscribed {
+                line.clear();
+                reader.read_line(&mut line).await.expect("subscribe");
+                let req: Request = serde_json::from_str(&line).expect("request");
+                assert_eq!(req.method, SUBSCRIBE);
+                let reply = Response::ok(req.id, json!({}));
+                let end = Notification::new(NOTIFY_SUBSCRIPTION_ENDED, json!({"agent_id": id}));
+                write
+                    .write_all(
+                        format!(
+                            "{}\n{}\n",
+                            serde_json::to_string(&reply).expect("JSON"),
+                            serde_json::to_string(&end).expect("JSON")
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("subscribe reply");
+                line.clear();
+                assert_eq!(reader.read_line(&mut line).await.expect("closed"), 0);
+            }
+        }
+    };
+    let (output, ()) = timeout(WAIT, async { tokio::join!(command.output(), server) })
+        .await
+        .expect("follow exits");
+    let output = output.expect("dgc runs");
+    assert_eq!(output.status.code(), Some(1), "purged follow should fail");
+    assert!(stderr(&output).contains(&format!("agent {id} was purged")));
+}

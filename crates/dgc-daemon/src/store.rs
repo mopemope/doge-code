@@ -4,7 +4,7 @@
 //! Files hold `{"version":1,"data":{...}}`. Writes are atomic (temp file in the
 //! same directory, fsync, rename), created 0600, and never follow symlinks.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -132,38 +132,11 @@ impl Store {
         require_readable: bool,
     ) -> Result<Vec<T>, StoreError> {
         let dir = self.state_dir.join(sub);
-        let mut files: Vec<OsString> = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(io_err(&dir))? {
-            let entry = entry.map_err(io_err(&dir))?;
-            let name = entry.file_name();
-            if !name
-                .as_encoded_bytes()
-                .starts_with(PURGE_TRASH_PREFIX.as_bytes())
-                && Path::new(&name).extension().is_some_and(|e| e == "json")
-            {
-                files.push(name);
-            }
-        }
-        // Ids embed a v7 uuid, so name order is creation order.
-        files.sort();
+        let files = entity_names(&dir, None)?;
         let mut out = Vec::with_capacity(files.len());
         for name in files {
-            // One bad file must not hide the others (daemon restore at startup).
-            // Log the entity file name and the error kind only, never contents.
-            match read_entity(&dir.join(&name)) {
-                Ok(Some(value)) => out.push(value),
-                Ok(None) => {}
-                Err(err) if require_readable => {
-                    return Err(StoreError::UnreadableAgent {
-                        name,
-                        kind: err.kind(),
-                    });
-                }
-                Err(err) => tracing::warn!(
-                    file = %name.to_string_lossy(),
-                    error_kind = err.kind(),
-                    "skipping unreadable store entry"
-                ),
+            if let Some(value) = read_list_entry(&dir, &name, require_readable)? {
+                out.push(value);
             }
         }
         Ok(out)
@@ -214,6 +187,31 @@ impl Store {
     }
     pub fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
         self.list(AGENTS_DIR, false)
+    }
+
+    /// Read agent records lazily in ID order. The cursor also works when its
+    /// record has been deleted. The returned iterator owns only the names.
+    pub(crate) fn list_agents_after(
+        &self,
+        after: Option<&AgentId>,
+    ) -> Result<impl Iterator<Item = Agent> + use<>, StoreError> {
+        let dir = self.state_dir.join(AGENTS_DIR);
+        let cursor = after.map(|id| OsString::from(format!("{id}.json")));
+        let files = entity_names(&dir, cursor.as_deref())?;
+        Ok(files.into_iter().filter_map(move |name| {
+            let agent: Agent = read_list_entry(&dir, &name, false).ok().flatten()?;
+            // A mismatched filename cannot be used as a reliable cursor.
+            (Path::new(&name).file_stem() == Some(OsStr::new(agent.id.as_str()))).then_some(agent)
+        }))
+    }
+
+    pub(crate) fn list_agent_parent(&self, id: &AgentId) -> Option<AgentId> {
+        let dir = self.state_dir.join(AGENTS_DIR);
+        let name = format!("{id}.json");
+        let agent: Agent = read_list_entry(&dir, OsStr::new(&name), false)
+            .ok()
+            .flatten()?;
+        agent.parent_id
     }
 
     pub(crate) fn list_agents_for_purge(&self) -> Result<Vec<Agent>, StoreError> {
@@ -357,6 +355,47 @@ impl Store {
         let dir = self.state_dir.join(SCRIPT_TRUST_DIR);
         ensure_private_dir(&dir).map_err(io_err(&dir))?;
         self.put(SCRIPT_TRUST_DIR, id.as_str(), trust)
+    }
+}
+
+fn entity_names(dir: &Path, after: Option<&OsStr>) -> Result<Vec<OsString>, StoreError> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_err(dir))? {
+        let name = entry.map_err(io_err(dir))?.file_name();
+        if after.is_none_or(|cursor| name.as_os_str() > cursor)
+            && !name
+                .as_encoded_bytes()
+                .starts_with(PURGE_TRASH_PREFIX.as_bytes())
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "json")
+        {
+            files.push(name);
+        }
+    }
+    // IDs embed time-ordered UUIDs.
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn read_list_entry<T: DeserializeOwned>(
+    dir: &Path,
+    name: &OsStr,
+    require_readable: bool,
+) -> Result<Option<T>, StoreError> {
+    match read_entity(&dir.join(name)) {
+        Ok(value) => Ok(value),
+        Err(err) if require_readable => Err(StoreError::UnreadableAgent {
+            name: name.to_owned(),
+            kind: err.kind(),
+        }),
+        Err(err) => {
+            tracing::warn!(
+                file = %name.to_string_lossy(), error_kind = err.kind(),
+                "skipping unreadable store entry"
+            );
+            Ok(None)
+        }
     }
 }
 

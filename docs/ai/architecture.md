@@ -35,8 +35,10 @@ Dependencies are deliberately few; adding one needs a reason in PROGRESS
 Startup order (`server.rs`, `run_daemon`): instance lock → store → bind the
 socket and set modes → resolve providers (`provider/resolve.rs`: configured
 absolute path or the daemon's own `PATH`, `--version` with a timeout) →
-`AgentManager::recover_on_startup` (agents that were live become `stopped`) →
-accept. Shutdown stops accepting, flushes connections, shuts every agent down
+`AgentManager::recover_live_on_startup` (agents that were live become
+`stopped`) → accept. Archive timestamp backfill and the first retention pass
+run in a background worker while the listener serves clients. Shutdown stops
+accepting, flushes connections, joins maintenance, shuts every agent down
 (provider process groups included), then removes the socket and releases the
 lock.
 
@@ -44,7 +46,8 @@ lock.
   created 0700.
 - **Store** (`store.rs`): one versioned JSON file per project, workspace and
   agent; atomic writes, 0600, no symlink following. Unknown versions are
-  rejected; `list_*` skips broken entries with a warning.
+  rejected. `list_*` skips broken entries with a warning. The purge snapshot
+  requires readable records and returns the unreadable file's name on error.
 - **Event log** (`events_log.rs`): per agent `events.jsonl` with one rotated
   generation; `seq` is monotonic per agent and survives restarts. It holds
   prompts and agent output; besides it only the agent's `queue.json` (queued
@@ -60,6 +63,19 @@ lock.
   manager talks to actors with commands and oneshot replies. Every event is
   appended to the log, then broadcast. Provider calls are bounded
   (`ProviderTimeouts`); a timeout fails the agent.
+- **Archive maintenance** (`agent.rs`, `store.rs`, `server.rs`). Archive
+  saves `archived_at` in RFC 3339. Backfill fills missing dates before the
+  configured retention pass and defers if the clock is earlier than the
+  newest creation date. Purge validates descendant protection against a
+  creation generation. It detaches the state directory into `.purging-*`
+  and unlinks the archived record under the lifecycle and log locks.
+  Recursive removal happens on a blocking worker after lock release.
+  Startup completes safe interrupted unlinks and cleans up staged state
+  without following symlinks.
+- **Schedules** (`schedule/manager.rs`). New-agent schedules may set
+  `archive_when_done` to archive successful runs after their normal idle
+  stop. The setting defaults to false. Failed and interrupted runs keep
+  their records for inspection.
 - **Processes** (`process.rs`): each provider leads its own process group;
   terminate is SIGTERM then SIGKILL to the group, and dropping a child kills
   it. Stdout is read line by line with a size cap; only a stderr tail is kept
@@ -89,13 +105,20 @@ checks a typed `RpcMethod` allowlist before handlers run. An unarchived
 MCP-enabled caller can create a child with itself as parent, in its own
 workspace and without a launch profile. It can send to, interrupt or archive
 strict descendants. Other supervised or unverified peers have read-only
-access. Denials return `FORBIDDEN` (`-32011`).
+access. `agent.purge` is user-only. Denials return `FORBIDDEN` (`-32011`).
+
+`agent.list` reads sorted record names after the cursor and opens enough
+records for one count- and byte-bounded page. It resolves ancestry from
+parent IDs with a page-local cache. CLI, TUI and MCP follow `next` until null.
+`agent.purge` bounds the returned ID lists and reports full counts separately.
 
 Subscriptions (`subscription.rs`) forward `event` notifications for one agent
 or all agents. A one-agent subscription can backfill from `since_seq` before
 going live without gaps or duplicates. A client that cannot keep up gets one
 `lagged` notification and the subscription ends; it recovers with `agent.events`
 and subscribes again. `agent.events` pages are bounded by count and bytes.
+Purge sends `subscription_ended` to the subscriptions for the removed agent.
+The Rust client delivers this terminal notification and closes that stream.
 Forward pages start after `since_seq`. With `reverse: true`, a page contains
 the newest events strictly before `since_seq` in ascending sequence order.
 Use the first event's sequence as the next backward cursor. `tail` reads

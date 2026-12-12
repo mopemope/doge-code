@@ -178,8 +178,8 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   [--title T] [--mcp] [--follow] PROMPT` starts an agent and prints its id (`--json`:
   the agent record). Supply a provider or a profile. The title defaults to the
   prompt's first line (60 chars). The daemon cuts titles to 256 UTF-8 bytes
-  at a character boundary, including schedule and handoff titles. `ls` and
-  `show` apply the same display limit to older records.
+  at a character boundary, including schedule and handoff titles. Agent
+  responses apply the same display limit to older records.
   `--mcp` enables the dgc MCP server for the agent. A profile with `mcp = true`
   enables it on every `dgc run` launch using that profile, with no per-launch
   opt-out.
@@ -397,6 +397,7 @@ after `SEQ` (all events by default). `--tail N` prints the newest `N` events in
 sequence order and overrides `--since`. The tail page holds up to 1000 events
 within 768 KiB. If the newest event alone exceeds that budget, a positive `N`
 still returns that event. `--follow` keeps streaming until Ctrl-C or the daemon stops.
+If the agent is purged, the stream ends with an error and exit status 1.
 `--json` prints one event JSON object per line. Each human line is `[seq] <event>`:
 `user (queue): TEXT`, `assistant: TEXT`, `tool: NAME SUMMARY`,
 `tool result: SUMMARY` / `tool error: SUMMARY`,
@@ -810,9 +811,10 @@ Root agents have depth 0.
 Set the top-level `archived_retention_days = N` in `config.toml` to purge
 agents archived more than `N` days ago at daemon startup and once an hour.
 The setting accepts integers from 1 through 3650 and defaults to disabled.
-On the first startup after upgrading, older archived records without an
-archive timestamp receive the startup time and begin their retention period
-then.
+Startup maintenance runs while the daemon serves commands. Older archived
+records without an archive timestamp receive a timestamp before the first
+retention pass. If the system clock is earlier than the newest agent creation
+time, the daemon defers both operations and retries on the next hourly pass.
 
 | Variable | Effect |
 |---|---|

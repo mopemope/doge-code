@@ -88,6 +88,8 @@ Do not weaken these.
   untracked work, no commits outside the base) unless `--force`; destructive
   git flags stay in the force-only path. Branches are deleted only when the
   worktree entry still checks out the recorded branch.
+- Agent purge removes only archived agents with no unarchived descendants.
+  The RPC is user-only, and purge never follows symlinks.
 - dgc never approves on the user's behalf. On Linux and macOS, supervised
   connections cannot respond to permissions. Requests the provider raises wait
   for the user. Only an interrupt or shutdown cancels them (answered deny or

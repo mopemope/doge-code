@@ -31,7 +31,11 @@ pub fn format_rfc3339(unix_millis: i128) -> String {
 
 /// The cutoff for an age measured backwards from the current instant.
 pub fn rfc3339_before(age: Duration) -> Option<String> {
-    let at = SystemTime::now().checked_sub(age)?;
+    rfc3339_before_at(SystemTime::now(), age)
+}
+
+pub(crate) fn rfc3339_before_at(now: SystemTime, age: Duration) -> Option<String> {
+    let at = now.checked_sub(age)?;
     let nanos = match at.duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_nanos() as i128,
         Err(before) => -(before.duration().as_nanos() as i128),

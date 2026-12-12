@@ -32,7 +32,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, PermissionId, WorkspaceId};
@@ -64,7 +64,7 @@ use crate::events_log::{EventHistory, EventLog, EventLogError};
 use crate::paths::{DaemonPaths, ensure_private_dir};
 use crate::provider::{McpLaunch, ProviderAdapter, ProviderError, non_auto_default_mode};
 use crate::store::{Store, write_atomic};
-use crate::time::{now_rfc3339, parse_rfc3339};
+use crate::time::{now_rfc3339, parse_rfc3339, rfc3339_before_at};
 
 /// Capacity of the global event broadcast channel.
 pub const EVENTS_CHANNEL_CAPACITY: usize = 1024;
@@ -758,6 +758,15 @@ impl PurgeReport {
     }
 }
 
+#[cfg(test)]
+enum PurgeStage {
+    Detach,
+    Cleanup,
+}
+
+#[cfg(test)]
+type PurgeStageHook = Box<dyn FnMut(PurgeStage) + Send>;
+
 /// Supervises agents. Cheap to share behind an `Arc`.
 pub struct AgentManager {
     shared: Arc<Shared>,
@@ -769,7 +778,7 @@ pub struct AgentManager {
     #[cfg(test)]
     purge_snapshot_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
-    purge_staged: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    purge_staged: Mutex<Option<PurgeStageHook>>,
     adapters: HashMap<ProviderKind, Arc<dyn ProviderAdapter>>,
     timeouts: ProviderTimeouts,
     profiles: BTreeMap<String, ProfileConfig>,
@@ -1404,6 +1413,17 @@ impl AgentManager {
         self.shared.store.list_agents().map_err(storage)
     }
 
+    pub(crate) fn list_after(
+        &self,
+        after: Option<&AgentId>,
+    ) -> Result<impl Iterator<Item = Agent> + use<>, AgentError> {
+        self.shared.store.list_agents_after(after).map_err(storage)
+    }
+
+    pub(crate) fn list_parent(&self, id: &AgentId) -> Option<AgentId> {
+        self.shared.store.list_agent_parent(id)
+    }
+
     /// Remove archived records and their state, or return the same selection
     /// without deleting it. Call from a blocking worker.
     pub fn purge(&self, params: AgentPurgeParams) -> Result<AgentPurgeResult, AgentError> {
@@ -1449,8 +1469,8 @@ impl AgentManager {
                 Ok(trash) => {
                     if let Some(trash) = trash {
                         #[cfg(test)]
-                        if let Some(staged) = lock(&self.purge_staged).take() {
-                            staged();
+                        if let Some(mut staged) = lock(&self.purge_staged).take() {
+                            staged(PurgeStage::Cleanup);
                         }
                         if let Err(err) = self.shared.store.delete_purge_trash(&trash) {
                             warn!(agent_id = %id, error_kind = err.kind(), "could not remove staged agent state");
@@ -1465,7 +1485,7 @@ impl AgentManager {
     }
 
     fn purge_snapshot(&self) -> Result<PurgeSnapshot, AgentError> {
-        for _ in 0..3 {
+        for _ in 0..=3 {
             let generation = {
                 let _live = lock(&self.shared.live);
                 self.check_purge_running()?;
@@ -1533,6 +1553,10 @@ impl AgentManager {
                     continue;
                 }
             };
+            #[cfg(test)]
+            if let Some(staged) = lock(&self.purge_staged).as_mut() {
+                staged(PurgeStage::Detach);
+            }
             *log = None;
             match self.shared.store.stage_agent_purge(id) {
                 Ok(trash) => {
@@ -1656,27 +1680,22 @@ impl AgentManager {
         read(&history).map_err(storage)
     }
 
-    /// At daemon start no provider process exists: mark agents stored as
-    /// starting/running/waiting/idle as stopped. For agents past Starting,
-    /// cancel unresolved permissions from the latest turn within the event
-    /// log's tail budget. Every agent is processed; the first failure is returned.
+    /// Restore interrupted agents and backfill legacy archive timestamps.
     pub fn recover_on_startup(&self) -> Result<(), AgentError> {
-        self.recover_on_startup_at(&now_rfc3339())
+        let recovered = self.recover_live_on_startup();
+        let backfilled = self
+            .archive_maintenance_time(None, SystemTime::now)
+            .map(drop);
+        recovered.and(backfilled)
     }
 
-    pub(crate) fn recover_on_startup_at(&self, started_at: &str) -> Result<(), AgentError> {
+    /// Mark records left live at daemon startup as stopped. Cancel unresolved
+    /// permissions in the latest turn within the event log's tail budget.
+    pub(crate) fn recover_live_on_startup(&self) -> Result<(), AgentError> {
         let live = lock(&self.shared.live);
         let mut first_error = None;
-        for mut agent in self.shared.store.list_agents().map_err(storage)? {
+        for mut agent in self.list()? {
             let previous = agent.state;
-            if previous == AgentState::Archived && agent.archived_at.is_none() {
-                agent.archived_at = Some(started_at.to_owned());
-                if let Err(err) = self.shared.store.put_agent(&agent) {
-                    warn!(agent_id = %agent.id, error_kind = err.kind(), "could not backfill archive timestamp");
-                    first_error.get_or_insert_with(|| storage(err));
-                }
-                continue;
-            }
             if live.contains_key(&agent.id)
                 || !matches!(
                     previous,
@@ -1710,11 +1729,66 @@ impl AgentManager {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Check the clock before recording new archive dates or computing a
+    /// retention cutoff. Call on a blocking worker while serving connections.
+    pub(crate) fn archive_maintenance_time(
+        &self,
+        started_at: Option<&str>,
+        clock: impl FnOnce() -> SystemTime,
+    ) -> Result<Option<SystemTime>, AgentError> {
+        let records = self.list()?;
+        // Read the clock after scanning: a creation during the scan shouldn't
+        // look newer merely because the scan began before it.
+        let now = clock();
+        let stamp =
+            rfc3339_before_at(now, Duration::ZERO).ok_or_else(|| AgentError::InvalidState {
+                state: "clock_out_of_range".to_owned(),
+            })?;
+        let newest = records
+            .iter()
+            .filter_map(|agent| parse_rfc3339(&agent.created_at))
+            .max();
+        let instant = parse_rfc3339(&stamp);
+        if instant < newest {
+            warn!(error_kind = "clock_behind", "archive maintenance deferred");
+            return Ok(None);
+        }
+        // Use the initial startup time, provided it too passed the clock
+        // check. A retry after a bad clock uses the current time.
+        let backfill_at = started_at
+            .filter(|start| {
+                let start = parse_rfc3339(start);
+                start >= newest && start <= instant
+            })
+            .unwrap_or(&stamp);
+        for legacy in records
+            .into_iter()
+            .filter(|agent| agent.state == AgentState::Archived && agent.archived_at.is_none())
+        {
+            let _live = lock(&self.shared.live);
+            self.check_purge_running()?;
+            // Purge could have removed it during the scan. Reload under
+            // live so backfill never recreates a deleted record.
+            if let Some(mut agent) = self.shared.store.get_agent(&legacy.id).map_err(storage)?
+                && agent.state == AgentState::Archived
+                && agent.archived_at.is_none()
+            {
+                agent.archived_at = Some(backfill_at.to_owned());
+                self.shared.put_agent(&agent)?;
+            }
+        }
+        Ok(Some(now))
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        self.shared.shutting_down.store(true, Ordering::SeqCst);
+    }
+
     /// Shut down every live session (daemon exit). Agents become `stopped`.
     /// Waits at most `grace` plus a short margin, then aborts actors that
     /// did not answer and waits up to `ACTOR_ABORT_WAIT` for all actors.
     pub async fn shutdown_all(&self, grace: Duration) {
-        self.shared.shutting_down.store(true, Ordering::SeqCst);
+        self.begin_shutdown();
         let senders: Vec<(AgentId, mpsc::Sender<Command>)> = lock(&self.shared.live)
             .iter()
             .map(|(id, sender)| (id.clone(), sender.clone()))
@@ -2117,7 +2191,15 @@ mod tests {
         let observed = Arc::clone(&manager);
         let target = id.clone();
         let slot = manager.shared.log_slot(&id);
-        *lock(&manager.purge_staged) = Some(Box::new(move || {
+        *lock(&manager.purge_staged) = Some(Box::new(move |staging| {
+            if matches!(staging, PurgeStage::Detach) {
+                assert!(
+                    observed.shared.live.try_lock().is_err(),
+                    "staging must hold live"
+                );
+                assert!(slot.try_lock().is_err(), "staging must hold the log slot");
+                return;
+            }
             assert!(
                 observed.shared.live.try_lock().is_ok(),
                 "recursive cleanup held live"
@@ -2152,6 +2234,49 @@ mod tests {
                 .purge_trash()
                 .expect("trash")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn archive_backfill_waits_for_wall_clock_recovery() {
+        let dir = tempfile::tempdir().expect("root");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let manager = AgentManager::new(
+            Arc::clone(&store),
+            paths,
+            DaemonConfig::default(),
+            HashMap::new(),
+        );
+        let id = AgentId::generate();
+        let agent = serde_json::from_value(json!({
+            "id":id, "workspace_id":WorkspaceId::generate(), "title":"fixture",
+            "provider":"codex", "state":"archived", "created_at":"2000-01-01T00:00:00Z",
+            "auto_approve":false, "labels":{},
+        }))
+        .expect("fixture");
+        store.put_agent(&agent).expect("legacy record");
+
+        assert!(
+            manager
+                .archive_maintenance_time(None, || std::time::UNIX_EPOCH)
+                .expect("slow clock")
+                .is_none()
+        );
+        assert!(
+            manager.get(&id).expect("record").archived_at.is_none(),
+            "clock behind must skip backfill"
+        );
+        let recovered = std::time::UNIX_EPOCH + Duration::from_secs(946_771_200);
+        assert_eq!(
+            manager
+                .archive_maintenance_time(None, || recovered)
+                .expect("retry backfill"),
+            Some(recovered)
+        );
+        assert_eq!(
+            manager.get(&id).expect("record").archived_at.as_deref(),
+            Some("2000-01-02T00:00:00.000Z")
         );
     }
 
