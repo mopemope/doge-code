@@ -154,15 +154,15 @@
 - Modify: `crates/dgc-daemon/src/config.rs`（`archived_retention_days`）、`crates/dgc-daemon/src/server.rs` または `lib.rs`（起動時と 1 時間ごとの実行）、`README.md`、`docs/orchestrator/PROGRESS.md`、`docs/orchestrator/improvements.md`（高 1 を対応済みに）、`docs/superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md`（WP5 の状態）、AGENTS.md（state ファイルの記述が変わる場合のみ）
 - Test: config のテスト、`agent_manager.rs`
 
-- [ ] Step 1: 失敗するテストを書く。
+- [x] Step 1: 失敗するテストを書く。
   - `retention_days_is_validated`: 0 と 3651 は設定エラー。
   - `retention_purges_old_archived_agents_at_startup`: `archived_at` が保持期間より古い記録だけが、起動時の実行で消える。
-- [ ] Step 2: FAIL を確認する。
-- [ ] Step 3: 実装する。1 時間ごとの実行は既存のタイマー（schedule の tick など）に相乗りするか、専用タスクにする。正常停止で止まること。
-- [ ] Step 4: README を更新する。
+- [x] Step 2: FAIL を確認する。
+- [x] Step 3: 実装する。1 時間ごとの実行は既存のタイマー（schedule の tick など）に相乗りするか、専用タスクにする。正常停止で止まること。
+- [x] Step 4: README を更新する。
   - `dgc purge`
   - `archived_retention_days`
   - 一覧のページングで、大量の記録でも `ls` が動くこと
   - タイトルとラベルの上限
   - プロトコル版 6
-- [ ] Step 5: `cargo fmt --all`、`bash scripts/verify.sh rust`、`bash scripts/verify.sh guidance`、`bash scripts/verify.sh tui-deps` を実行する。PROGRESS の「現在の作業」と「検証記録」を更新してコミットする。`feat(daemon): purge archived agents after an opt-in retention period`
+- [x] Step 5: `cargo fmt --all`、`bash scripts/verify.sh rust`、`bash scripts/verify.sh guidance`、`bash scripts/verify.sh tui-deps` を実行する。PROGRESS の「現在の作業」と「検証記録」を更新してコミットする。`feat(daemon): purge archived agents after an opt-in retention period`

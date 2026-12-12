@@ -361,8 +361,10 @@ mod tests {
         json["stop_when_idle"] = serde_json::json!(false);
         assert!(!agent.mcp);
         assert_eq!(agent.depth, 0);
+        assert_eq!(agent.archived_at, None);
         json["mcp"] = serde_json::json!(false);
         json["depth"] = serde_json::json!(0);
+        json["archived_at"] = serde_json::Value::Null;
         assert_eq!(serde_json::to_value(&agent).unwrap(), json);
     }
 }

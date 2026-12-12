@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dgc_protocol::methods::{
-    DAEMON_SHUTDOWN, DaemonStatus, HELLO, HelloParams, ProviderStatus, RpcMethod,
+    AgentPurgeParams, DAEMON_SHUTDOWN, DaemonStatus, HELLO, HelloParams, ProviderStatus, RpcMethod,
 };
 use dgc_protocol::model::ProviderKind;
 use dgc_protocol::rpc::{
@@ -32,7 +32,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 
 use crate::agent::AgentManager;
 use crate::clip_error_detail;
@@ -49,7 +49,7 @@ use crate::schedule::{ScheduleManager, localtime::SystemClock};
 use crate::script::{STOP_GRACE, ScriptManager};
 use crate::store::{Store, StoreError};
 use crate::subscription::Subscriptions;
-use crate::time::now_rfc3339;
+use crate::time::{now_rfc3339, rfc3339_before};
 use crate::workspace::WorkspaceManager;
 
 #[cfg(test)]
@@ -58,6 +58,8 @@ mod authorization;
 
 /// Capacity of each connection's outbound queue (responses and notifications).
 pub const OUTBOUND_CAPACITY: usize = 1024;
+
+const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// How long shutdown waits for in-flight responses to flush.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -69,7 +71,8 @@ pub const AGENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// connections, stopping scripts and agents, aborting stuck actors and
 /// stopping adopted orphans, plus a second of slack. `dgc daemon stop`
 /// waits this long. A scheduled run that is still starting its agent is
-/// awaited without this bound (provider start timeouts apply instead).
+/// awaited without this bound (provider start timeouts apply instead), as is
+/// an in-flight purge.
 pub const SHUTDOWN_BOUND: Duration = FLUSH_TIMEOUT
     .saturating_add(crate::script::STOP_GRACE)
     .saturating_add(crate::script::DRAIN_GRACE)
@@ -350,6 +353,7 @@ pub(crate) async fn run_daemon_with_cleanup(
     shutdown: watch::Sender<bool>,
     cleanup: impl Future<Output = io::Result<()>>,
 ) -> Result<(), DaemonError> {
+    let started_at = now_rfc3339();
     config.validate()?;
     ensure_private_dir(&paths.state_dir)?;
     let _lock = InstanceLock::acquire(&paths.state_dir)?;
@@ -387,10 +391,13 @@ pub(crate) async fn run_daemon_with_cleanup(
         config.clone(),
         adapters(&providers),
     ));
-    // No provider process survives a restart: agents left live are stopped
-    // before any connection is accepted.
-    if let Err(err) = agents.recover_on_startup() {
-        tracing::warn!(error = %err, "could not mark every interrupted agent stopped");
+    // Restore interrupted agents and backfill legacy archive timestamps
+    // before retention runs or any connection is accepted.
+    if let Err(err) = agents.recover_on_startup_at(&started_at) {
+        tracing::warn!(
+            error_kind = err.code(),
+            "could not restore every agent record"
+        );
     }
     let schedules = match ScheduleManager::new(
         store,
@@ -404,12 +411,24 @@ pub(crate) async fn run_daemon_with_cleanup(
             return Err(err.into());
         }
     };
+    let retention_loop = if let Some(days) = config.archived_retention_days
+        && !*shutdown.borrow()
+    {
+        purge_by_retention(Arc::clone(&agents), days).await;
+        Some(tokio::spawn(run_retention(
+            Arc::clone(&agents),
+            days,
+            shutdown.subscribe(),
+        )))
+    } else {
+        None
+    };
     let schedule_loop = Arc::clone(&schedules).spawn_loop(shutdown.subscribe());
     tracing::info!(pid = std::process::id(), "daemon listening");
 
     let dispatcher = Arc::new(DaemonDispatcher {
         config,
-        started_at: now_rfc3339(),
+        started_at,
         shutdown: shutdown.clone(),
         workspaces,
         agents: Arc::clone(&agents),
@@ -420,6 +439,14 @@ pub(crate) async fn run_daemon_with_cleanup(
     accept_loop(listener, dispatcher, shutdown.subscribe()).await;
     if schedule_loop.await.is_err() {
         tracing::warn!(error_kind = "task", "scheduler stopped unexpectedly");
+    }
+    if let Some(task) = retention_loop
+        && task.await.is_err()
+    {
+        tracing::warn!(
+            error_kind = "task",
+            "archive retention stopped unexpectedly"
+        );
     }
     drop(schedules.exclude_runs().await);
     scripts.shutdown_all(STOP_GRACE).await;
@@ -434,6 +461,39 @@ pub(crate) async fn run_daemon_with_cleanup(
     }
     tracing::info!("daemon stopped");
     cleanup_result.map_err(DaemonError::from)
+}
+
+async fn run_retention(agents: Arc<AgentManager>, days: u32, mut shutdown: watch::Receiver<bool>) {
+    let mut timer = interval_at(Instant::now() + RETENTION_INTERVAL, RETENTION_INTERVAL);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => return,
+            _ = timer.tick() => purge_by_retention(Arc::clone(&agents), days).await,
+        }
+    }
+}
+
+async fn purge_by_retention(agents: Arc<AgentManager>, days: u32) {
+    let Some(archived_before) = rfc3339_before(Duration::from_secs(u64::from(days) * 86_400))
+    else {
+        tracing::warn!(error_kind = "clock", "archive retention failed");
+        return;
+    };
+    let params = AgentPurgeParams {
+        archived_before: Some(archived_before),
+        ..AgentPurgeParams::default()
+    };
+    match tokio::task::spawn_blocking(move || agents.purge(params)).await {
+        Ok(Ok(result)) => tracing::info!(
+            purged = result.purged.len(),
+            skipped = result.skipped.len(),
+            "archive retention finished"
+        ),
+        Ok(Err(err)) => tracing::warn!(error_kind = err.code(), "archive retention failed"),
+        Err(_) => tracing::warn!(error_kind = "task", "archive retention failed"),
+    }
 }
 
 /// An adapter for every provider that was found.

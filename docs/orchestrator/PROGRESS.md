@@ -26,7 +26,7 @@
   - ユーザーは推奨順（WP1 → WP5 → WP2）と WP1 の方式 A を選んだ（決定事項 2026-12-12）。
   - WP1 は Task 1〜4 と独立レビューへの対応まで完了。すべての Claude 起動で plan 中の分類器承認を無効にする。明示した plan と `EnterPlanMode` 経由の plan を dgc 経由の実機で確認し、検証済みの Claude バージョンを 2.1.346 に更新した。権限モードの履歴は、設定で決まった初回モード、再開時のモード、未知のモードも表示する。計画書と WP1 は [PR #199](https://github.com/mopemope/doge-code/pull/199) で 2026-12-12 に develop へマージされた（`377be1a`、CI 7 ジョブ成功）。
   - WP1 の残る決定は、`--mode` 省略時に dgc が明示的な `--permission-mode` を渡すか。現行の起動ではリポジトリの `permissions.defaultMode: acceptEdits` が適用されうる。dgc は観測したモードを警告する。
-  - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜3 完了。タイトル・ラベル上限と一覧ページング、アーカイブ日時の補完、ユーザー専用の明示 purge を実装した。次は Task 4 の保持期間と最終検証。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。
+  - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜4 完了。タイトル・ラベル上限、一覧ページング、ユーザー専用の明示 purge、保持期間を実装した。プロトコル 6 の適用にはデーモンの再起動が必要。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -841,6 +841,12 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-12 WP5 Task 4（Linux、Rust 1.99.0、実 CLI を含まない `PATH`）。
+  - `bash scripts/verify.sh test retention_days_is_validated` と `bash scripts/verify.sh test retention_purges_old_archived_agents_at_startup` は実装前に各 1 件失敗（未定義の設定）。設定の追加後も起動時テストは古い記録が残り 1 件失敗。起動時と毎時の purge を接続した後は各 1 件成功。
+  - 独立レビュー後に `bash scripts/verify.sh test create_excludes_archive_until_initial_actor_registration` と `bash scripts/verify.sh test purge_stops_when_ancestry_records_cannot_be_read` を実行。修正前は各 1 件失敗（actor 登録前の排他なし、読み取り失敗時も親を削除）。修正後は各 1 件成功。`bash scripts/verify.sh test purge_archived_before_uses_archived_at`（起動時刻と一致）と `bash scripts/verify.sh test agent_roundtrip_with_optional_fields_absent`（旧形式の既定値）は各 1 件成功。
+  - `cargo fmt --all`、`bash scripts/verify.sh rust`（整形・Clippy・898 件）、`bash scripts/verify.sh guidance`（ログ検査・Python 40 件）、`bash scripts/verify.sh tui-deps`、`git diff --check` は成功。
+  - `cargo build --locked -p dgc-cli` 後、一時 `DGC_STATE_ROOT` の合成記録で CLI 10,501 件、MCP のアーカイブ済み子孫 10,000 件、TUI の未アーカイブ 501 件を確認。TUI は `tmux capture-pane -p` で記録。実プロバイダと macOS は未実行。
 
 - 2026-12-12 WP5 Task 3（Linux、Rust 1.99.0、実 CLI を含まない `PATH`）。
   - `bash scripts/verify.sh test <名前>` を `purge_removes_only_archived_agents`、`purge_keeps_archived_parents_of_live_children`、`purge_does_not_follow_symlinks`、`purge_dry_run_changes_nothing`、`purge_archived_before_uses_archived_at`、`purge_races_with_resume_and_send`、`purge_ends_the_target_subscription`、`supervised_connections_cannot_purge`、`purge_cli_reports_ids_dry_run_and_age_cutoff` に個別に実行。修正前は各 1 件失敗（RPC またはサブコマンド未登録）、修正後は各 1 件成功。

@@ -13,7 +13,7 @@ use dgc_protocol::methods::{
     AgentSendParams, MAX_EVENTS_LIMIT, NOTIFY_EVENT, NOTIFY_LAGGED, SubscribeParams,
 };
 use dgc_protocol::model::{Agent, AgentState, ProviderKind, SendBehavior};
-use dgc_protocol::rpc::{FORBIDDEN, INVALID_PARAMS, Notification, RpcError, VERSION_MISMATCH};
+use dgc_protocol::rpc::{FORBIDDEN, INVALID_PARAMS, Notification, VERSION_MISMATCH};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -155,8 +155,8 @@ enum ToolError {
 #[cfg(test)]
 #[test]
 fn socket_auth_mcp_reports_forbidden_without_echoing_daemon_details() {
-    let error = ClientError::Rpc(RpcError::new(
-        dgc_protocol::rpc::FORBIDDEN,
+    let error = ClientError::Rpc(dgc_protocol::rpc::RpcError::new(
+        FORBIDDEN,
         "synthetic detail",
     ));
     assert_eq!(

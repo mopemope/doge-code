@@ -1497,7 +1497,7 @@ async fn purge_archived_before_uses_archived_at() {
         .expect("backfill saved");
     let status = client.call_ok("daemon.status", json!({})).await;
     let started = status["started_at"].as_str().expect("daemon started time");
-    assert!(backfill > "2005-01-01T03:00:00Z" && backfill <= started);
+    assert_eq!(backfill, started);
 
     let stopped = purge_fixture(&paths, "stopped", None, None);
     let archived = client.call_ok("agent.archive", json!({"id":stopped})).await;
@@ -1561,5 +1561,96 @@ async fn purge_ends_the_target_subscription() {
     );
     client.call_ok("agent.archive", json!({"id": other})).await;
     assert_eq!(subscriber.recv().await["params"]["agent_id"], json!(other));
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[test]
+fn retention_days_is_validated() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    for value in [0, 3651] {
+        std::fs::write(&path, format!("archived_retention_days = {value}\n")).expect("config");
+        let err = DaemonConfig::load(&path).expect_err("invalid retention days");
+        assert!(
+            err.to_string().contains("archived_retention_days")
+                && err.to_string().contains("1..=3650"),
+            "{err}"
+        );
+    }
+    for value in [1, 3650] {
+        std::fs::write(&path, format!("archived_retention_days = {value}\n")).expect("config");
+        DaemonConfig::load(&path).expect("valid retention days");
+    }
+}
+
+#[tokio::test]
+async fn retention_purges_old_archived_agents_at_startup() {
+    let root = tempdir().expect("tempdir");
+    let paths = DaemonPaths::under(root.path());
+    let dir = paths.state_dir.join("agents");
+    let archived_at = "2000-01-01T00:00:00Z";
+    let old = purge_fixture(&paths, "archived", None, Some(archived_at));
+    let recent = purge_fixture(&paths, "archived", None, Some("2099-01-01T00:00:00Z"));
+    let legacy = purge_fixture(&paths, "archived", None, None);
+    let stopped = purge_fixture(&paths, "stopped", None, Some(archived_at));
+    let protected = purge_fixture(&paths, "archived", None, Some(archived_at));
+    let _child = purge_fixture(&paths, "stopped", Some(&protected), None);
+    let config_path = root.path().join("retention.toml");
+    std::fs::write(&config_path, "archived_retention_days = 7\n").expect("config");
+    let config = DaemonConfig {
+        claude_path: hermetic_config().claude_path,
+        codex_path: hermetic_config().codex_path,
+        ..DaemonConfig::load(&config_path).expect("configured retention")
+    };
+    let daemon = start_with(root, config).await;
+    let mut client = purge_test_client(&daemon).await;
+    let (response, _) = client.call_collect("agent.get", json!({"id": old})).await;
+    assert_eq!(
+        response["error"]["code"],
+        rpc::NOT_FOUND,
+        "old archived record must be purged before serving"
+    );
+    assert!(
+        !dir.join(old.as_str()).exists(),
+        "old archived state must be purged"
+    );
+    for id in [recent, legacy, stopped, protected] {
+        let found = client.call_ok("agent.get", json!({"id": id})).await;
+        assert_eq!(found["id"], json!(id));
+        assert!(dir.join(id.as_str()).is_dir());
+    }
+    daemon
+        .stop()
+        .await
+        .expect("stop daemon with retention timer");
+
+    let root = tempdir().expect("tempdir");
+    let paths = DaemonPaths::under(root.path());
+    let retained = purge_fixture(&paths, "archived", None, Some(archived_at));
+    let daemon = start_in(root).await;
+    let mut client = purge_test_client(&daemon).await;
+    client.call_ok("agent.get", json!({"id": retained})).await;
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_stops_when_ancestry_records_cannot_be_read() {
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let parent = purge_fixture(&daemon.paths, "archived", None, None);
+    let child = purge_fixture(&daemon.paths, "stopped", Some(&parent), None);
+    let dir = daemon.paths.state_dir.join("agents");
+    std::fs::write(dir.join(format!("{child}.json")), "{").expect("damaged child record");
+
+    let (response, _) = client
+        .call_collect("agent.purge", json!({"ids":[parent]}))
+        .await;
+    assert_eq!(
+        response["error"]["code"],
+        rpc::INTERNAL,
+        "incomplete ancestry must stop deletion"
+    );
+    assert!(dir.join(format!("{parent}.json")).is_file());
+    assert!(dir.join(parent.as_str()).is_dir());
     daemon.stop().await.expect("stop daemon");
 }

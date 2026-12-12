@@ -122,7 +122,11 @@ impl Store {
         read_entity(&self.file_path(sub, id))
     }
 
-    fn list<T: DeserializeOwned>(&self, sub: &str) -> Result<Vec<T>, StoreError> {
+    fn list<T: DeserializeOwned>(
+        &self,
+        sub: &str,
+        require_readable: bool,
+    ) -> Result<Vec<T>, StoreError> {
         let dir = self.state_dir.join(sub);
         let mut files: Vec<OsString> = Vec::new();
         for entry in fs::read_dir(&dir).map_err(io_err(&dir))? {
@@ -141,6 +145,7 @@ impl Store {
             match read_entity(&dir.join(&name)) {
                 Ok(Some(value)) => out.push(value),
                 Ok(None) => {}
+                Err(err) if require_readable => return Err(err),
                 Err(err) => tracing::warn!(
                     file = %name.to_string_lossy(),
                     error_kind = err.kind(),
@@ -167,7 +172,7 @@ impl Store {
         self.get(PROJECTS_DIR, id.as_str())
     }
     pub fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
-        self.list(PROJECTS_DIR)
+        self.list(PROJECTS_DIR, false)
     }
     /// Returns whether a file was removed.
     pub fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError> {
@@ -181,7 +186,7 @@ impl Store {
         self.get(WORKSPACES_DIR, id.as_str())
     }
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>, StoreError> {
-        self.list(WORKSPACES_DIR)
+        self.list(WORKSPACES_DIR, false)
     }
     /// Returns whether a file was removed.
     pub fn remove_workspace(&self, id: &WorkspaceId) -> Result<bool, StoreError> {
@@ -195,7 +200,11 @@ impl Store {
         self.get(AGENTS_DIR, id.as_str())
     }
     pub fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
-        self.list(AGENTS_DIR)
+        self.list(AGENTS_DIR, false)
+    }
+
+    pub(crate) fn list_agents_for_purge(&self) -> Result<Vec<Agent>, StoreError> {
+        self.list(AGENTS_DIR, true)
     }
     /// The caller has verified that the agent is archived and excluded its
     /// writers. Keep its record until the state directory has been removed.
@@ -229,7 +238,7 @@ impl Store {
         self.get(SCHEDULES_DIR, id.as_str())
     }
     pub fn list_schedules(&self) -> Result<Vec<Schedule>, StoreError> {
-        self.list(SCHEDULES_DIR)
+        self.list(SCHEDULES_DIR, false)
     }
     pub fn remove_schedule(&self, id: &ScheduleId) -> Result<bool, StoreError> {
         self.remove(SCHEDULES_DIR, id.as_str())

@@ -637,6 +637,8 @@ pub struct AgentManager {
     workspace_starts: Arc<WorkspaceStartGates>,
     #[cfg(test)]
     handoff_prepared: Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(test)]
+    create_recorded: Mutex<Option<oneshot::Sender<bool>>>,
     adapters: HashMap<ProviderKind, Arc<dyn ProviderAdapter>>,
     timeouts: ProviderTimeouts,
     profiles: BTreeMap<String, ProfileConfig>,
@@ -705,6 +707,8 @@ impl AgentManager {
             workspace_starts: Arc::default(),
             #[cfg(test)]
             handoff_prepared: Mutex::new(None),
+            #[cfg(test)]
+            create_recorded: Mutex::new(None),
             adapters,
             timeouts: ProviderTimeouts::default(),
             profiles: config.profiles,
@@ -919,75 +923,83 @@ impl AgentManager {
             .validate_mode(params.mode.as_deref())
             .map_err(AgentError::InvalidParams)?;
         let id = AgentId::generate();
-        // Keep the source/parent check and the new record in the same critical
-        // section as archive and purge.
-        let live = lock(&self.shared.live);
-        if let Some(source) = handoff_source {
-            self.handoff_source(source)?;
-        }
-        let depth = self.child_depth(&params, auto_approve)?;
-        let mcp = self.mcp_launch(&id, params.mcp)?;
-        let mut agent = Agent {
-            id,
-            workspace_id: params.workspace_id,
-            title: truncate_title(&params.title),
-            provider: kind,
-            model: params.model,
-            mode: params.mode,
-            auto_approve,
-            stop_when_idle: options.stop_when_idle,
-            provider_session_id: None,
-            state: AgentState::Starting,
-            parent_id: params.parent_id,
-            mcp: params.mcp,
-            depth,
-            labels: params.labels,
-            created_at: now_rfc3339(),
-            archived_at: None,
-            last_error: None,
-        };
-        self.shared.put_agent(&agent)?;
-        drop(live);
-        let recorded = self
-            .shared
-            .emit(
-                &agent.id,
-                EventKind::StateChanged {
-                    state: AgentState::Starting,
+        let (agent, answer) = {
+            // Keep the source/parent check, initial writes and actor registration
+            // in the same critical section as archive and purge.
+            let mut live = lock(&self.shared.live);
+            if let Some(source) = handoff_source {
+                self.handoff_source(source)?;
+            }
+            let depth = self.child_depth(&params, auto_approve)?;
+            let mcp = self.mcp_launch(&id, params.mcp)?;
+            let mut agent = Agent {
+                id,
+                workspace_id: params.workspace_id,
+                title: truncate_title(&params.title),
+                provider: kind,
+                model: params.model,
+                mode: params.mode,
+                auto_approve,
+                stop_when_idle: options.stop_when_idle,
+                provider_session_id: None,
+                state: AgentState::Starting,
+                parent_id: params.parent_id,
+                mcp: params.mcp,
+                depth,
+                labels: params.labels,
+                created_at: now_rfc3339(),
+                archived_at: None,
+                last_error: None,
+            };
+            self.shared.put_agent(&agent)?;
+            #[cfg(test)]
+            if let Some(recorded) = lock(&self.create_recorded).take() {
+                let _ = recorded.send(self.shared.live.try_lock().is_err());
+            }
+            let recorded = self
+                .shared
+                .emit(
+                    &agent.id,
+                    EventKind::StateChanged {
+                        state: AgentState::Starting,
+                    },
+                )
+                .and_then(|_| {
+                    self.shared.emit_turn_start(
+                        &agent.id,
+                        &params.initial_prompt,
+                        SendBehavior::Queue,
+                    )
+                });
+            if let Err(err) = recorded {
+                // Do not leave a record that claims to be starting.
+                agent.state = AgentState::Failed;
+                agent.last_error = Some(err.to_string());
+                let _ = self.shared.put_agent(&agent);
+                return Err(err);
+            }
+            info!(agent_id = %agent.id, provider = ?agent.provider, auto_approve, "agent created");
+            let (started, answer) = if options.stop_when_idle {
+                let (started, answer) = oneshot::channel();
+                (Some(started), Some(answer))
+            } else {
+                (None, None)
+            };
+            let launch = Launch {
+                adapter,
+                agent: agent.clone(),
+                cwd: workspace.path,
+                mcp,
+                started,
+                start: Start::Create {
+                    prompt: params.initial_prompt,
                 },
-            )
-            .and_then(|_| {
-                self.shared
-                    .emit_turn_start(&agent.id, &params.initial_prompt, SendBehavior::Queue)
-            });
-        if let Err(err) = recorded {
-            // Do not leave a record that claims to be starting.
-            agent.state = AgentState::Failed;
-            agent.last_error = Some(err.to_string());
-            let _ = self.shared.put_agent(&agent);
-            return Err(err);
-        }
-        info!(agent_id = %agent.id, provider = ?agent.provider, auto_approve, "agent created");
-        let (started, answer) = if options.stop_when_idle {
-            let (started, answer) = oneshot::channel();
-            (Some(started), Some(answer))
-        } else {
-            (None, None)
+                queue: VecDeque::new(),
+                timeouts: self.timeouts,
+            };
+            self.shared.spawn_actor(&mut live, launch);
+            (agent, answer)
         };
-        let launch = Launch {
-            adapter,
-            agent: agent.clone(),
-            cwd: workspace.path,
-            mcp,
-            started,
-            start: Start::Create {
-                prompt: params.initial_prompt,
-            },
-            queue: VecDeque::new(),
-            timeouts: self.timeouts,
-        };
-        self.shared
-            .spawn_actor(&mut lock(&self.shared.live), launch);
         if let Some(answer) = answer {
             answer
                 .await
@@ -1272,7 +1284,16 @@ impl AgentManager {
         // The existing lifecycle lock makes the ancestry check atomic with
         // child creation, final archive transitions, resume and send admission.
         let live = lock(&self.shared.live);
-        let stored = self.list()?;
+        // A blocking RPC worker may outlive its connection. Shutdown waits
+        // for a running purge under `live` and rejects workers admitted later.
+        if self.shared.shutting_down.load(Ordering::SeqCst) {
+            return Err(AgentError::InvalidState {
+                state: "daemon_shutting_down".to_owned(),
+            });
+        }
+        // A skipped record could be an unarchived descendant or a link in
+        // its ancestry. Require a complete view before any deletion.
+        let stored = self.shared.store.list_agents_for_purge().map_err(storage)?;
         let parents = stored
             .iter()
             .filter_map(|agent| {
@@ -1408,13 +1429,16 @@ impl AgentManager {
     /// cancel unresolved permissions from the latest turn within the event
     /// log's tail budget. Every agent is processed; the first failure is returned.
     pub fn recover_on_startup(&self) -> Result<(), AgentError> {
+        self.recover_on_startup_at(&now_rfc3339())
+    }
+
+    pub(crate) fn recover_on_startup_at(&self, started_at: &str) -> Result<(), AgentError> {
         let live = lock(&self.shared.live);
-        let started_at = now_rfc3339();
         let mut first_error = None;
         for mut agent in self.shared.store.list_agents().map_err(storage)? {
             let previous = agent.state;
             if previous == AgentState::Archived && agent.archived_at.is_none() {
-                agent.archived_at = Some(started_at.clone());
+                agent.archived_at = Some(started_at.to_owned());
                 if let Err(err) = self.shared.store.put_agent(&agent) {
                     warn!(agent_id = %agent.id, error_kind = err.kind(), "could not backfill archive timestamp");
                     first_error.get_or_insert_with(|| storage(err));
@@ -1710,6 +1734,54 @@ mod tests {
         );
         drop(second);
         assert!(lock(&manager.workspace_starts).is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_excludes_archive_until_initial_actor_registration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let workspace = Workspace {
+            id: WorkspaceId::generate(),
+            project_id: ProjectId::generate(),
+            path: dir.path().to_owned(),
+            isolation: Isolation::Local,
+            branch: None,
+            base_ref: None,
+            state: WorkspaceState::Active,
+            owned: false,
+            created_at: String::new(),
+        };
+        store.put_workspace(&workspace).expect("store workspace");
+        let adapter: Arc<dyn ProviderAdapter> = Arc::new(HandoffAdapter);
+        let manager = AgentManager::new(
+            store,
+            paths,
+            DaemonConfig::default(),
+            HashMap::from([(ProviderKind::Codex, adapter)]),
+        );
+        let (recorded, check) = oneshot::channel();
+        *lock(&manager.create_recorded) = Some(recorded);
+        manager
+            .create(AgentCreateParams {
+                workspace_id: workspace.id,
+                title: "t".to_owned(),
+                provider: Some(ProviderKind::Codex),
+                profile: None,
+                model: None,
+                mode: None,
+                initial_prompt: "test".to_owned(),
+                labels: BTreeMap::new(),
+                parent_id: None,
+                mcp: false,
+            })
+            .await
+            .expect("create agent");
+        manager.shutdown_all(Duration::from_secs(5)).await;
+        assert!(
+            check.await.expect("initial record stored"),
+            "archive must wait for actor registration"
+        );
     }
 
     #[test]
