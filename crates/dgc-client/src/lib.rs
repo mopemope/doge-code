@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use dgc_daemon::paths::{DaemonPaths, ensure_private_dir};
 use dgc_protocol::methods::{
-    AGENT_LIST, AgentListParams, AgentListResult, HELLO, HelloParams, SUBSCRIBE, SubscribeParams,
+    AGENT_LIST, AgentListParams, AgentListResult, HELLO, HelloParams, NOTIFY_SUBSCRIPTION_ENDED,
+    SUBSCRIBE, SubscribeParams, SubscriptionEndedParams,
 };
 use dgc_protocol::model::Agent;
 use dgc_protocol::rpc::{Notification, Request, Response, RpcError, VERSION_MISMATCH};
@@ -234,7 +235,7 @@ impl Client {
     /// Send `subscribe` and turn the connection into a notification stream.
     /// A background task forwards each notification into the returned bounded
     /// channel (capacity 256); it stops, closing the channel, when the daemon
-    /// disconnects or sends an invalid line, and stops (closing the
+    /// disconnects, ends the subscription, or sends an invalid line, and stops (closing the
     /// connection) as soon as the receiver is dropped.
     pub async fn subscribe(
         mut self,
@@ -248,11 +249,16 @@ impl Client {
             pending,
             ..
         } = self;
+        let ended = move |notification: &Notification| {
+            notification.method == NOTIFY_SUBSCRIPTION_ENDED
+                && serde_json::from_value::<SubscriptionEndedParams>(notification.params.clone())
+                    .is_ok_and(|end| params.agent_id.as_ref() == Some(&end.agent_id))
+        };
         tokio::spawn(async move {
             // Dropping the write half would close the connection.
             let _writer = writer;
             for notification in pending {
-                if tx.send(notification).await.is_err() {
+                if ended(&notification) || tx.send(notification).await.is_err() {
                     return;
                 }
             }
@@ -266,7 +272,7 @@ impl Client {
                 };
                 match message {
                     Ok(Incoming::Notification(notification)) => {
-                        if tx.send(notification).await.is_err() {
+                        if ended(&notification) || tx.send(notification).await.is_err() {
                             return;
                         }
                     }

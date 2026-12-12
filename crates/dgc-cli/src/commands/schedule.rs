@@ -16,7 +16,7 @@ use dgc_protocol::rpc::NOT_FOUND;
 use serde_json::Value;
 
 use super::stdout::write_line;
-use super::{CliResult, agent::Provider, connect};
+use super::{CliResult, agent::Provider, connect, parse_duration};
 use crate::output;
 
 #[derive(Args)]
@@ -146,25 +146,8 @@ pub async fn heartbeat(command: HeartbeatCommand, json: bool) -> CliResult<ExitC
 }
 
 fn parse_expiry(value: &str) -> Result<i64, &'static str> {
-    const INVALID: &str = "expected a positive integer followed by m, h, or d";
     const OVERFLOW: &str = "expiry is too far in the future";
-    let (digits, seconds_per_unit) = if let Some(digits) = value.strip_suffix('m') {
-        (digits, 60)
-    } else if let Some(digits) = value.strip_suffix('h') {
-        (digits, 3_600)
-    } else if let Some(digits) = value.strip_suffix('d') {
-        (digits, 86_400)
-    } else {
-        return Err(INVALID);
-    };
-    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(INVALID);
-    }
-    let count = digits.parse::<i64>().map_err(|_| INVALID)?;
-    if count == 0 {
-        return Err(INVALID);
-    }
-    let seconds = count.checked_mul(seconds_per_unit).ok_or(OVERFLOW)?;
+    let seconds = i64::try_from(parse_duration(value)?.as_secs()).map_err(|_| OVERFLOW)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch")?;

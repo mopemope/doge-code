@@ -57,6 +57,7 @@ rpc_methods! {
     AgentSend => AGENT_SEND = "agent.send",
     AgentInterrupt => AGENT_INTERRUPT = "agent.interrupt",
     AgentArchive => AGENT_ARCHIVE = "agent.archive",
+    AgentPurge => AGENT_PURGE = "agent.purge",
     AgentResume => AGENT_RESUME = "agent.resume",
     AgentEvents => AGENT_EVENTS = "agent.events",
     ScheduleCreate => SCHEDULE_CREATE = "schedule.create",
@@ -84,6 +85,8 @@ pub const HANDOFF_CHANGED: &str = "handoff_changed";
 pub const NOTIFY_EVENT: &str = "event";
 /// Notification (`LaggedParams`) sent when a subscriber fell behind.
 pub const NOTIFY_LAGGED: &str = "lagged";
+/// Notification (`SubscriptionEndedParams`) when a subscribed agent is purged.
+pub const NOTIFY_SUBSCRIPTION_ENDED: &str = "subscription_ended";
 
 /// Largest page `agent.events` returns.
 pub const MAX_EVENTS_LIMIT: u32 = 1000;
@@ -355,6 +358,51 @@ pub struct AgentListParams {
 pub struct AgentListResult {
     pub agents: Vec<Agent>,
     pub next: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentPurgeParams {
+    #[serde(default)]
+    pub ids: Vec<AgentId>,
+    #[serde(default)]
+    pub archived_before: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentPurgeResult {
+    pub purged: Vec<AgentId>,
+    pub skipped: Vec<PurgeSkipped>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeSkipped {
+    pub id: AgentId,
+    pub reason: PurgeSkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PurgeSkipReason {
+    NotFound,
+    NotArchived,
+    HasLiveDescendant,
+}
+
+impl std::fmt::Display for PurgeSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "not_found",
+            Self::NotArchived => "not_archived",
+            Self::HasLiveDescendant => "has_live_descendant",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionEndedParams {
+    pub agent_id: AgentId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

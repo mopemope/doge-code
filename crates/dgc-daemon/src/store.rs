@@ -16,7 +16,7 @@ use dgc_protocol::model::{Agent, Project, Schedule, Workspace};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::paths::ensure_private_dir;
+use crate::paths::{ensure_private_dir, open_owned_dir};
 use crate::script::trust::TrustHistory;
 
 /// Version written to, and the only one accepted from, entity files.
@@ -197,9 +197,29 @@ impl Store {
     pub fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
         self.list(AGENTS_DIR)
     }
-    /// Returns whether a file was removed.
-    pub fn remove_agent(&self, id: &AgentId) -> Result<bool, StoreError> {
-        self.remove(AGENTS_DIR, id.as_str())
+    /// The caller has verified that the agent is archived and excluded its
+    /// writers. Keep its record until the state directory has been removed.
+    pub(crate) fn purge_agent(&self, id: &AgentId) -> Result<(), StoreError> {
+        let agents = self.state_dir.join(AGENTS_DIR);
+        open_owned_dir(&self.state_dir).map_err(io_err(&self.state_dir))?;
+        open_owned_dir(&agents).map_err(io_err(&agents))?;
+        let dir = agents.join(id.as_str());
+        let removed = match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&dir),
+            Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(&dir),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "agent state is not a directory",
+            )),
+            Err(err) => Err(err),
+        };
+        match removed {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_err(&dir)(err)),
+        }
+        self.remove(AGENTS_DIR, id.as_str())?;
+        Ok(())
     }
 
     pub fn put_schedule(&self, schedule: &Schedule) -> Result<(), StoreError> {

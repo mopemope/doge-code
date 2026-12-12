@@ -60,6 +60,7 @@ fn sample_agent(workspace_id: &WorkspaceId) -> Agent {
         depth: 0,
         labels,
         created_at: "2026-11-25T00:00:00Z".into(),
+        archived_at: None,
         last_error: None,
     }
 }
@@ -88,18 +89,16 @@ fn store_roundtrip_agent() {
     store.put_agent(&changed).expect("overwrite");
     assert_eq!(store.get_agent(&agent.id).expect("get"), Some(changed));
 
-    let raw = fs::read_to_string(
-        dir.path()
-            .join("state/agents")
-            .join(format!("{}.json", agent.id.as_str())),
-    )
-    .expect("read file");
+    let record = dir
+        .path()
+        .join("state/agents")
+        .join(format!("{}.json", agent.id));
+    let raw = fs::read_to_string(&record).expect("read file");
     let value: serde_json::Value = serde_json::from_str(&raw).expect("json");
     assert_eq!(value["version"], 1);
     assert!(value["data"].is_object());
 
-    assert!(store.remove_agent(&agent.id).expect("remove"));
-    assert!(!store.remove_agent(&agent.id).expect("remove again"));
+    fs::remove_file(record).expect("remove fixture record");
     assert_eq!(store.get_agent(&agent.id).expect("get"), None);
 }
 

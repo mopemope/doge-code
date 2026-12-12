@@ -78,6 +78,7 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         WORKSPACE_CREATE,
         WORKSPACE_ARCHIVE,
         AGENT_HANDOFF,
+        AGENT_PURGE,
         AGENT_RESUME,
         SCHEDULE_CREATE,
         SCHEDULE_PAUSE,
@@ -221,6 +222,7 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
             depth: parent.map_or(0, |a| a.depth + 1),
             labels: Default::default(),
             created_at: String::new(),
+            archived_at: None,
             last_error: None,
         };
         store.put_agent(&agent).expect("archive fixture");
@@ -396,4 +398,33 @@ async fn socket_auth_agent_mutations_follow_the_stored_tree() {
         .expect("child created");
     assert_eq!(created["parent_id"], base["parent_id"]);
     dispatcher.agents.shutdown_all(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn supervised_connections_cannot_purge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (dispatcher, _) = fixture(dir.path());
+    let params = json!({"ids":[AgentId::generate()]});
+    let (user, _queue) = ConnCtx::new(1, 8, ConnectionContext::User);
+    assert_eq!(
+        dispatcher
+            .call(&user, "agent.purge", params.clone())
+            .await
+            .expect("registered purge")["skipped"][0]["reason"],
+        "not_found"
+    );
+    for context in [
+        ConnectionContext::Agent(AgentId::generate()),
+        ConnectionContext::Restricted,
+    ] {
+        let (conn, _queue) = ConnCtx::new(2, 8, context);
+        assert_eq!(
+            dispatcher
+                .call(&conn, "agent.purge", params.clone())
+                .await
+                .expect_err("forbidden")
+                .code,
+            FORBIDDEN
+        );
+    }
 }

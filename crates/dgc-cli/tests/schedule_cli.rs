@@ -332,6 +332,7 @@ fn heartbeat_create_ls_rm_round_trip() {
         depth: 0,
         labels: Default::default(),
         created_at: "2026-11-27T00:00:00Z".to_owned(),
+        archived_at: None,
         last_error: None,
     };
     store.put_agent(&agent).expect("seed agent");
@@ -382,7 +383,14 @@ fn heartbeat_create_ls_rm_round_trip() {
         }
     }
 
-    assert!(store.remove_agent(&agent.id).expect("remove fixture agent"));
+    std::fs::remove_file(
+        env.env
+            .paths
+            .state_dir
+            .join("agents")
+            .join(format!("{}.json", agent.id)),
+    )
+    .expect("remove fixture agent");
     for cmd in [
         &["heartbeat", "ls"][..],
         &["heartbeat", "show", schedule_id][..],

@@ -135,7 +135,7 @@
 **Interfaces:**
 - Produces: `AgentManager::purge(params: AgentPurgeParams) -> Result<AgentPurgeResult, AgentError>`（Task 4 が使う）
 
-- [ ] Step 1: 失敗するテストを書く。
+- [x] Step 1: 失敗するテストを書く。
   - `purge_removes_only_archived_agents`: archived は記録・状態ディレクトリともに消える。idle と stopped は `not_archived` で残る。存在しない ID は `not_found`。
   - `purge_keeps_archived_parents_of_live_children`: 子が生きている archived の親は `has_live_descendant` で残る。
   - `purge_does_not_follow_symlinks`: 状態ディレクトリ自体、およびその中の `events.jsonl` をリンクにし、リンク先に一時ディレクトリのファイルを置く。purge 後もリンク先が残る。
@@ -144,9 +144,9 @@
   - `purge_races_with_resume_and_send`: purge と resume・send を並行に繰り返しても panic せず、消えた記録が作り直されない。
   - auth のテスト: 監督下の接続からの `agent.purge` が `FORBIDDEN`。
   - CLI: `dgc purge ID`、`--archived-before 7d`、`--dry-run` の出力。引数なしはエラー。
-- [ ] Step 2: FAIL を確認する。
-- [ ] Step 3: 実装する（決めたことに従う）。
-- [ ] Step 4: テストが通ることを確かめ、コミットする。`feat: purge archived agents explicitly`
+- [x] Step 2: FAIL を確認する。
+- [x] Step 3: 実装する（決めたことに従う）。
+- [x] Step 4: テストが通ることを確かめ、コミットする。`feat: purge archived agents explicitly`
 
 ### Task 4: 保持期間による自動削除、文書、検証
 

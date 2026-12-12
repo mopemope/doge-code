@@ -2077,6 +2077,7 @@ fn recovery_agent(state: AgentState) -> Agent {
         depth: 0,
         labels: BTreeMap::new(),
         created_at: "2026-11-25T00:00:00.000Z".to_owned(),
+        archived_at: None,
         last_error: None,
     }
 }
@@ -3021,6 +3022,7 @@ fn stored_handoff_source(h: &Harness, provider: ProviderKind, events: Vec<EventK
             depth: 0,
             labels: BTreeMap::new(),
             created_at: String::new(),
+            archived_at: None,
             last_error: None,
         })
         .expect("store source");

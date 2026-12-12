@@ -168,7 +168,7 @@ impl ScheduleManager {
             next_run_at,
             last_agent_id: None,
             recent_runs: Vec::new(),
-            created_at: format_rfc3339(now.max(0) as u128 * 1000),
+            created_at: format_rfc3339(i128::from(now.max(0)) * 1000),
         };
         self.store.put_schedule(&schedule)?;
         let snapshot = Arc::new(schedule.clone());

@@ -1,22 +1,25 @@
 //! Agent commands: `run`, `ls`, `show`, `send`, `interrupt`, `archive`,
-//! `resume`, `logs`.
+//! `purge`, `resume`, `logs`.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
-use clap::{Subcommand, ValueEnum};
+use clap::{ArgGroup, Subcommand, ValueEnum};
 use dgc_client::{Client, list_agents};
+use dgc_daemon::time::rfc3339_before;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, WorkspaceId};
 use dgc_protocol::methods::{
-    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_RESUME,
-    AGENT_SEND, AgentCreateParams, AgentEventsParams, AgentIdParams, AgentListParams,
-    AgentSendParams, LaggedParams, MAX_EVENTS_LIMIT, NOTIFY_EVENT, NOTIFY_LAGGED, SubscribeParams,
+    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_PURGE,
+    AGENT_RESUME, AGENT_SEND, AgentCreateParams, AgentEventsParams, AgentIdParams, AgentListParams,
+    AgentPurgeParams, AgentPurgeResult, AgentSendParams, LaggedParams, MAX_EVENTS_LIMIT,
+    NOTIFY_EVENT, NOTIFY_LAGGED, SubscribeParams,
 };
 use dgc_protocol::model::{Agent, AgentState, ProviderKind, SendBehavior, SendOutcome};
 use serde_json::Value;
 
 use super::stdout::write_line;
-use super::{CliResult, connect};
+use super::{CliResult, connect, parse_duration};
 use crate::output;
 
 /// Longest default title taken from the prompt, in chars.
@@ -105,6 +108,19 @@ pub enum AgentCommand {
     Interrupt { id: AgentId },
     /// Stop the agent and archive it.
     Archive { id: AgentId },
+    /// Permanently delete archived agent records and history.
+    #[command(group(ArgGroup::new("selection").required(true).args(["ids", "archived_before"])))]
+    Purge {
+        /// Archived agent IDs to delete.
+        #[arg(value_name = "ID", num_args = 1..)]
+        ids: Vec<AgentId>,
+        /// Select records archived more than this long ago (e.g. 7d).
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        archived_before: Option<Duration>,
+        /// List the selected agents without deleting them.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Restart a stopped or failed agent from its provider session.
     Resume { id: AgentId },
     /// Print the agent's events (with --follow, keep streaming new ones).
@@ -217,6 +233,40 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
         AgentCommand::Resume { id } => {
             let agent: Agent = client.call(AGENT_RESUME, &AgentIdParams { id }).await?;
             print_agent(&agent, json)?;
+        }
+        AgentCommand::Purge {
+            ids,
+            archived_before,
+            dry_run,
+        } => {
+            let archived_before = archived_before
+                .map(|age| {
+                    rfc3339_before(age).ok_or("archive cutoff is outside the RFC 3339 date range")
+                })
+                .transpose()?;
+            let result: AgentPurgeResult = client
+                .call(
+                    AGENT_PURGE,
+                    &AgentPurgeParams {
+                        ids,
+                        archived_before,
+                        dry_run,
+                    },
+                )
+                .await?;
+            if json {
+                write_line!(
+                    "{}",
+                    output::escape_json_line(&serde_json::to_string(&result)?)
+                )?;
+            } else {
+                for id in result.purged {
+                    write_line!("purged {id}")?;
+                }
+                for skipped in result.skipped {
+                    write_line!("skipped {} ({})", skipped.id, skipped.reason)?;
+                }
+            }
         }
         AgentCommand::Logs {
             id,

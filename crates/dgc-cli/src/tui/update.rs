@@ -1288,6 +1288,7 @@ mod tests {
             depth: 0,
             labels: Default::default(),
             created_at: created_at.to_owned(),
+            archived_at: None,
             last_error: None,
         }
     }

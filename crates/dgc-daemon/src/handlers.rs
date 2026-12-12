@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use dgc_protocol::methods::{
     AgentCreateParams, AgentEventsQuery, AgentHandoffParams, AgentIdParams, AgentListParams,
-    AgentListResult, AgentSendParams, PermissionListParams, PermissionRespondParams,
-    ProfileListResult, ProjectAddParams, ProjectRemoveParams, ScheduleCreateParams,
-    ScheduleIdParams, ScheduleListParams, ScheduleListResult, ScriptListParams, ScriptLogsParams,
-    ScriptNameParams, ScriptTrustParams, SubscribeParams, UnsubscribeParams,
-    WorkspaceArchiveParams, WorkspaceCreateParams, WorkspaceListParams,
+    AgentListResult, AgentPurgeParams, AgentSendParams, PermissionListParams,
+    PermissionRespondParams, ProfileListResult, ProjectAddParams, ProjectRemoveParams,
+    ScheduleCreateParams, ScheduleIdParams, ScheduleListParams, ScheduleListResult,
+    ScriptListParams, ScriptLogsParams, ScriptNameParams, ScriptTrustParams, SubscribeParams,
+    UnsubscribeParams, WorkspaceArchiveParams, WorkspaceCreateParams, WorkspaceListParams,
 };
 use dgc_protocol::model::AgentState;
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, NOT_FOUND, RpcError};
@@ -325,6 +325,15 @@ pub async fn agent_archive(agents: &AgentManager, params: Value) -> Result<Value
     encode(&agents.archive(&params.id).await?)
 }
 
+pub async fn agent_purge(agents: &Arc<AgentManager>, params: Value) -> Result<Value, RpcError> {
+    let params: AgentPurgeParams = parse(params)?;
+    let agents = Arc::clone(agents);
+    let result = tokio::task::spawn_blocking(move || agents.purge(params))
+        .await
+        .map_err(|_| RpcError::new(INTERNAL, "agent purge worker failed"))??;
+    encode(&result)
+}
+
 pub async fn agent_resume(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
     let params: AgentIdParams = parse(params)?;
     encode(&agents.resume(&params.id).await?)
@@ -369,15 +378,12 @@ pub fn subscribe(
     if params.since_seq.is_some() && params.agent_id.is_none() {
         return Err(RpcError::new(INVALID_PARAMS, "since_seq requires agent_id"));
     }
-    if let Some(id) = &params.agent_id {
-        agents.get(id)?;
-    }
     conn.subscriptions().start(
         Arc::clone(agents),
         conn.clone(),
         params.agent_id,
         params.since_seq,
-    );
+    )?;
     Ok(json!({}))
 }
 
@@ -499,7 +505,13 @@ mod tests {
         let first = agent_list(&a, json!({"limit": 2})).expect("first page");
         assert_eq!(first["agents"].as_array().expect("agents").len(), 2);
         assert_eq!(first["next"], json!(ids[1]));
-        store.remove_agent(&ids[1]).expect("remove cursor record");
+        std::fs::remove_file(
+            paths
+                .state_dir
+                .join("agents")
+                .join(format!("{}.json", ids[1])),
+        )
+        .expect("remove fixture cursor record");
         let last = agent_list(&a, json!({"limit": 2, "after": ids[1]})).expect("last page");
         assert_eq!(last["agents"].as_array().expect("agents").len(), 2);
         assert_eq!(last["agents"][0]["id"], json!(ids[2]));

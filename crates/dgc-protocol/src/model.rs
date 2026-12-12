@@ -139,6 +139,9 @@ pub struct Agent {
     pub depth: u32,
     pub labels: BTreeMap<String, String>,
     pub created_at: String,
+    /// RFC 3339 timestamp of the archive transition.
+    #[serde(default)]
+    pub archived_at: Option<String>,
     pub last_error: Option<String>,
 }
 

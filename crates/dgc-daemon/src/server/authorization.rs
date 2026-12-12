@@ -24,9 +24,9 @@ impl From<RpcMethod> for Access {
             | Subscribe | Unsubscribe => Self::Read,
             AgentCreate | AgentSend | AgentInterrupt | AgentArchive => Self::Descendant,
             DaemonShutdown | ProjectAdd | ProjectRemove | WorkspaceCreate | WorkspaceArchive
-            | AgentHandoff | AgentResume | ScheduleCreate | SchedulePause | ScheduleResume
-            | ScheduleRun | ScheduleRemove | ScriptList | ScriptTrust | ScriptStart
-            | ScriptStop | PermissionRespond => Self::User,
+            | AgentHandoff | AgentPurge | AgentResume | ScheduleCreate | SchedulePause
+            | ScheduleResume | ScheduleRun | ScheduleRemove | ScriptList | ScriptTrust
+            | ScriptStart | ScriptStop | PermissionRespond => Self::User,
         }
     }
 }

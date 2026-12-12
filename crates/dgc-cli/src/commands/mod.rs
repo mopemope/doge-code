@@ -12,11 +12,36 @@ pub mod stdout;
 pub mod workspace;
 
 use std::error::Error;
+use std::time::Duration;
 
 use dgc_client::Client;
 use dgc_daemon::paths::{DaemonPaths, PathsError};
 
 pub type CliResult<T> = Result<T, Box<dyn Error>>;
+
+fn parse_duration(value: &str) -> Result<Duration, &'static str> {
+    const INVALID: &str = "expected a positive integer followed by m, h, or d";
+    let (digits, unit) = value
+        .split_at_checked(value.len().saturating_sub(1))
+        .ok_or(INVALID)?;
+    let seconds_per_unit = match unit {
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(INVALID),
+    };
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(INVALID);
+    }
+    let count = digits.parse::<u64>().map_err(|_| INVALID)?;
+    if count == 0 {
+        return Err(INVALID);
+    }
+    count
+        .checked_mul(seconds_per_unit)
+        .map(Duration::from_secs)
+        .ok_or("duration is too large")
+}
 
 /// Where the daemon lives: `DGC_STATE_ROOT` (tests and development) puts
 /// everything under that directory, otherwise the XDG locations apply.

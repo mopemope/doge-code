@@ -294,6 +294,7 @@ impl DaemonDispatcher {
             RpcMethod::AgentSend => handlers::agent_send(agents, params).await,
             RpcMethod::AgentInterrupt => handlers::agent_interrupt(agents, params).await,
             RpcMethod::AgentArchive => handlers::agent_archive(agents, params).await,
+            RpcMethod::AgentPurge => handlers::agent_purge(agents, params).await,
             RpcMethod::AgentResume => handlers::agent_resume(agents, params).await,
             RpcMethod::AgentEvents => handlers::agent_events(agents, params),
             RpcMethod::ScheduleCreate => handlers::schedule_create(schedules, params).await,

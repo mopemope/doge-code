@@ -649,6 +649,7 @@ mod tests {
             depth: 0,
             labels: Default::default(),
             created_at: String::new(),
+            archived_at: None,
             last_error: None,
         }
     }
@@ -708,6 +709,7 @@ mod tests {
     fn single_line_fields_escape_newlines_too() {
         let agent = Agent {
             title: "t\nfake\x1b".into(),
+            archived_at: None,
             last_error: Some("e\r".into()),
             ..idle_agent()
         };

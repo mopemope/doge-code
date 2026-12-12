@@ -1238,3 +1238,61 @@ fn ls_all_lists_thousands_of_agents() {
         3000
     );
 }
+
+#[test]
+fn purge_cli_reports_ids_dry_run_and_age_cutoff() {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::ids::{AgentId, WorkspaceId};
+    use dgc_protocol::model::Agent;
+
+    let env = TestEnv::new();
+    let missing = AgentId::generate();
+    let store = Store::open(&env.paths.state_dir).expect("store");
+    let workspace = WorkspaceId::generate();
+    let seed = |at: &str| {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": AgentId::generate(), "workspace_id": workspace,
+            "title": "fixture", "provider": "codex", "state": "archived",
+            "created_at": "2000-01-01T00:00:00Z", "labels": {}, "auto_approve": false
+        }))
+        .expect("fixture agent");
+        store.put_agent(&agent).expect("store agent");
+        let path = env
+            .paths
+            .state_dir
+            .join("agents")
+            .join(format!("{}.json", agent.id));
+        let mut record: Value =
+            serde_json::from_slice(&fs::read(&path).expect("read record")).expect("JSON");
+        record["data"]["archived_at"] = serde_json::json!(at);
+        fs::write(path, serde_json::to_vec(&record).expect("JSON")).expect("write archive time");
+        agent.id
+    };
+    let recent = seed("2099-01-01T00:00:00Z");
+    let old = seed("2001-01-01T00:00:00Z");
+    let dry = env
+        .command(&["purge", "--dry-run", recent.as_str(), missing.as_str()])
+        .env("PATH", "")
+        .output()
+        .expect("run purge");
+    assert_success(&dry);
+    assert_eq!(
+        stdout(&dry),
+        format!("purged {recent}\nskipped {missing} (not_found)\n")
+    );
+    assert!(store.get_agent(&recent).expect("load recent").is_some());
+    let by_age = env.run(&["purge", "--archived-before", "7d"]);
+    assert_success(&by_age);
+    assert_eq!(stdout(&by_age), format!("purged {old}\n"));
+    let explicit = env.run(&["purge", recent.as_str()]);
+    assert_success(&explicit);
+    assert_eq!(stdout(&explicit), format!("purged {recent}\n"));
+    for args in [
+        vec!["purge"],
+        vec!["purge", "--archived-before", "7d", recent.as_str()],
+        vec!["purge", "--archived-before", "7w"],
+        vec!["purge", "--archived-before", "0d"],
+    ] {
+        assert!(!env.run(&args).status.success(), "{args:?}");
+    }
+}
