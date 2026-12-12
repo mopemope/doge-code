@@ -76,6 +76,8 @@
 
 ## WP1: Claude `plan` モードの分類器承認を止める（P0、タスク付き）
 
+**状態:** 完了。[PR #199](https://github.com/mopemope/doge-code/pull/199) で 2026-12-12 にマージ。残る決定は下の「残る決定」を参照。
+
 **問題**
 
 公式ドキュメント（Agent SDK の permissions、permission-modes、settings リファレンス）による plan モードの扱いは次のとおり。
@@ -228,6 +230,8 @@ dgc 側の状況は次のとおり。
 ---
 
 ## WP5: タイトル長の上限、記録の削除、一覧のページング（P2、improvements 高 1）
+
+タスク単位の計画: [WP5 の計画](2026-12-12-wp5-agent-purge-list-paging.md)
 
 **問題（実測）**
 - `agent.list` 上のエージェント 1 件の大きさは、手動 run で 442 B、hourly スケジュール（100 文字のプロンプト）で約 525 B。
