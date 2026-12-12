@@ -30,8 +30,8 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 use dgc_protocol::event::{AgentEvent, EventKind};
@@ -47,8 +47,8 @@ use dgc_protocol::model::{
 };
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE, NOT_FOUND};
 use dgc_protocol::{
-    MAX_AGENT_DEPTH, MAX_AGENT_LABELS, MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, chunk_text,
-    truncate_title,
+    AGENT_LIST_PAGE_BYTES, MAX_AGENT_DEPTH, MAX_AGENT_LABELS, MAX_LABEL_KEY_BYTES,
+    MAX_LABEL_VALUE_BYTES, chunk_text, truncate_title,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, RwLockWriteGuard, broadcast, mpsc, oneshot, watch};
@@ -146,6 +146,18 @@ impl AgentError {
             Self::InvalidState { .. } | Self::McpLaunch(_) | Self::HandoffChanged => INVALID_STATE,
             Self::InvalidParams(_) => INVALID_PARAMS,
             Self::Provider(_) | Self::Storage(_) => INTERNAL,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not_found",
+            Self::InvalidState { .. } => "invalid_state",
+            Self::McpLaunch(_) => "mcp_launch",
+            Self::HandoffChanged => "handoff_changed",
+            Self::InvalidParams(_) => "invalid_params",
+            Self::Provider(_) => "provider",
+            Self::Storage(_) => "storage",
         }
     }
 
@@ -359,6 +371,9 @@ struct Shared {
     removals: watch::Sender<()>,
     /// Command channels of live agents.
     live: Mutex<HashMap<AgentId, mpsc::Sender<Command>>>,
+    // Read and advanced only under `live`. Every first record write goes
+    // through create_in_workspace, including schedules and handoffs.
+    create_generation: AtomicU64,
     logs: Mutex<LogCache>,
     permissions: Mutex<HashMap<PermissionId, PendingEntry>>,
     /// Actor tasks by agent. Lock order: `live` before `actors`.
@@ -631,6 +646,95 @@ impl Drop for WorkspaceStartGate {
     }
 }
 
+struct PurgeSnapshot {
+    stored: BTreeMap<AgentId, Agent>,
+    protected: HashSet<AgentId>,
+}
+
+impl PurgeSnapshot {
+    fn read(store: &Store) -> Result<Self, AgentError> {
+        // Missing an unreadable record could hide an unarchived descendant
+        // or a link in its ancestry. Require a complete snapshot.
+        let agents = store.list_agents_for_purge().map_err(storage)?;
+        let parents = agents
+            .iter()
+            .filter_map(|agent| {
+                agent
+                    .parent_id
+                    .clone()
+                    .map(|parent| (agent.id.clone(), parent))
+            })
+            .collect();
+        let protected = agents
+            .iter()
+            .filter(|agent| agent.state != AgentState::Archived)
+            .flat_map(|agent| ancestors(&parents, &agent.id).cloned())
+            .collect();
+        let stored = agents
+            .into_iter()
+            .map(|agent| (agent.id.clone(), agent))
+            .collect();
+        Ok(Self { stored, protected })
+    }
+
+    fn skip_reason(&self, id: &AgentId) -> Option<PurgeSkipReason> {
+        match self.stored.get(id) {
+            None => Some(PurgeSkipReason::NotFound),
+            Some(agent) if agent.state != AgentState::Archived => {
+                Some(PurgeSkipReason::NotArchived)
+            }
+            Some(_) if self.protected.contains(id) => Some(PurgeSkipReason::HasLiveDescendant),
+            Some(_) => None,
+        }
+    }
+}
+
+struct PurgeReport {
+    result: AgentPurgeResult,
+    remaining: usize,
+}
+
+impl PurgeReport {
+    fn new() -> Result<Self, AgentError> {
+        let result = AgentPurgeResult::default();
+        // Reserve the empty JSON envelope and enough digits for both totals.
+        let overhead =
+            serde_json::to_vec(&result).map_err(storage)?.len() + 2 * u64::MAX.ilog10() as usize;
+        Ok(Self {
+            result,
+            remaining: AGENT_LIST_PAGE_BYTES - overhead,
+        })
+    }
+
+    fn purged(&mut self, id: AgentId) -> Result<(), AgentError> {
+        self.result.purged_total += 1;
+        self.result.truncated |= !Self::push(&mut self.remaining, &mut self.result.purged, id)?;
+        Ok(())
+    }
+
+    fn skipped(&mut self, skipped: PurgeSkipped) -> Result<(), AgentError> {
+        self.result.skipped_total += 1;
+        self.result.truncated |=
+            !Self::push(&mut self.remaining, &mut self.result.skipped, skipped)?;
+        Ok(())
+    }
+
+    fn push<T: Serialize>(
+        remaining: &mut usize,
+        entries: &mut Vec<T>,
+        entry: T,
+    ) -> Result<bool, AgentError> {
+        let bytes =
+            serde_json::to_vec(&entry).map_err(storage)?.len() + usize::from(!entries.is_empty());
+        if bytes > *remaining {
+            return Ok(false);
+        }
+        *remaining -= bytes;
+        entries.push(entry);
+        Ok(true)
+    }
+}
+
 /// Supervises agents. Cheap to share behind an `Arc`.
 pub struct AgentManager {
     shared: Arc<Shared>,
@@ -639,6 +743,10 @@ pub struct AgentManager {
     handoff_prepared: Mutex<Option<oneshot::Sender<()>>>,
     #[cfg(test)]
     create_recorded: Mutex<Option<oneshot::Sender<bool>>>,
+    #[cfg(test)]
+    purge_snapshot_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    purge_staged: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     adapters: HashMap<ProviderKind, Arc<dyn ProviderAdapter>>,
     timeouts: ProviderTimeouts,
     profiles: BTreeMap<String, ProfileConfig>,
@@ -699,6 +807,7 @@ impl AgentManager {
                 events,
                 removals: watch::Sender::new(()),
                 live: Mutex::new(HashMap::new()),
+                create_generation: AtomicU64::new(0),
                 logs: Mutex::new(LogCache::default()),
                 permissions: Mutex::new(HashMap::new()),
                 actors: Mutex::new(HashMap::new()),
@@ -709,6 +818,10 @@ impl AgentManager {
             handoff_prepared: Mutex::new(None),
             #[cfg(test)]
             create_recorded: Mutex::new(None),
+            #[cfg(test)]
+            purge_snapshot_read: Mutex::new(None),
+            #[cfg(test)]
+            purge_staged: Mutex::new(None),
             adapters,
             timeouts: ProviderTimeouts::default(),
             profiles: config.profiles,
@@ -952,6 +1065,9 @@ impl AgentManager {
                 last_error: None,
             };
             self.shared.put_agent(&agent)?;
+            self.shared
+                .create_generation
+                .fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
             if let Some(recorded) = lock(&self.create_recorded).take() {
                 let _ = recorded.send(self.shared.live.try_lock().is_err());
@@ -1281,36 +1397,11 @@ impl AgentManager {
                 ));
             }
         };
-        // The existing lifecycle lock makes the ancestry check atomic with
-        // child creation, final archive transitions, resume and send admission.
-        let live = lock(&self.shared.live);
-        // A blocking RPC worker may outlive its connection. Shutdown waits
-        // for a running purge under `live` and rejects workers admitted later.
-        if self.shared.shutting_down.load(Ordering::SeqCst) {
-            return Err(AgentError::InvalidState {
-                state: "daemon_shutting_down".to_owned(),
-            });
-        }
-        // A skipped record could be an unarchived descendant or a link in
-        // its ancestry. Require a complete view before any deletion.
-        let stored = self.shared.store.list_agents_for_purge().map_err(storage)?;
-        let parents = stored
-            .iter()
-            .filter_map(|agent| {
-                agent
-                    .parent_id
-                    .clone()
-                    .map(|parent| (agent.id.clone(), parent))
-            })
-            .collect();
-        let protected: HashSet<_> = stored
-            .iter()
-            .filter(|agent| agent.state != AgentState::Archived)
-            .flat_map(|agent| ancestors(&parents, &agent.id))
-            .collect();
+        let snapshot = self.purge_snapshot()?;
         let mut ids = match cutoff {
-            Some(cutoff) => stored
-                .iter()
+            Some(cutoff) => snapshot
+                .stored
+                .values()
                 .filter(|agent| {
                     agent.state == AgentState::Archived
                         && agent
@@ -1325,34 +1416,152 @@ impl AgentManager {
         };
         let mut seen = HashSet::new();
         ids.retain(|id| seen.insert(id.clone()));
-        let mut result = AgentPurgeResult::default();
+        let mut report = PurgeReport::new()?;
         for id in ids {
-            let skip = match self.load(&id) {
-                Ok(agent) if agent.state != AgentState::Archived || live.contains_key(&id) => {
-                    Some(PurgeSkipReason::NotArchived)
-                }
-                Ok(_) if protected.contains(&id) => Some(PurgeSkipReason::HasLiveDescendant),
-                Ok(_) => None,
-                Err(AgentError::NotFound(_)) => Some(PurgeSkipReason::NotFound),
-                Err(err) => return Err(err),
+            let result = match snapshot.skip_reason(&id) {
+                Some(reason) => Err(reason),
+                None => self.stage_purge_target(&id, params.dry_run)?,
             };
-            if let Some(reason) = skip {
-                result.skipped.push(PurgeSkipped { id, reason });
-            } else {
-                if !params.dry_run {
-                    let slot = self.shared.log_slot(&id);
-                    let mut log = lock(&slot);
-                    // Serialize directory deletion with history and handoff
-                    // readers, and close any cached descriptor before unlink.
-                    *log = None;
-                    self.shared.store.purge_agent(&id).map_err(storage)?;
-                    lock(&self.shared.logs).forget(&id);
-                    self.shared.removals.send_replace(());
+            match result {
+                Ok(trash) => {
+                    if let Some(trash) = trash {
+                        #[cfg(test)]
+                        if let Some(staged) = lock(&self.purge_staged).take() {
+                            staged();
+                        }
+                        if let Err(err) = self.shared.store.delete_purge_trash(&trash) {
+                            warn!(agent_id = %id, error_kind = err.kind(), "could not remove staged agent state");
+                        }
+                    }
+                    report.purged(id)?;
                 }
-                result.purged.push(id);
+                Err(reason) => report.skipped(PurgeSkipped { id, reason })?,
             }
         }
-        Ok(result)
+        Ok(report.result)
+    }
+
+    fn purge_snapshot(&self) -> Result<PurgeSnapshot, AgentError> {
+        for _ in 0..3 {
+            let generation = {
+                let _live = lock(&self.shared.live);
+                self.check_purge_running()?;
+                self.shared.create_generation.load(Ordering::Relaxed)
+            };
+            let snapshot = PurgeSnapshot::read(&self.shared.store)?;
+            #[cfg(test)]
+            if let Some(read) = lock(&self.purge_snapshot_read).take() {
+                read();
+            }
+            let _live = lock(&self.shared.live);
+            if generation == self.shared.create_generation.load(Ordering::Relaxed) {
+                // Only records already archived in the validated snapshot
+                // qualify. Archive is terminal, and creation checks the
+                // parent under live. A later create cannot add a live
+                // descendant to an all-archived subtree.
+                return Ok(snapshot);
+            }
+        }
+        let _live = lock(&self.shared.live);
+        self.check_purge_running()?;
+        PurgeSnapshot::read(&self.shared.store)
+    }
+
+    fn check_purge_running(&self) -> Result<(), AgentError> {
+        if self.shared.shutting_down.load(Ordering::SeqCst) {
+            return Err(AgentError::InvalidState {
+                state: "daemon_shutting_down".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn stage_purge_target(
+        &self,
+        id: &AgentId,
+        dry_run: bool,
+    ) -> Result<Result<Option<PathBuf>, PurgeSkipReason>, AgentError> {
+        loop {
+            let live = lock(&self.shared.live);
+            // A blocking RPC worker can outlive its connection. Once shutdown
+            // starts, it cannot detach any additional state or records.
+            self.check_purge_running()?;
+            match self.load(id) {
+                Ok(agent) if agent.state == AgentState::Archived && !live.contains_key(id) => {}
+                Ok(_) => return Ok(Err(PurgeSkipReason::NotArchived)),
+                Err(AgentError::NotFound(_)) => return Ok(Err(PurgeSkipReason::NotFound)),
+                Err(err) => {
+                    warn!(agent_id = %id, error_kind = err.kind(), "could not load purge target");
+                    return Ok(Err(PurgeSkipReason::Error));
+                }
+            }
+            if dry_run {
+                return Ok(Ok(None));
+            }
+            let slot = self.shared.log_slot(id);
+            let mut log = match slot.try_lock() {
+                Ok(log) => log,
+                Err(TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    // A history read can be slow. Wait without the lifecycle
+                    // lock, then recheck the record and reacquire both locks.
+                    drop(live);
+                    drop(lock(&slot));
+                    continue;
+                }
+            };
+            *log = None;
+            match self.shared.store.stage_agent_purge(id) {
+                Ok(trash) => {
+                    lock(&self.shared.logs).forget(id);
+                    self.shared.removals.send_replace(());
+                    return Ok(Ok(trash));
+                }
+                Err(err) => {
+                    warn!(agent_id = %id, error_kind = err.kind(), "could not stage agent purge");
+                    return Ok(Err(PurgeSkipReason::Error));
+                }
+            }
+        }
+    }
+
+    /// Finish crash-interrupted logical deletion before connections are
+    /// served. Recursive cleanup of the detached paths is a separate step.
+    pub(crate) fn recover_purge_trash(&self) -> Result<Vec<PathBuf>, AgentError> {
+        let store = &self.shared.store;
+        let mut ready = Vec::new();
+        let mut snapshot = None;
+        for trash in store.purge_trash().map_err(storage)? {
+            if let Some(id) = Store::staged_agent(&trash).map_err(storage)?
+                && store.get_agent(&id).map_err(storage)?.is_some()
+            {
+                let snapshot = match &snapshot {
+                    Some(snapshot) => snapshot,
+                    None => snapshot.insert(PurgeSnapshot::read(store)?),
+                };
+                if snapshot.skip_reason(&id).is_some() {
+                    Store::restore_purge_trash(&trash, &id).map_err(storage)?;
+                    continue;
+                }
+                store.remove_purged_record(&id).map_err(storage)?;
+            }
+            ready.push(trash);
+        }
+        Ok(ready)
+    }
+
+    pub(crate) fn clean_purge_trash(&self, trash: Vec<PathBuf>) {
+        for path in trash {
+            if self.shared.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(err) = self.shared.store.delete_purge_trash(&path) {
+                warn!(
+                    error_kind = err.kind(),
+                    "could not remove leftover agent state"
+                );
+            }
+        }
     }
 
     /// Unresolved permission requests, oldest first, optionally of one agent.
@@ -1781,6 +1990,145 @@ mod tests {
         assert!(
             check.await.expect("initial record stored"),
             "archive must wait for actor registration"
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_retries_snapshot_after_child_creation_and_parent_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let workspace = Workspace {
+            id: WorkspaceId::generate(),
+            project_id: ProjectId::generate(),
+            path: dir.path().to_owned(),
+            isolation: Isolation::Local,
+            branch: None,
+            base_ref: None,
+            state: WorkspaceState::Active,
+            owned: false,
+            created_at: String::new(),
+        };
+        store.put_workspace(&workspace).expect("workspace");
+        let adapter: Arc<dyn ProviderAdapter> = Arc::new(HandoffAdapter);
+        let manager = Arc::new(AgentManager::new(
+            store,
+            paths,
+            DaemonConfig::default(),
+            HashMap::from([(ProviderKind::Codex, adapter)]),
+        ));
+        let create = |parent_id| AgentCreateParams {
+            workspace_id: workspace.id.clone(),
+            title: "fixture".to_owned(),
+            provider: Some(ProviderKind::Codex),
+            profile: None,
+            model: None,
+            mode: None,
+            initial_prompt: "fixture".to_owned(),
+            labels: BTreeMap::new(),
+            parent_id,
+            mcp: false,
+        };
+        let parent = manager.create(create(None)).await.expect("create parent");
+        let (announce, snapshot_read) = oneshot::channel();
+        let (proceed, wait) = std::sync::mpsc::channel();
+        *lock(&manager.purge_snapshot_read) = Some(Box::new(move || {
+            announce.send(()).expect("snapshot signal");
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("creation and archive completed");
+        }));
+        let target = parent.id.clone();
+        let purging = Arc::clone(&manager);
+        let purge = tokio::task::spawn_blocking(move || {
+            purging.purge(AgentPurgeParams {
+                ids: vec![target],
+                ..AgentPurgeParams::default()
+            })
+        });
+        snapshot_read.await.expect("first snapshot read");
+        let child = manager
+            .create(create(Some(parent.id.clone())))
+            .await
+            .expect("create child");
+        manager.archive(&parent.id).await.expect("archive parent");
+        proceed.send(()).expect("validate first snapshot");
+        let result = purge.await.expect("worker").expect("purge result");
+        assert!(result.purged.is_empty());
+        assert_eq!(
+            result.skipped,
+            [PurgeSkipped {
+                id: parent.id.clone(),
+                reason: PurgeSkipReason::HasLiveDescendant,
+            }]
+        );
+        assert_eq!(
+            manager.get(&parent.id).expect("parent retained").state,
+            AgentState::Archived
+        );
+        assert!(manager.get(&child.id).is_ok());
+        manager.shutdown_all(Duration::from_secs(5)).await;
+    }
+
+    #[test]
+    fn purge_detaches_state_and_record_before_unlocked_recursive_cleanup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let manager = Arc::new(AgentManager::new(
+            Arc::clone(&store),
+            paths.clone(),
+            DaemonConfig::default(),
+            HashMap::new(),
+        ));
+        let id = AgentId::generate();
+        let agent = serde_json::from_value(json!({
+            "id":id, "workspace_id":WorkspaceId::generate(), "title":"fixture",
+            "provider":"codex", "state":"archived", "created_at":"2000-01-01T00:00:00Z",
+            "auto_approve":false, "labels":{},
+        }))
+        .expect("fixture");
+        store.put_agent(&agent).expect("archive");
+        let original = paths.state_dir.join("agents").join(id.as_str());
+        std::fs::create_dir(&original).expect("state dir");
+        std::fs::write(original.join("queue.json"), b"fixture").expect("state file");
+        let observed = Arc::clone(&manager);
+        let target = id.clone();
+        let slot = manager.shared.log_slot(&id);
+        *lock(&manager.purge_staged) = Some(Box::new(move || {
+            assert!(
+                observed.shared.live.try_lock().is_ok(),
+                "recursive cleanup held live"
+            );
+            assert!(
+                slot.try_lock().is_ok(),
+                "recursive cleanup held the log slot"
+            );
+            assert!(
+                store.get_agent(&target).expect("lookup").is_none(),
+                "record still visible before recursive cleanup"
+            );
+            assert!(!original.exists(), "state not detached");
+            let trash = store.purge_trash().expect("trash");
+            assert_eq!(trash.len(), 1);
+            assert!(
+                trash[0].join("queue.json").exists(),
+                "recursive cleanup occurred too early"
+            );
+        }));
+        let result = manager
+            .purge(AgentPurgeParams {
+                ids: vec![id.clone()],
+                ..AgentPurgeParams::default()
+            })
+            .expect("purge");
+        assert_eq!(result.purged, [id]);
+        assert!(
+            manager
+                .shared
+                .store
+                .purge_trash()
+                .expect("trash")
+                .is_empty()
         );
     }
 

@@ -55,13 +55,14 @@
 - **`agent.purge` のパラメータ:**
   - `ids: Vec<AgentId>` と `archived_before: Option<String>`（RFC 3339）は、どちらか一方だけを指定する。両方または両方なしは `INVALID_PARAMS`。
   - `dry_run: bool`（既定 false）。
-- **`agent.purge` の結果:** `{"purged": [ids], "skipped": [{"id":..., "reason":...}]}`。`reason` は次のいずれか。
+- **`agent.purge` の結果:** `purged` と `skipped` は `AGENT_LIST_PAGE_BYTES` の範囲で返す。全件数は `purged_total` と `skipped_total`、省略の有無は `truncated`。`reason` は次のいずれか。
   - `not_found`
   - `not_archived`
   - `has_live_descendant`: アーカイブされていない子孫が残っている。消すと MCP の子孫判定とツリーが切れるため。
-- **削除の順序:** 状態ディレクトリを先に消し、記録ファイルを最後に消す。途中で落ちても記録が残り、もう一度 purge すれば終わる。
+  - `error`: 対象の退避や記録ファイルの削除に失敗した。残りの処理は続ける。
+- **削除の順序:** 排他中に状態ディレクトリを `.purging-<ID>-<UUID>` に退避し、記録ファイルを消す。シンボリックリンクはその場で unlink する。再帰削除は排他の外で行う。起動時、退避済みで記録が残る操作はアーカイブ・子孫条件を再確認し、退避先を片付ける。
 - **排他:**
-  - purge は、archive・resume・send・handoff と同じエージェント単位の排他（manager にある既存の仕組み。着手時に確認）を取る。
+  - 候補と子孫をロック外で読み、`Shared::live` 内で作成世代が一致することを確認する。3 回競合した場合だけ排他内で読み直す。退避と記録の削除には対象ごとに `Shared::live` とログスロットを取る。
   - 取ったあとに state が archived であることを確かめ直す。
   - 削除中・削除後のエージェントへの resume・send・subscribe は `NOT_FOUND` になり、記録を作り直さない。
   - そのエージェントを購読中のクライアントは、購読が終わる（エラーで構わない）。
@@ -69,7 +70,7 @@
   - `dgc purge ID...`
   - `dgc purge --archived-before DURATION`。DURATION は `30m`、`12h`、`7d` の形式で、現在時刻から引く。
   - `--dry-run` で対象だけを表示する。
-  - 人間向けの出力は `purged ID`、`skipped ID (REASON)` を 1 行ずつ。
+  - 人間向けの出力は `purged ID`、`skipped ID (REASON)`、省略件数、最後に全件数を表示する。
 - **保持期間:**
   - `config.toml` のトップレベルに `archived_retention_days = N`（1〜3650）。未設定なら無効。
   - 設定されていれば、デーモンの起動時と 1 時間ごとに `archived_before = now - N 日` で purge する。

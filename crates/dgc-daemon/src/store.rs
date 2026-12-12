@@ -25,11 +25,14 @@ pub const STORE_VERSION: u32 = 1;
 const PROJECTS_DIR: &str = "projects";
 const WORKSPACES_DIR: &str = "workspaces";
 const AGENTS_DIR: &str = "agents";
+const PURGE_TRASH_PREFIX: &str = ".purging-";
 const SCHEDULES_DIR: &str = "schedules";
 const SCRIPT_TRUST_DIR: &str = "script-trust";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("cannot read agent record {} ({kind})", name.to_string_lossy())]
+    UnreadableAgent { name: OsString, kind: &'static str },
     #[error("store I/O error at {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error("refusing to write through symlink {}", path.display())]
@@ -47,6 +50,7 @@ impl StoreError {
     /// Short, content-free label for logs.
     pub(crate) fn kind(&self) -> &'static str {
         match self {
+            Self::UnreadableAgent { kind, .. } => kind,
             Self::Io { .. } => "io",
             Self::Symlink { .. } => "symlink",
             Self::Json { .. } => "json",
@@ -132,7 +136,11 @@ impl Store {
         for entry in fs::read_dir(&dir).map_err(io_err(&dir))? {
             let entry = entry.map_err(io_err(&dir))?;
             let name = entry.file_name();
-            if Path::new(&name).extension().is_some_and(|e| e == "json") {
+            if !name
+                .as_encoded_bytes()
+                .starts_with(PURGE_TRASH_PREFIX.as_bytes())
+                && Path::new(&name).extension().is_some_and(|e| e == "json")
+            {
                 files.push(name);
             }
         }
@@ -145,7 +153,12 @@ impl Store {
             match read_entity(&dir.join(&name)) {
                 Ok(Some(value)) => out.push(value),
                 Ok(None) => {}
-                Err(err) if require_readable => return Err(err),
+                Err(err) if require_readable => {
+                    return Err(StoreError::UnreadableAgent {
+                        name,
+                        kind: err.kind(),
+                    });
+                }
                 Err(err) => tracing::warn!(
                     file = %name.to_string_lossy(),
                     error_kind = err.kind(),
@@ -206,29 +219,116 @@ impl Store {
     pub(crate) fn list_agents_for_purge(&self) -> Result<Vec<Agent>, StoreError> {
         self.list(AGENTS_DIR, true)
     }
-    /// The caller has verified that the agent is archived and excluded its
-    /// writers. Keep its record until the state directory has been removed.
-    pub(crate) fn purge_agent(&self, id: &AgentId) -> Result<(), StoreError> {
+    fn owned_agents_dir(&self) -> Result<PathBuf, StoreError> {
         let agents = self.state_dir.join(AGENTS_DIR);
         open_owned_dir(&self.state_dir).map_err(io_err(&self.state_dir))?;
         open_owned_dir(&agents).map_err(io_err(&agents))?;
+        Ok(agents)
+    }
+
+    /// The caller has verified that the agent is archived and excluded its
+    /// writers. Detach the state before unlinking the record. The caller can
+    /// remove the detached directory after releasing its locks.
+    pub(crate) fn stage_agent_purge(&self, id: &AgentId) -> Result<Option<PathBuf>, StoreError> {
+        let agents = self.owned_agents_dir()?;
         let dir = agents.join(id.as_str());
-        let removed = match fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&dir),
-            Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(&dir),
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "agent state is not a directory",
-            )),
+        let trash = match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {
+                let trash = agents.join(format!(
+                    "{PURGE_TRASH_PREFIX}{id}-{}",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                fs::rename(&dir, &trash).map_err(io_err(&dir))?;
+                Some(trash)
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::remove_file(&dir).map_err(io_err(&dir))?;
+                None
+            }
+            Ok(_) => {
+                return Err(io_err(&dir)(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "agent state is not a directory",
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(io_err(&dir)(err)),
+        };
+        if let Err(err) = self.remove_purged_record(id) {
+            if let Some(trash) = &trash
+                && let Err(restore) = fs::rename(trash, &dir)
+            {
+                tracing::warn!(agent_id = %id, error_kind = ?restore.kind(), "could not restore staged agent state");
+            }
+            return Err(err);
+        }
+        Ok(trash)
+    }
+
+    pub(crate) fn purge_trash(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let dir = self.owned_agents_dir()?;
+        let mut trash = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(io_err(&dir))? {
+            let entry = entry.map_err(io_err(&dir))?;
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(PURGE_TRASH_PREFIX.as_bytes())
+            {
+                trash.push(entry.path());
+            }
+        }
+        Ok(trash)
+    }
+
+    /// A staged directory whose original location is still absent might have
+    /// been left by a crash before the record was unlinked.
+    pub(crate) fn staged_agent(trash: &Path) -> Result<Option<AgentId>, StoreError> {
+        let Some((id, nonce)) = trash
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(PURGE_TRASH_PREFIX))
+            .and_then(|name| name.split_once('-'))
+        else {
+            return Ok(None);
+        };
+        let Ok(id) = id.parse::<AgentId>() else {
+            return Ok(None);
+        };
+        if nonce.len() != 32
+            || uuid::Uuid::parse_str(nonce).is_err()
+            || !fs::symlink_metadata(trash).map_err(io_err(trash))?.is_dir()
+        {
+            return Ok(None);
+        }
+        let original = trash.with_file_name(id.as_str());
+        match fs::symlink_metadata(&original) {
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(id)),
+            Err(err) => Err(io_err(&original)(err)),
+        }
+    }
+
+    pub(crate) fn remove_purged_record(&self, id: &AgentId) -> Result<(), StoreError> {
+        self.remove(AGENTS_DIR, id.as_str()).map(drop)
+    }
+
+    pub(crate) fn restore_purge_trash(trash: &Path, id: &AgentId) -> Result<(), StoreError> {
+        fs::rename(trash, trash.with_file_name(id.as_str())).map_err(io_err(trash))
+    }
+
+    pub(crate) fn delete_purge_trash(&self, trash: &Path) -> Result<(), StoreError> {
+        self.owned_agents_dir()?;
+        let removed = match fs::symlink_metadata(trash) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(trash),
+            Ok(_) => fs::remove_file(trash),
             Err(err) => Err(err),
         };
         match removed {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(io_err(&dir)(err)),
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(io_err(trash)(err)),
         }
-        self.remove(AGENTS_DIR, id.as_str())?;
-        Ok(())
     }
 
     pub fn put_schedule(&self, schedule: &Schedule) -> Result<(), StoreError> {

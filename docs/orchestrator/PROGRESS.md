@@ -26,7 +26,7 @@
   - ユーザーは推奨順（WP1 → WP5 → WP2）と WP1 の方式 A を選んだ（決定事項 2026-12-12）。
   - WP1 は Task 1〜4 と独立レビューへの対応まで完了。すべての Claude 起動で plan 中の分類器承認を無効にする。明示した plan と `EnterPlanMode` 経由の plan を dgc 経由の実機で確認し、検証済みの Claude バージョンを 2.1.346 に更新した。権限モードの履歴は、設定で決まった初回モード、再開時のモード、未知のモードも表示する。計画書と WP1 は [PR #199](https://github.com/mopemope/doge-code/pull/199) で 2026-12-12 に develop へマージされた（`377be1a`、CI 7 ジョブ成功）。
   - WP1 の残る決定は、`--mode` 省略時に dgc が明示的な `--permission-mode` を渡すか。現行の起動ではリポジトリの `permissions.defaultMode: acceptEdits` が適用されうる。dgc は観測したモードを警告する。
-  - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜4 完了。タイトル・ラベル上限、一覧ページング、ユーザー専用の明示 purge、保持期間を実装した。プロトコル 6 の適用にはデーモンの再起動が必要。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。
+  - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜4 完了。タイトル・ラベル上限、一覧ページング、ユーザー専用の明示 purge、保持期間を実装した。プロトコル 6 の適用にはデーモンの再起動が必要。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。 独立レビュー対応で purge の排他・応答上限を修正した。次はスケジュールのアーカイブ指定、一覧の走査、残りの起動・購読の修正。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -160,6 +160,8 @@
 ## 決定事項
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-12（WP5 レビュー、purge）: 作成世代を照合して候補と子孫を排他の外で調べる。対象ごとに状態を `.purging-<ID>-<UUID>` に退避して記録を消し、再帰削除は排他の外で行う。権限中継などの待ちを避けるため。起動時は中断した操作を安全条件の確認後に完了する。応答は 768 KiB に収め、全件数と省略の有無を返す。
 
 - 2026-12-12（WP1 のモード遷移）: `permission_mode_changed`（`mode`、`auto_approve`）を追加し、ソケットプロトコルを 4 から 5 に上げた。初回の `system/init` は起動指定との差異、自動承認、再開のいずれかで記録する。以後は変化を記録する。未知の文字列は `unknown` にまとめ、自動承認と同じ警告を CLI と TUI の履歴に表示する。
 - 2026-12-12（不足機能の調査と WP1 の方式）: ユーザーは[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)の推奨順（WP1 → WP5 → WP2）を選び、計画書は最初の実装 PR に含める。WP1 の方式は A を選んだ。Claude は常に `--settings '{"useAutoModeDuringPlan":false}'` 付きで起動する。`plan` は自動承認モードに加えない。Claude Code 2.1.346 の haiku で、明示した plan と `EnterPlanMode` 経由の plan の両方で `false` により Bash が `can_use_tool` になることを確認した。plan で `.claude/settings.local.json` に `{"useAutoModeDuringPlan":false}` を置き、フラグを省略しても Bash の要求が届いた。ローカル設定を `true` にして `--settings '{"useAutoModeDuringPlan":false}'` を付けた場合も届いた。再確認 2 回の記録は fixture に含めていない。公式資料では、ユーザー・ローカル・管理設定の有効な設定元のいずれか、または `--settings` の `false` で分類器の審査が止まる。[Claude Code の設定リファレンス](https://code.claude.com/docs/en/settings-reference#useautomodeduringplan)
@@ -841,6 +843,8 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-12 WP5 レビュー対応（purge）。`bash scripts/verify.sh test <名前>` を `purge_retries_snapshot`、`purge_detaches_state`、`purge_bounds_large`、`startup_finishes_interrupted_purge`、`purge_reports_a_target_failure`、`purge_stops_when_ancestry`、`purge_cli_reports_ids` に実行し各 1 件成功。作成世代の照合・記録 unlink を個別に外すと対応テストが各 1 件失敗。大量応答・起動時の退避復旧・個別削除の続行・CLI 件数は実装前に各 1 件失敗。
 
 - 2026-12-12 WP5 Task 4（Linux、Rust 1.99.0、実 CLI を含まない `PATH`）。
   - `bash scripts/verify.sh test retention_days_is_validated` と `bash scripts/verify.sh test retention_purges_old_archived_agents_at_startup` は実装前に各 1 件失敗（未定義の設定）。設定の追加後も起動時テストは古い記録が残り 1 件失敗。起動時と毎時の purge を接続した後は各 1 件成功。

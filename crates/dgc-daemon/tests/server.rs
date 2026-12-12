@@ -1352,7 +1352,7 @@ async fn purge_removes_only_archived_agents() {
                 json!({"ids":[archived, idle, stopped, missing]})
             )
             .await,
-        json!({"purged":[archived], "skipped":[
+        json!({"purged_total":1,"skipped_total":3,"truncated":false,"purged":[archived], "skipped":[
             {"id":idle, "reason":"not_archived"}, {"id":stopped, "reason":"not_archived"},
             {"id":missing, "reason":"not_found"}
         ]})
@@ -1378,7 +1378,7 @@ async fn purge_keeps_archived_parents_of_live_children() {
         client
             .call_ok("agent.purge", json!({"ids":[parent, grandparent]}))
             .await,
-        json!({"purged":[], "skipped":[
+        json!({"purged_total":0,"skipped_total":2,"truncated":false,"purged":[], "skipped":[
             {"id":parent, "reason":"has_live_descendant"},
             {"id":grandparent, "reason":"has_live_descendant"}
         ]})
@@ -1437,7 +1437,7 @@ async fn purge_dry_run_changes_nothing() {
         client
             .call_ok("agent.purge", json!({"ids":[id], "dry_run":true}))
             .await,
-        json!({"purged":[id], "skipped":[]})
+        json!({"purged_total":1,"skipped_total":0,"truncated":false,"purged":[id], "skipped":[]})
     );
     assert_eq!(std::fs::read(record).expect("record remains"), original);
     assert_eq!(std::fs::read(log).expect("log remains"), b"event");
@@ -1474,7 +1474,10 @@ async fn purge_archived_before_uses_archived_at() {
             json!({"archived_before":"2005-01-01T03:00:00.0010000000+02:00"}),
         )
         .await;
-    assert_eq!(result, json!({"purged":[before], "skipped":[]}));
+    assert_eq!(
+        result,
+        json!({"purged_total":1,"skipped_total":0,"truncated":false,"purged":[before], "skipped":[]})
+    );
     for (id, stamp) in [
         (equal, "2005-01-01T01:00:00.001Z"),
         (after, "2005-01-01T01:00:00.002Z"),
@@ -1650,7 +1653,132 @@ async fn purge_stops_when_ancestry_records_cannot_be_read() {
         rpc::INTERNAL,
         "incomplete ancestry must stop deletion"
     );
+    let error = response["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(error.contains(&format!("{child}.json")), "{error}");
+    assert!(
+        !error.contains(daemon.paths.state_dir.to_str().expect("UTF-8 fixture path")),
+        "{error}"
+    );
+
     assert!(dir.join(format!("{parent}.json")).is_file());
     assert!(dir.join(parent.as_str()).is_dir());
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_bounds_large_dry_run_and_real_batches() {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::{
+        AGENT_LIST_PAGE_BYTES,
+        ids::{AgentId, WorkspaceId},
+        model::Agent,
+    };
+
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let store = Store::open(&daemon.paths.state_dir).expect("store");
+    let mut agent: Agent = serde_json::from_value(json!({
+        "id": AgentId::generate(), "workspace_id": WorkspaceId::generate(),
+        "title":"fixture", "provider":"codex", "state":"archived",
+        "created_at":"2000-01-01T00:00:00Z", "archived_at":"2000-01-02T00:00:00Z",
+        "labels":{}, "auto_approve":false,
+    }))
+    .expect("fixture");
+    let count = 28_000;
+    for _ in 0..count {
+        agent.id = AgentId::generate();
+        store.put_agent(&agent).expect("store fixture");
+    }
+    for dry_run in [true, false] {
+        let result = client
+            .call_ok(
+                "agent.purge",
+                json!({
+                    "archived_before":"2001-01-01T00:00:00Z", "dry_run":dry_run
+                }),
+            )
+            .await;
+        assert!(
+            serde_json::to_vec(&result).expect("JSON").len() <= AGENT_LIST_PAGE_BYTES,
+            "purge result exceeds byte budget"
+        );
+        assert_eq!(result["purged_total"], count);
+        assert_eq!(result["skipped_total"], 0);
+        assert_eq!(result["truncated"], true);
+        assert_eq!(
+            std::fs::read_dir(daemon.paths.state_dir.join("agents"))
+                .expect("entries")
+                .count(),
+            if dry_run { count } else { 0 }
+        );
+    }
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn startup_finishes_interrupted_purge_and_unlinks_trash_symlinks() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let root = tempdir().expect("root");
+    let paths = DaemonPaths::under(root.path());
+    let id = purge_fixture(&paths, "archived", None, None);
+    let agents = paths.state_dir.join("agents");
+    let trash = agents.join(format!(".purging-{id}-00000000000000000000000000000001"));
+    fs::rename(agents.join(id.as_str()), &trash).expect("stage directory, leave the record");
+    let outside = tempdir().expect("outside");
+    fs::write(outside.path().join("important"), b"keep").expect("outside file");
+    let scratch = agents.join(".purging-leftover");
+    symlink(outside.path(), &scratch).expect("trash link");
+    let daemon = start_in(root).await;
+    let mut client = purge_test_client(&daemon).await;
+    let listed = client
+        .call_ok("agent.list", json!({"include_archived":true}))
+        .await;
+    assert_eq!(
+        listed["agents"],
+        json!([]),
+        "interrupted purge record still visible"
+    );
+    assert!(
+        dgc_daemon::store::Store::open(&paths.state_dir)
+            .expect("store")
+            .list_agents()
+            .expect("list store")
+            .is_empty()
+    );
+    timeout(WAIT, async {
+        while fs::symlink_metadata(&trash).is_ok() || fs::symlink_metadata(&scratch).is_ok() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("startup trash cleanup");
+    assert_eq!(
+        fs::read(outside.path().join("important")).expect("outside survived"),
+        b"keep"
+    );
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_reports_a_target_failure_and_continues() {
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let blocked = purge_fixture(&daemon.paths, "archived", None, None);
+    let good = purge_fixture(&daemon.paths, "archived", None, None);
+    let dir = daemon.paths.state_dir.join("agents");
+    std::fs::rename(dir.join(blocked.as_str()), daemon._dir.path().join("saved"))
+        .expect("move fixture");
+    std::fs::write(dir.join(blocked.as_str()), b"unexpected regular file").expect("bad state");
+    let result = client
+        .call_ok("agent.purge", json!({"ids":[blocked, good]}))
+        .await;
+    assert_eq!(result["purged"], json!([good]));
+    assert_eq!(result["skipped"], json!([{"id":blocked, "reason":"error"}]));
+    assert!(dir.join(format!("{blocked}.json")).exists());
+    assert!(!dir.join(format!("{good}.json")).exists());
     daemon.stop().await.expect("stop daemon");
 }

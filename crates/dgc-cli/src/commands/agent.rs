@@ -260,12 +260,29 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
                     output::escape_json_line(&serde_json::to_string(&result)?)
                 )?;
             } else {
+                let more_purged = result
+                    .purged_total
+                    .saturating_sub(result.purged.len() as u64);
+                let more_skipped = result
+                    .skipped_total
+                    .saturating_sub(result.skipped.len() as u64);
                 for id in result.purged {
                     write_line!("purged {id}")?;
                 }
                 for skipped in result.skipped {
                     write_line!("skipped {} ({})", skipped.id, skipped.reason)?;
                 }
+                if more_purged > 0 {
+                    write_line!("... and {more_purged} more purged")?;
+                }
+                if more_skipped > 0 {
+                    write_line!("... and {more_skipped} more skipped")?;
+                }
+                write_line!(
+                    "{} purged, {} skipped",
+                    result.purged_total,
+                    result.skipped_total
+                )?;
             }
         }
         AgentCommand::Logs {

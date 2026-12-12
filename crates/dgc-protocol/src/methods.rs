@@ -374,6 +374,9 @@ pub struct AgentPurgeParams {
 pub struct AgentPurgeResult {
     pub purged: Vec<AgentId>,
     pub skipped: Vec<PurgeSkipped>,
+    pub purged_total: u64,
+    pub skipped_total: u64,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +391,7 @@ pub enum PurgeSkipReason {
     NotFound,
     NotArchived,
     HasLiveDescendant,
+    Error,
 }
 
 impl std::fmt::Display for PurgeSkipReason {
@@ -396,6 +400,7 @@ impl std::fmt::Display for PurgeSkipReason {
             Self::NotFound => "not_found",
             Self::NotArchived => "not_archived",
             Self::HasLiveDescendant => "has_live_descendant",
+            Self::Error => "error",
         })
     }
 }

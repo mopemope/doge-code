@@ -220,7 +220,10 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   `purged ID` lists each selected agent (the agents that would be deleted
   in a dry run). `skipped ID (REASON)` explains why an agent was skipped.
   Archived agents with an unarchived descendant are kept. Purge requires a
-  user connection.
+  user connection. Large results list as many IDs as fit within the socket
+  budget and include the full purged and skipped counts. The daemon detaches
+  an agent's state before unlinking its record and cleans up any staged
+  directories left behind by an interruption on restart.
 - `dgc send ID [--behavior queue|steer|interrupt] TEXT` prints the outcome:
   `sent` (the agent was idle), `queued` (sent when the turn ends), `steered`,
   or `interrupted_and_sent` (also used when a provider cannot steer). An

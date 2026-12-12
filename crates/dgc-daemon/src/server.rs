@@ -391,6 +391,16 @@ pub(crate) async fn run_daemon_with_cleanup(
         config.clone(),
         adapters(&providers),
     ));
+    let startup_trash = agents.recover_purge_trash().unwrap_or_else(|err| {
+        tracing::warn!(
+            error_kind = err.kind(),
+            "could not recover interrupted agent purges"
+        );
+        Vec::new()
+    });
+    let trash_agents = Arc::clone(&agents);
+    let trash_task =
+        tokio::task::spawn_blocking(move || trash_agents.clean_purge_trash(startup_trash));
     // Restore interrupted agents and backfill legacy archive timestamps
     // before retention runs or any connection is accepted.
     if let Err(err) = agents.recover_on_startup_at(&started_at) {
@@ -437,6 +447,12 @@ pub(crate) async fn run_daemon_with_cleanup(
         providers,
     });
     accept_loop(listener, dispatcher, shutdown.subscribe()).await;
+    if trash_task.await.is_err() {
+        tracing::warn!(
+            error_kind = "task",
+            "agent trash cleanup stopped unexpectedly"
+        );
+    }
     if schedule_loop.await.is_err() {
         tracing::warn!(error_kind = "task", "scheduler stopped unexpectedly");
     }
@@ -487,11 +503,11 @@ async fn purge_by_retention(agents: Arc<AgentManager>, days: u32) {
     };
     match tokio::task::spawn_blocking(move || agents.purge(params)).await {
         Ok(Ok(result)) => tracing::info!(
-            purged = result.purged.len(),
-            skipped = result.skipped.len(),
+            purged = result.purged_total,
+            skipped = result.skipped_total,
             "archive retention finished"
         ),
-        Ok(Err(err)) => tracing::warn!(error_kind = err.code(), "archive retention failed"),
+        Ok(Err(err)) => tracing::warn!(error_kind = err.kind(), "archive retention failed"),
         Err(_) => tracing::warn!(error_kind = "task", "archive retention failed"),
     }
 }

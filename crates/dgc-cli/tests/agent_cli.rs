@@ -1278,15 +1278,21 @@ fn purge_cli_reports_ids_dry_run_and_age_cutoff() {
     assert_success(&dry);
     assert_eq!(
         stdout(&dry),
-        format!("purged {recent}\nskipped {missing} (not_found)\n")
+        format!("purged {recent}\nskipped {missing} (not_found)\n1 purged, 1 skipped\n")
     );
     assert!(store.get_agent(&recent).expect("load recent").is_some());
     let by_age = env.run(&["purge", "--archived-before", "7d"]);
     assert_success(&by_age);
-    assert_eq!(stdout(&by_age), format!("purged {old}\n"));
+    assert_eq!(
+        stdout(&by_age),
+        format!("purged {old}\n1 purged, 0 skipped\n")
+    );
     let explicit = env.run(&["purge", recent.as_str()]);
     assert_success(&explicit);
-    assert_eq!(stdout(&explicit), format!("purged {recent}\n"));
+    assert_eq!(
+        stdout(&explicit),
+        format!("purged {recent}\n1 purged, 0 skipped\n")
+    );
     for args in [
         vec!["purge"],
         vec!["purge", "--archived-before", "7d", recent.as_str()],
