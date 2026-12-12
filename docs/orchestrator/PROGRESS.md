@@ -6,6 +6,8 @@
 - 設計書: [2026-11-25-orchestrator-design.md](../superpowers/specs/2026-11-25-orchestrator-design.md)
 - 計画: [M0](../superpowers/plans/2026-11-25-orchestrator-m0-scaffold.md) / [M1](../superpowers/plans/2026-11-25-orchestrator-m1-daemon.md) / [M2](../superpowers/plans/2026-11-26-orchestrator-m2-tui.md) / [M3](../superpowers/plans/2026-11-26-orchestrator-m3-cutover.md) / [M4](../superpowers/plans/2026-11-26-orchestrator-m4-profiles-handoff.md)
   / [M5](../superpowers/plans/2026-11-27-orchestrator-m5-schedules-scripts.md)
+  / [M6](../superpowers/plans/2026-11-27-orchestrator-m6-mcp-subagents.md)
+  / [不足機能の実装計画（2026-12-12）](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)
   （M2 以降の計画は、前のマイルストーン完了時に作成する）
 
 ## 運用ルール
@@ -18,6 +20,9 @@
 
 ## 現在の作業
 
+- 2026-12-12 に develop `d9ba23e` で不足機能の調査を行い、[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)を作成した。調査は読み取りのみの 3 本（プロバイダとの対話、長期運用と復旧、日常の作業の流れ）。
+  - P0 として 2 件を見つけた。Claude の `plan` モードでは、auto mode の分類器が計画中のコマンドを承認し、権限中継を通らない（公式ドキュメントとコードで確認）。異常終了後に生き残った監督下のプロセスは、新しいデーモンを自動起動でき、その接続はユーザー扱いになる（実測）。
+  - 推奨する着手順は WP1（plan モード）、WP5（記録の削除と一覧ページング。2026-12-07 にユーザーが選択）、WP2（異常終了後の生存プロセス）。着手前にユーザーの確認を取る。WP1 は現行 CLI（Claude 2.1.346、codex 0.177.3）での wire の再記録から始める。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
