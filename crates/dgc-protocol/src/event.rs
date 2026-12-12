@@ -40,6 +40,11 @@ pub enum EventKind {
         id: PermissionId,
         resolution: Resolution,
     },
+    /// The provider reported a change in its session's permission mode.
+    PermissionModeChanged {
+        mode: String,
+        auto_approve: bool,
+    },
     TurnCompleted {
         usage: Option<Value>,
     },

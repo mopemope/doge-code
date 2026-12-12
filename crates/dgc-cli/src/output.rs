@@ -467,6 +467,16 @@ pub fn event_line(event: &AgentEvent) -> String {
         EventKind::PermissionResolved { id, resolution } => {
             format!("permission resolved {id}: {}", resolution_name(*resolution))
         }
+        EventKind::PermissionModeChanged { mode, auto_approve } => {
+            let mode = escape_line(mode);
+            if *auto_approve {
+                format!(
+                    "warning: [auto] permission mode changed to {mode} (the provider can act without asking)"
+                )
+            } else {
+                format!("permission mode changed to {mode}")
+            }
+        }
         EventKind::TurnCompleted { .. } => "turn completed".to_owned(),
         EventKind::RateLimited { detail } => format!("rate limited: {detail}"),
         EventKind::Error { message } => format!("error: {message}"),

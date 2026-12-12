@@ -339,6 +339,9 @@ mode = "full-access"
 notes = "Runs commands and edits files without asking"
 ```
 
+The `review` profile starts Claude in plan mode with shell commands that
+require approval relayed to you.
+
 Names contain 1–32 ASCII letters, digits, underscores, or hyphens. `provider`
 must be `claude` or `codex`. `model`, `mode`, and `notes` are optional
 strings. `mcp` is an optional boolean that defaults to false. The profile's
@@ -819,9 +822,8 @@ Root agents have depth 0.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc so it runs the new authorization
-  checks. The socket protocol version remains 4, so a new client can connect
-  to a daemon started before the upgrade.
+- Restart the daemon after upgrading dgc. Permission-mode change events
+  require socket protocol 5 on both the client and daemon.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment
   (including any API keys in it). Prompts and agent output are stored as-is in
@@ -845,6 +847,11 @@ Root agents have depth 0.
   `--mode manual` (Claude) are the modes that ask; requests then wait for
   `permit allow|deny` (the provider's own built-in safe-command and allow-rule
   exceptions still apply).
+- dgc starts Claude with `useAutoModeDuringPlan` set to `false`. Shell commands
+  that require approval in plan mode reach the permission relay. Claude can
+  enter plan mode on its own. `dgc logs` and the TUI stream show
+  reported permission-mode changes. Changes to auto-approve modes carry a
+  `warning:` and an `[auto]` marker.
 - dgc deletes a worktree only when it created it, inside its managed
   directory, and (without `--force`) only when no work would be lost; see
   [Projects and workspaces](#projects-and-workspaces).

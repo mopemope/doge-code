@@ -67,10 +67,14 @@ struct AgentEnv {
 impl AgentEnv {
     /// `codex` may be `None`: no `codex_path` is configured then.
     fn new(claude: &str, codex: Option<&str>) -> Self {
+        Self::with_claude_fixture(&scenario(claude), codex)
+    }
+
+    fn with_claude_fixture(claude: &Path, codex: Option<&str>) -> Self {
         let env = TestEnv::new();
         let bin = env.dir.path().join("bin");
         fs::create_dir(&bin).expect("mkdir bin");
-        let claude = write_wrapper(&bin, "claude", CLAUDE_VERSION, &scenario(claude));
+        let claude = write_wrapper(&bin, "claude", CLAUDE_VERSION, claude);
         let mut config = format!("claude_path = \"{}\"\n", claude.display());
         if let Some(codex) = codex {
             let codex = write_wrapper(&bin, "codex", CODEX_VERSION, &scenario(codex));
@@ -529,6 +533,53 @@ fn send_queue_then_drain() {
     // Sending to an idle agent starts a turn at once.
     let sent = a.run(&["--json", "send", &id, "--behavior", "steer", "third"]);
     assert_eq!(json(&sent), serde_json::json!({"outcome": "sent"}));
+}
+
+#[test]
+fn claude_flags_auto_approve_mode_change() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../dgc-daemon/tests/fixtures/claude/scenarios/synthetic_permission_mode_change.jsonl",
+    );
+    let a = AgentEnv::with_claude_fixture(&fixture, None);
+    let empty_path = a.env.dir.path().join("empty-path");
+    fs::create_dir(&empty_path).expect("mkdir empty provider search path");
+    let a = a.with_workspace(Some(&empty_path));
+    let followed = a.run_agent("claude", &["--follow", "Check permission mode"]);
+    assert_success(&followed);
+    let id = created_id(&followed);
+    let logs = a.run(&["logs", &id]);
+    assert_success(&logs);
+    for output in [&followed, &logs] {
+        let human = stdout(output);
+        let warnings: Vec<_> = human
+            .lines()
+            .filter(|line| line.contains("warning:"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{human}");
+        assert!(
+            warnings[0].contains("[auto] permission mode changed to acceptEdits"),
+            "{human}"
+        );
+        assert_eq!(
+            human.matches("permission mode changed to default").count(),
+            1,
+            "{human}"
+        );
+        assert!(human.contains("assistant: done"), "{human}");
+    }
+    let events = a.logs_json(&[&id]);
+    let changes: Vec<_> = events
+        .iter()
+        .map(|event| &event["kind"])
+        .filter(|kind| kind["type"] == "permission_mode_changed")
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            &serde_json::json!({"type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true}),
+            &serde_json::json!({"type": "permission_mode_changed", "mode": "default", "auto_approve": false}),
+        ]
+    );
 }
 
 #[test]

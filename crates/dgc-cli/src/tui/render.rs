@@ -1281,6 +1281,25 @@ mod tests {
     }
 
     #[test]
+    fn permission_mode_change_marks_auto_approve_in_transcript() {
+        let mut f = Fx::new();
+        f.select(&f.a1.clone(), &[]);
+        let event = serde_json::from_value(serde_json::json!({
+            "agent_id": f.a1.id,
+            "seq": 1,
+            "at": "",
+            "kind": {"type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true},
+        }))
+        .expect("decode permission mode change");
+        update(&mut f.state, AppEvent::AgentEvent(event));
+        let text = screen(&draw(&f.state, 120, 30));
+        assert!(
+            text.contains("[auto] permission mode changed to acceptEdits"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn tree_nests_children_and_marks_mcp() {
         let mut f = Fx::new();
         f.a1.title = "parent".to_owned();

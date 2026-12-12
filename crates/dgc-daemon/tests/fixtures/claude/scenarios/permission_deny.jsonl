@@ -1,7 +1,7 @@
 // Generated from a710dac:crates/dgc-daemon/tests/fixtures/claude/permission_deny.jsonl (Claude Code 2.1.332, recorded 2026-11-25).
 // `in` lines are `expect`s, `out` lines are `send`s. Control request ids chosen
 // by dgc are matched with ${ANY} and captured; the CLI's replies echo the capture.
-{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}
+{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku","--settings","{\"useAutoModeDuringPlan\":false}"]}
 {"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
 {"capture":"init","path":"/request_id"}
 {"send":{"type":"system","subtype":"hook_started","hook_id":"be7409ef-722e-4e2a-9b3e-4807e75b725f","hook_name":"SessionStart:startup","hook_event":"SessionStart","uuid":"7d5a6c60-ad8d-4566-9287-9b4540c7f4ad","session_id":"609935dc-a219-411c-9e5e-e8650243cad5"}}

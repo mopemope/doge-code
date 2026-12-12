@@ -2,7 +2,7 @@
 // dgc must deny that request before sending interrupt; the interrupt reply, marker and
 // result plus the follow-up turn are a710dac:crates/dgc-daemon/tests/fixtures/claude/interrupt.jsonl lines 11-22 with the session id
 // replaced. The order of deny and interrupt was not recorded.
-{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}
+{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku","--settings","{\"useAutoModeDuringPlan\":false}"]}
 {"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
 {"capture":"init","path":"/request_id"}
 {"send":{"type":"system","subtype":"hook_started","hook_id":"df7b98b0-ba85-49c4-bfca-b01d07ca112c","hook_name":"SessionStart:startup","hook_event":"SessionStart","uuid":"54667926-1c52-41de-b2fd-d18c09f455be","session_id":"0db50f53-6482-4f6b-81c4-f6d70eb258b3"}}

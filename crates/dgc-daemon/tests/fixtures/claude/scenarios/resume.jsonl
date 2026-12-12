@@ -1,7 +1,7 @@
 // Generated from a710dac:crates/dgc-daemon/tests/fixtures/claude/resume.jsonl (Claude Code 2.1.332, recorded 2026-11-25).
 // `in` lines are `expect`s, `out` lines are `send`s. Control request ids chosen
 // by dgc are matched with ${ANY} and captured; the CLI's replies echo the capture.
-{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku","--resume","4fb8c693-c0ce-4b19-b4d7-6af541c81886"]}
+{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku","--resume","4fb8c693-c0ce-4b19-b4d7-6af541c81886","--settings","{\"useAutoModeDuringPlan\":false}"]}
 {"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
 {"capture":"init","path":"/request_id"}
 {"send":{"type":"system","subtype":"hook_started","hook_id":"abdddde3-5b5c-43d9-873f-3f6753a37175","hook_name":"SessionStart:resume","hook_event":"SessionStart","uuid":"46c249b5-de2b-4ad7-82b4-590879148038","session_id":"4fb8c693-c0ce-4b19-b4d7-6af541c81886"}}

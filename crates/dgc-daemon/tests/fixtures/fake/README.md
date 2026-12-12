@@ -19,6 +19,9 @@ are skipped. Each other line is one JSON object:
 
 If the scenario ends without `exit`, the process waits for stdin EOF and exits 0.
 
+Start hand-written scenarios with a `// Synthetic` comment. For scenarios
+adapted from a recording, name the source in the header.
+
 Exit codes: 2 scenario or usage error, 3 mismatch, 4 timeout, 5 stdio failure.
 Every wait (`expect`, `expect_eof`, final EOF) times out after 10 s, or
 `DGC_FAKE_TIMEOUT_MS`.

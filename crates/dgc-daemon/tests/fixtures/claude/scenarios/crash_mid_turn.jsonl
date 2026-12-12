@@ -3,7 +3,7 @@
 // by dgc are matched with ${ANY} and captured; the CLI's replies echo the capture.
 // SYNTHETIC ending (not recorded): after system/init the CLI writes to stderr
 // and exits 1 mid-turn, to exercise the adapter's unexpected-exit path.
-{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}
+{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku","--settings","{\"useAutoModeDuringPlan\":false}"]}
 {"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
 {"capture":"init","path":"/request_id"}
 {"send":{"type":"system","subtype":"hook_started","hook_id":"a2ab188a-9d27-4fce-b989-d69b1fe877e3","hook_name":"SessionStart:startup","hook_event":"SessionStart","uuid":"d33c4328-c92b-4463-bbf2-9baff10dff45","session_id":"a8b19be3-3df1-4ce8-8371-d551a1ec21dd"}}

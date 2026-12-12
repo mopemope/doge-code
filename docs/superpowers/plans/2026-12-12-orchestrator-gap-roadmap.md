@@ -124,11 +124,11 @@ dgc 側の状況は次のとおり。
     - `false` を指定すると `can_use_tool` が来る。
     - 結果が違えば、方式を決め直す。
   - 結果を fixtures README と PROGRESS「検証記録」に書き、検証済みバージョンを更新する。
-- [ ] **Task 2: 失敗するテストを書く**
+- [x] **Task 2: 失敗するテストを書く**
   - `claude_launch_disables_auto_mode_during_plan`: 方式 A の場合、起動引数に `--settings` と `{"useAutoModeDuringPlan":false}` が含まれることを確かめる。
-  - `claude_records_permission_mode_change`: `system/status` の `permissionMode` が自動承認系（`acceptEdits`、`auto`、`bypassPermissions`）に変わったら、エージェントの記録と人間向けの出力に表示されることを確かめる。
+  - `claude_records_permission_mode_change` は plan への遷移の記録と Bash の権限要求・拒否応答を確かめる。`claude_flags_auto_approve_mode_change` は `acceptEdits` への遷移が警告になることを確かめる。
   - 実行: `bash scripts/verify.sh test claude_launch_disables_auto_mode_during_plan`。期待: FAIL。
-- [ ] **Task 3: 実装する**
+- [x] **Task 3: 実装する**
   - 起動引数を組み立てる箇所（`claude.rs:245` 付近）に `--settings` を加える。`--mcp-config` と同じく、ユーザーの既存設定は残す。
   - `permissionMode` の変化をイベントにする。自動承認系への変化は、`auto_approve` と同じ表示（`warning:`、`[auto]`）にする。
   - README の「Security properties and limits」と、plan の説明を更新する。

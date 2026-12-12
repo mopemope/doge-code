@@ -113,6 +113,7 @@ const MODES: [&str; 6] = [
 ];
 /// Modes that let Claude act without asking.
 const AUTO_APPROVE_MODES: [&str; 3] = ["bypassPermissions", "auto", "acceptEdits"];
+const PLAN_MODE_SETTINGS: &str = r#"{"useAutoModeDuringPlan":false}"#;
 
 pub(super) fn validate_mode(mode: Option<&str>) -> Result<bool, String> {
     match mode {
@@ -265,6 +266,7 @@ impl ClaudeAdapter {
             });
             args.extend(["--mcp-config".to_owned(), config.to_string()]);
         }
+        args.extend(["--settings".to_owned(), PLAN_MODE_SETTINGS.to_owned()]);
         Ok(args)
     }
 }
@@ -343,6 +345,7 @@ struct State {
     /// User messages awaiting a result, in wire order. All have a UUID.
     prompts: VecDeque<InFlightPrompt>,
     rate_limit_emitted: bool,
+    permission_mode: Option<&'static str>,
     /// Reader backlog after the events already in the channel.
     pending: VecDeque<BufferedEvent>,
     /// `result`s still to arrive for interrupted turns; they are dropped.
@@ -359,6 +362,23 @@ struct State {
 }
 
 impl State {
+    fn update_permission_mode(&mut self, mode: &Value, init: bool) -> Option<ProviderEvent> {
+        let reported = mode.as_str()?;
+        // Claude reports "default" on the wire but doesn't take it as a flag.
+        let mode = MODES
+            .into_iter()
+            .chain(["default"])
+            .find(|mode| *mode == reported)?;
+        let previous = self.permission_mode.replace(mode);
+        if previous == Some(mode) || (init && previous.is_none()) {
+            return None;
+        }
+        Some(ProviderEvent::Event(EventKind::PermissionModeChanged {
+            mode: mode.to_owned(),
+            auto_approve: AUTO_APPROVE_MODES.contains(&mode),
+        }))
+    }
+
     fn rate_limited(&mut self, reason: &str, resets_at: Option<i64>) -> Option<ProviderEvent> {
         if self.rate_limit_emitted {
             return None;
@@ -416,7 +436,9 @@ impl State {
                 .is_some_and(|wait| wait.prior_results == 0 && now < wait.deadline);
         let control_wait = !self.controls.is_empty();
         for event in events {
-            let content = matches!(event, ProviderEvent::Event(_));
+            // A provider's mode still applies after an interrupt.
+            let content = matches!(&event, ProviderEvent::Event(kind)
+                if !matches!(kind, EventKind::PermissionModeChanged { .. }));
             if self.pending.len() >= CONTROL_WAIT_BACKLOG_LIMIT && !(drop_content && content) {
                 if control_wait {
                     return true;
@@ -1010,7 +1032,7 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
         "system" => match message["subtype"].as_str() {
             Some("init") => {
                 turn_started(&mut state);
-                match message["session_id"].as_str() {
+                let mut events = match message["session_id"].as_str() {
                     Some(id) => vec![ProviderEvent::SessionStarted {
                         session_id: id.to_owned(),
                     }],
@@ -1018,10 +1040,16 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
                         debug!("claude system/init without session_id");
                         Vec::new()
                     }
-                }
+                };
+                events.extend(state.update_permission_mode(&message["permissionMode"], true));
+                events
             }
-            subtype => {
-                debug!(subtype, "ignoring claude system message");
+            Some("status") => state
+                .update_permission_mode(&message["permissionMode"], false)
+                .into_iter()
+                .collect(),
+            _ => {
+                debug!("ignoring claude system message");
                 Vec::new()
             }
         },

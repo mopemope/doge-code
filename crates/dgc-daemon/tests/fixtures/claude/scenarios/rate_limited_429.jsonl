@@ -1,6 +1,6 @@
 // Synthetic; derived from a710dac:crates/dgc-daemon/tests/fixtures/claude/error.jsonl and a710dac:crates/dgc-daemon/tests/fixtures/claude/simple_turn.jsonl (Claude Code 2.1.332).
 // Turn 1 reports HTTP 429 in the result only. Turn 2 reports it in the assistant error row only.
-{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku"]}
+{"expect_args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--permission-prompt-tool","stdio","--model","haiku","--settings","{\"useAutoModeDuringPlan\":false}"]}
 {"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
 {"capture":"init","path":"/request_id"}
 {"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{}}}}

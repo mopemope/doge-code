@@ -1,5 +1,5 @@
 // Synthetic, modeled on the missing-session startup failure from Claude Code 2.1.334.
-{"expect_args":["--model","haiku","--resume","4fb8c693-c0ce-4b19-b4d7-6af541c81886"]}
+{"expect_args":["--model","haiku","--resume","4fb8c693-c0ce-4b19-b4d7-6af541c81886","--settings","{\"useAutoModeDuringPlan\":false}"]}
 {"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
 {"send":{"type":"result","subtype":"error_during_execution","is_error":true,"startup_failure_reason":"resume_target_not_found","errors":["No conversation found with session ID: 4fb8c693-c0ce-4b19-b4d7-6af541c81886"]}}
 {"stderr":"No conversation found with session ID: 4fb8c693-c0ce-4b19-b4d7-6af541c81886"}
