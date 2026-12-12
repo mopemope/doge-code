@@ -36,10 +36,11 @@
      - dgc は `plan` を自動承認モードとして扱っていない（`provider/claude.rs:113`）。そのため `warning:` も `[auto]` も出ない。
      - MCP の「子の自動承認は親が自動承認のときだけ」という規則（`agent.rs:821`）も素通りする。
      - README のプロファイル例 `[profiles.review]`（plan + haiku + mcp）がこの構成に当たる。
+     - 2026-12-12 の実機記録（Claude Code 2.1.346）では、`EnterPlanMode` は問い合わせなしで受理された。default で起動したエージェントも自分で plan に入り、分類器の承認でコマンドを実行できる。つまり、dgc が監督するすべての Claude エージェントが対象になる。
    - **異常終了後の生存プロセス:** デーモンが異常終了（SIGKILL など）した後、生き残った監督下のプロセスが CLI 経由で新しいデーモンを自動起動できる。その接続はユーザー扱いになる。実測では、同じ呼び出しが FORBIDDEN（-32011）から成功に変わった。新しいデーモンは、このプロセスの環境変数と cwd を引き継ぐ。
 2. **権限中継の正しさ**
-   - `AskUserQuestion` を許可すると、元の入力がそのまま返る（`claude.rs:196-201,789-791`）。ユーザーが選んでいない回答でエージェントが進む可能性がある。
-   - `ExitPlanMode` の計画本文は 4 KiB で切られるため、読み切れない計画を承認できる。
+   - `AskUserQuestion` を許可すると、元の入力がそのまま返る（`claude.rs:196-201,789-791`）。実機では「回答なし」として扱われたが、ユーザーは回答したつもりになり、回答を渡す手段がない。
+   - `ExitPlanMode` の承認要求には計画本文が含まれない（2.1.346 の input は `{}`）。dgc の表示は 4 KiB で切られるため、読み切れない計画を承認できる。
    - Codex のネットワーク承認は、コマンドの承認として表示される。
 3. **長期運用**
    - レコードが減らず、`agent.list` が 1 MiB を超えると `ls`・TUI・MCP が恒久的に失敗する。TUI が使えないと権限中継も止まる。実測ではエージェント 2,012 件で超過した。hourly スケジュール 1 本なら約 83 日、長い 1 行プロンプトのスケジュールなら 16 回の実行で超える。
@@ -85,12 +86,12 @@
 
 dgc 側の状況は次のとおり。
 
-- 手動セッションでも、`EnterPlanMode` を 1 回許可すると同じ状態になる。
-- dgc は `system/init` の `permissionMode` を読んでいない（`claude.rs:1010-1026`）。
+- `EnterPlanMode` は `can_use_tool` を経由せずに受理される（2.1.346 で記録）。default で起動したセッションも同じ状態に入れる。
+- dgc は `system/init` の `permissionMode` と、遷移を知らせる `system/status` を読んでいない（`claude.rs:1010-1026`）。
 
 **方式（要決定）**
 
-- **A（推奨）:** Claude の起動引数に常に `--settings '{"useAutoModeDuringPlan":false}'` を加える。
+- **A（推奨。2026-12-12 にユーザーが選択）:** Claude の起動引数に常に `--settings '{"useAutoModeDuringPlan":false}'` を加える。
   - 明示した plan と、`EnterPlanMode` による途中の遷移の両方で、コマンドが中継に戻る。
   - plan の「読み取り中心のレビュー」という用途は保たれる。
   - ユーザーの設定ファイルは変更しない。
@@ -98,18 +99,19 @@ dgc 側の状況は次のとおり。
   - `warning:`、`[auto]` の表示と子の規則はそのまま効く。
   - ただし `EnterPlanMode` による途中の遷移は防げない。plan を手動承認で使う手段もなくなる。
 
-どちらの方式でも、`system/init` と `system/status` の `permissionMode` を追跡し、自動承認系への遷移を表示する。`ExitPlanMode` を許可した後のモードは記録がない（たとえば `acceptEdits` に変わるかどうか）。変わる場合は WP3 で扱う。
+どちらの方式でも、`system/init` と `system/status` の `permissionMode` を追跡し、自動承認系への遷移を表示する。plan で起動して `ExitPlanMode` を許可した後は `default` に戻った（2.1.346 で記録）。
 
 **Files:**
 - Modify: `crates/dgc-daemon/src/provider/claude.rs`（起動引数、`permissionMode` の追跡）
 - Modify: `crates/dgc-daemon/src/provider/resolve.rs`、`README.md`（検証済みバージョン、plan の説明、プロファイル例の注記）
-- Create: `crates/dgc-daemon/tests/fixtures/claude/plan_mode_command.jsonl`（実機で記録）
+- Create（Task 1 で記録済み）: `crates/dgc-daemon/tests/fixtures/claude/{plan_mode_classifier,plan_mode_relayed,enter_plan_mode_classifier,enter_plan_mode_relayed,exit_plan_mode_allow}.jsonl`
+- Create: 上の記録から作る `claude/scenarios/*.jsonl`（偽プロバイダ用）
 - Test: Claude アダプタの既存テストファイル（着手時に名前を確認）
 
 **Interfaces:**
 - Produces: モードの変化を表す記録。既存の `NormalizedEvent` に収まるかを Task 2 で決める。新しい型にする場合は `PROTOCOL_VERSION` を上げる。
 
-- [ ] **Task 1: 現行 CLI で wire を記録し直す**
+- [x] **Task 1: 現行 CLI で wire を記録し直す**（2026-12-12 完了。結果は fixtures README「Plan モードと分類器（2.1.346）」。期待どおり、設定なしでは分類器が承認し、`false` では `can_use_tool` が来た。既存シナリオの確認は Task 4 の実機確認で行う）
   - 条件: 使い捨てのリポジトリ（一時ディレクトリ）、最安のモデル（Claude は haiku、Codex は gpt-6-luna の low）、自動承認なし。
   - 記録する対象:
     1. Claude の `--permission-mode plan` で、読み取り専用ではないシェルコマンドを求めたとき。設定なしと `useAutoModeDuringPlan:false` の両方。
@@ -136,7 +138,7 @@ dgc 側の状況は次のとおり。
   - コミット: `fix(provider): relay Claude plan-mode commands instead of the auto-mode classifier`
 
 **受け入れ条件**
-- plan モードで、読み取り専用ではないシェルコマンドが dgc の権限要求になる（実機）。明示した plan と、`EnterPlanMode` による遷移の両方で確認する。
+- plan モードで、読み取り専用ではないシェルコマンドが dgc の権限要求になる（実機）。明示した plan と、default から `EnterPlanMode` で入った plan の両方で確認する。
 - 自動承認系へのモードの遷移が表示される。
 
 ---
@@ -174,10 +176,10 @@ dgc 側の状況は次のとおり。
 **問題**
 - **AskUserQuestion**
   - ダイアログには入力の JSON がそのまま表示される。
-  - 許可すると、元の入力がそのまま `updatedInput` として返る（`claude.rs:196-201`）。
+  - 許可すると、元の入力がそのまま `updatedInput` として返る（`claude.rs:196-201`）。2.1.346 の記録では、このときエージェントには「The user did not answer the questions.」が返った（回答の捏造にはならないが、ユーザーは回答したつもりになる）。
   - 公式ドキュメントでは、許可時の `updatedInput` は `{questions, answers}` で、`answers` は「質問文 → 選んだラベル」の対応。dgc の応答パラメータは `id` と `decision` だけで（`methods.rs:319-322`、`model.rs:84-89`）、回答を運べない。
 - **ExitPlanMode**
-  - 計画の本文は 4 KiB で切られる（`model.rs:238`、`event.rs:70-73`）。
+  - 計画の本文は 4 KiB で切られる（`model.rs:238`、`event.rs:70-73`）。さらに 2.1.346 の記録では `ExitPlanMode` の input は `{}` で、計画本文を含まない（本文は直前の assistant 出力か `~/.claude/plans/` のファイルにある）。
   - 却下に理由を付けられない。拒否の文言は固定（`claude.rs:203-208`）。
 
 **段階**
@@ -188,7 +190,7 @@ dgc 側の状況は次のとおり。
    - **プロトコル:** `PermissionKind::Question` を追加する。`PermissionRespondParams` に `answers`（質問文 → ラベルまたは自由入力）と任意の `message` を加え、プロトコルの版を上げる。
    - **CLI:** `dgc permit answer ID --choice ...` を追加する。
    - **TUI:** 質問ごとに選択肢と「その他」の自由入力欄を出す。
-   - **ExitPlanMode:** `raw.plan` を上限付き（例: 64 KiB）で全文表示し、`seen_end` を全文に対して適用する。拒否には `message` を付けられるようにする。
+   - **ExitPlanMode:** input に計画本文がないため、何を計画として表示するか（直前の assistant 出力か、`tool_use_result.filePath` のファイルか）を実機記録で決める。表示する本文は上限付き（例: 64 KiB）で全文にし、`seen_end` を全文に対して適用する。拒否には `message` を付けられるようにする。
 
 **受け入れ条件**
 - 回答を選ばずに `AskUserQuestion` を許可できない。
