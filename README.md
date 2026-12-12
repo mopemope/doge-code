@@ -384,6 +384,7 @@ still returns that event. `--follow` keeps streaming until Ctrl-C or the daemon 
 `tool result: SUMMARY` / `tool error: SUMMARY`,
 `permission requested PERM_ID (KIND): SUMMARY`,
 `permission resolved PERM_ID: allow|allow_for_session|deny|cancelled`,
+`permission mode changed to MODE`, `warning: [auto] permission mode changed to MODE (...)`,
 `turn started`, `turn completed`, `rate limited: DETAIL`, `error: MESSAGE`,
 `state: STATE`, `queued message discarded: TEXT`. Continuation lines of
 multi-line text are indented by four spaces. A prompt or reply longer than
@@ -392,6 +393,12 @@ multi-line text are indented by four spaces. A prompt or reply longer than
 daemon-supplied text (agent output, summaries, errors) escaped (`\r`, `\t`,
 `\x1b`, `\u{202e}`; newlines are kept only where text may span lines), so a
 terminal escape cannot hide or rewrite what is displayed.
+
+When Claude first reports a mode during initialization, dgc records it if it
+differs from the requested mode, allows auto-approval, or comes from a resumed process.
+For this comparison, an omitted mode and `manual` both mean `default`.
+Later notices record changes. An unrecognized mode is shown as `unknown`
+with the auto-approval warning.
 
 ### Handoff between providers
 
@@ -822,8 +829,8 @@ Root agents have depth 0.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc. Permission-mode change events
-  require socket protocol 5 on both the client and daemon.
+- Restart the daemon after upgrading dgc to socket protocol 5. Every command
+  that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment
   (including any API keys in it). Prompts and agent output are stored as-is in

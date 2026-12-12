@@ -70,7 +70,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 | `claude/permission_without_stdio_tool.jsonl` | 参考: `--permission-prompt-tool stdio` を**付けず**に permission_deny と同じ依頼 |
 
 2026-12-12 に Claude Code 2.1.346（`claude-haiku-5-5`）で次を追加で記録した（WP1、[実装計画](../../../../docs/superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)）。
-起動引数は上と同じで、表の「追加引数」だけを足した。プロンプトは「Bash で `python3 -c 'print(6*7)'` を実行し、拒否されたら denied と返す」（質問系は表のとおり）。
+起動引数は上と同じで、表の「追加引数」だけを足した。プロンプトは表に記載がなければ「Bash で `python3 -c 'print(6*7)'` を実行し、拒否されたら denied と返す」。
 Bash への `can_use_tool` は deny で応答した。
 
 | ファイル | 追加引数 | 内容 |
@@ -82,9 +82,16 @@ Bash への `can_use_tool` は deny で応答した。
 | `claude/exit_plan_mode_allow.jsonl` | `--permission-mode plan --settings '{"useAutoModeDuringPlan":false}'` | 「1 行の計画を書いて ExitPlanMode を呼ぶ」。`ExitPlanMode` の `can_use_tool` の input は `{}`（計画本文を含まない）。allow 後に `system/status` の `permissionMode` が `default` になった |
 | `claude/ask_user_question_unanswered.jsonl` | なし | 「AskUserQuestion で red/blue を尋ねる」。input をそのまま allow すると tool_result は「The user did not answer the questions.」で、`tool_use_result.answers` は `{}` |
 | `claude/ask_user_question_answered.jsonl` | なし | 同じ依頼に `updatedInput: {questions, answers: {"Which color do you prefer?": "blue"}}` で allow。モデルは blue と回答 |
+| `claude/project_default_accept_edits.jsonl` | なし | リポジトリの `.claude/settings.json` は `{"permissions":{"defaultMode":"acceptEdits"}}`。「Reply with the single word ok」に対し、`initialize` 応答の `current_permission_mode` と `system/init` の `permissionMode` はどちらも `acceptEdits`。 |
 
-使い捨てリポジトリの `.claude/settings.json` に `{"useAutoModeDuringPlan": true}` を置いても、`--settings` の `false` が優先され
-Bash の `can_use_tool` が来た（記録はコミットしていない。`plan_mode_relayed` と同形）。
+2026-12-12 に Claude Code 2.1.346 の haiku を plan で起動し、使い捨てリポジトリの
+`.claude/settings.local.json` で再確認した。`{"useAutoModeDuringPlan":false}` を置いて
+`--settings` を省略すると Bash の `can_use_tool` が来た。ファイルを
+`{"useAutoModeDuringPlan":true}` に変更して `--settings '{"useAutoModeDuringPlan":false}'` を
+付けても Bash の `can_use_tool` が来た。2 回の記録は fixture に含めていない。
+公式資料では `useAutoModeDuringPlan` の対象をユーザー・ローカル・管理設定とし、
+有効な設定元のいずれか、または `--settings` の `false` で分類器の審査が止まる。
+[Claude Code の設定リファレンス](https://code.claude.com/docs/en/settings-reference#useautomodeduringplan)
 
 ### Codex
 

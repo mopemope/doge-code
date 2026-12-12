@@ -1,0 +1,10 @@
+// Derived from ../project_default_accept_edits.jsonl (Claude Code 2.1.346).
+// The recorded project's .claude/settings.json chooses acceptEdits.
+{"expect_args":["--settings","{\"useAutoModeDuringPlan\":false}"]}
+{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{"current_permission_mode":"acceptEdits"}}}}
+{"expect":{"type":"user","message":{"content":[{"type":"text","text":"Reply with the single word ok"}]}}}
+{"send":{"type":"system","subtype":"init","session_id":"658b3bee-b098-4575-b716-1577a9a9941c","permissionMode":"acceptEdits"}}
+{"send":{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"result":"ok"}}

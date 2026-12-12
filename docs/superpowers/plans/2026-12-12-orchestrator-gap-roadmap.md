@@ -117,7 +117,7 @@ dgc 側の状況は次のとおり。
     1. Claude の `--permission-mode plan` で、読み取り専用ではないシェルコマンドを求めたとき。設定なしと `useAutoModeDuringPlan:false` の両方。
     2. `EnterPlanMode` と `ExitPlanMode` の `can_use_tool`、それぞれ許可した後の `permissionMode`。
     3. `AskUserQuestion` の `can_use_tool`。
-    4. 使い捨てリポジトリの `.claude/settings.json` に `"useAutoModeDuringPlan": true` を置いた状態で、dgc の `false` が優先されるか。ユーザーの設定ファイルには触れない。
+    4. 2026-12-12 に Claude Code 2.1.346 の haiku を plan で起動し、使い捨てリポジトリの `.claude/settings.local.json` で再確認した。`{"useAutoModeDuringPlan":false}` とフラグなしで Bash の `can_use_tool` が届いた。ローカル設定を `true` にし、`--settings '{"useAutoModeDuringPlan":false}'` を付けた場合も届いた。2 回の記録は fixture に含めていない。公式資料では、ユーザー・ローカル・管理設定の有効な設定元のいずれか、または `--settings` の `false` で分類器の審査が止まる。[Claude Code の設定リファレンス](https://code.claude.com/docs/en/settings-reference#useautomodeduringplan)
   - 既存のシナリオが新しい版でも通るかを、fixtures README の再記録手順で確認する。対象は simple_turn、permission_allow/deny、interrupt、resume。
   - 期待:
     - 設定なしの plan では、権限要求が来ないままコマンドが実行または拒否される。
@@ -140,6 +140,10 @@ dgc 側の状況は次のとおり。
 **受け入れ条件**
 - plan モードで、読み取り専用ではないシェルコマンドが dgc の権限要求になる（実機）。明示した plan と、default から `EnterPlanMode` で入った plan の両方で確認する。
 - 自動承認系へのモードの遷移が表示される。
+
+### 残る決定
+
+`--mode` が省略された Claude 起動に明示的な `--permission-mode` を渡すかは、ユーザーの判断待ち。現在はリポジトリの `.claude/settings.json` の `permissions.defaultMode: acceptEdits` が適用されうる。dgc の警告は実際のモードを表示する。
 
 ---
 

@@ -535,15 +535,99 @@ fn send_queue_then_drain() {
     assert_eq!(json(&sent), serde_json::json!({"outcome": "sent"}));
 }
 
-#[test]
-fn claude_flags_auto_approve_mode_change() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../dgc-daemon/tests/fixtures/claude/scenarios/synthetic_permission_mode_change.jsonl",
-    );
-    let a = AgentEnv::with_claude_fixture(&fixture, None);
+fn claude_mode_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dgc-daemon/tests/fixtures/claude/scenarios")
+        .join(format!("{name}.jsonl"))
+}
+
+fn claude_mode_workspace(name: &str) -> (AgentEnv, PathBuf) {
+    let a = AgentEnv::with_claude_fixture(&claude_mode_fixture(name), None);
     let empty_path = a.env.dir.path().join("empty-path");
     fs::create_dir(&empty_path).expect("mkdir empty provider search path");
-    let a = a.with_workspace(Some(&empty_path));
+    (a.with_workspace(Some(&empty_path)), empty_path)
+}
+
+fn recorded_permission_mode_changes(a: &AgentEnv, id: &str) -> Vec<Value> {
+    a.logs_json(&[id])
+        .into_iter()
+        .map(|mut event| event["kind"].take())
+        .filter(|kind| kind["type"] == "permission_mode_changed")
+        .collect()
+}
+
+#[test]
+fn claude_warns_about_initial_project_permission_mode() {
+    let (a, _) = claude_mode_workspace("project_default_accept_edits");
+    for mode in [&[][..], &["--mode", "acceptEdits"][..]] {
+        let args = [mode, &["--follow", "Reply with the single word ok"]].concat();
+        let followed = a.run_agent("claude", &args);
+        assert_success(&followed);
+        let id = created_id(&followed);
+        let logs = a.run(&["logs", &id]);
+        assert_success(&logs);
+        for output in [&followed, &logs] {
+            let human = stdout(output);
+            assert!(
+                human.contains("warning: [auto] permission mode changed to acceptEdits"),
+                "{human}"
+            );
+            assert!(human.contains("assistant: ok"), "{human}");
+        }
+        assert_eq!(
+            recorded_permission_mode_changes(&a, &id),
+            [serde_json::json!({
+                "type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true,
+            })]
+        );
+    }
+}
+
+#[test]
+fn claude_records_initial_plan_mode_after_resume() {
+    let (a, empty_path) = claude_mode_workspace("synthetic_permission_mode_before_resume");
+    let followed = a.run_agent("claude", &["--mode", "plan", "--follow", "First turn"]);
+    assert_success(&followed);
+    let id = created_id(&followed);
+    let default = serde_json::json!({
+        "type": "permission_mode_changed", "mode": "default", "auto_approve": false,
+    });
+    assert_eq!(
+        recorded_permission_mode_changes(&a, &id),
+        std::slice::from_ref(&default)
+    );
+
+    assert_success(&a.run(&["daemon", "stop"]));
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &claude_mode_fixture("synthetic_permission_mode_resume"),
+    );
+    let resumed = a
+        .env
+        .command(&["resume", &id])
+        .env("PATH", empty_path)
+        .output()
+        .expect("resume agent");
+    assert_success(&resumed);
+    a.wait_state(&id, "idle");
+    assert_success(&a.run(&["send", &id, "Second turn"]));
+    a.wait_state(&id, "idle");
+    assert_eq!(
+        recorded_permission_mode_changes(&a, &id),
+        [
+            default,
+            serde_json::json!({
+                "type": "permission_mode_changed", "mode": "plan", "auto_approve": false,
+            }),
+        ]
+    );
+}
+
+#[test]
+fn claude_flags_auto_approve_mode_change() {
+    let (a, _) = claude_mode_workspace("synthetic_permission_mode_change");
     let followed = a.run_agent("claude", &["--follow", "Check permission mode"]);
     assert_success(&followed);
     let id = created_id(&followed);
@@ -553,11 +637,12 @@ fn claude_flags_auto_approve_mode_change() {
         let human = stdout(output);
         let warnings: Vec<_> = human
             .lines()
-            .filter(|line| line.contains("warning:"))
+            .filter_map(|line| line.split_once("warning: [auto] permission mode changed to "))
+            .map(|(_, mode)| mode.split_whitespace().next().expect("warned mode"))
             .collect();
-        assert_eq!(warnings.len(), 1, "{human}");
-        assert!(
-            warnings[0].contains("[auto] permission mode changed to acceptEdits"),
+        assert_eq!(
+            warnings,
+            ["acceptEdits", "unknown", "acceptEdits"],
             "{human}"
         );
         assert_eq!(
@@ -567,17 +652,13 @@ fn claude_flags_auto_approve_mode_change() {
         );
         assert!(human.contains("assistant: done"), "{human}");
     }
-    let events = a.logs_json(&[&id]);
-    let changes: Vec<_> = events
-        .iter()
-        .map(|event| &event["kind"])
-        .filter(|kind| kind["type"] == "permission_mode_changed")
-        .collect();
     assert_eq!(
-        changes,
+        recorded_permission_mode_changes(&a, &id),
         [
-            &serde_json::json!({"type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true}),
-            &serde_json::json!({"type": "permission_mode_changed", "mode": "default", "auto_approve": false}),
+            serde_json::json!({"type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true}),
+            serde_json::json!({"type": "permission_mode_changed", "mode": "unknown", "auto_approve": true}),
+            serde_json::json!({"type": "permission_mode_changed", "mode": "acceptEdits", "auto_approve": true}),
+            serde_json::json!({"type": "permission_mode_changed", "mode": "default", "auto_approve": false}),
         ]
     );
 }

@@ -296,7 +296,14 @@ impl ProviderAdapter for ClaudeAdapter {
             debug!(agent_id = %spec.agent_id, "claude process started");
             // From here the session owns the process: an early return or a
             // cancelled future kills it.
-            let mut session = ClaudeSession::new(process, io);
+            let initial_mode = InitialPermissionMode {
+                requested: match spec.mode {
+                    Some(mode) if mode != "manual" => mode,
+                    _ => "default".to_owned(),
+                },
+                resumed: spec.resume_session_id.is_some(),
+            };
+            let mut session = ClaudeSession::new(process, io, initial_mode);
             if let Err(err) = session.initialize().await {
                 return Err(session.startup_failure(err).await);
             }
@@ -337,6 +344,11 @@ struct InFlightPrompt {
     skip_unstarted: bool,
 }
 
+struct InitialPermissionMode {
+    requested: String,
+    resumed: bool,
+}
+
 #[derive(Default)]
 struct State {
     /// dgc's control requests awaiting a response.
@@ -346,6 +358,7 @@ struct State {
     /// User messages awaiting a result, in wire order. All have a UUID.
     prompts: VecDeque<InFlightPrompt>,
     rate_limit_emitted: bool,
+    initial_mode: Option<InitialPermissionMode>,
     permission_mode: Option<&'static str>,
     /// Reader backlog after the events already in the channel.
     pending: VecDeque<BufferedEvent>,
@@ -369,15 +382,24 @@ impl State {
         let mode = MODES
             .into_iter()
             .chain(["default"])
-            .find(|mode| *mode == reported)?;
+            .find(|mode| *mode == reported)
+            .unwrap_or("unknown");
+        let auto_approve = mode == "unknown" || AUTO_APPROVE_MODES.contains(&mode);
         let previous = self.permission_mode.replace(mode);
-        if previous == Some(mode) || (init && previous.is_none()) {
-            return None;
-        }
-        Some(ProviderEvent::Event(EventKind::PermissionModeChanged {
-            mode: mode.to_owned(),
-            auto_approve: AUTO_APPROVE_MODES.contains(&mode),
-        }))
+        let initial = if init { self.initial_mode.take() } else { None };
+        let report = match initial {
+            Some(initial) => {
+                let actual = if mode == "manual" { "default" } else { mode };
+                initial.resumed || auto_approve || actual != initial.requested
+            }
+            None => previous != Some(mode),
+        };
+        report.then(|| {
+            ProviderEvent::Event(EventKind::PermissionModeChanged {
+                mode: mode.to_owned(),
+                auto_approve,
+            })
+        })
     }
 
     fn rate_limited(&mut self, reason: &str, resets_at: Option<i64>) -> Option<ProviderEvent> {
@@ -556,7 +578,7 @@ struct ClaudeSession {
 }
 
 impl ClaudeSession {
-    fn new(process: ChildProcess, io: ChildIo) -> Self {
+    fn new(process: ChildProcess, io: ChildIo, initial_mode: InitialPermissionMode) -> Self {
         let ChildIo {
             stdin,
             lines,
@@ -564,7 +586,10 @@ impl ClaudeSession {
         } = io;
         let shared = Arc::new(Shared {
             stdin: Mutex::new(Some(stdin)),
-            state: StdMutex::new(State::default()),
+            state: StdMutex::new(State {
+                initial_mode: Some(initial_mode),
+                ..State::default()
+            }),
             control_changed: Notify::new(),
             settlement_changed: Notify::new(),
         });
@@ -1049,8 +1074,8 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
                 .update_permission_mode(&message["permissionMode"], false)
                 .into_iter()
                 .collect(),
-            _ => {
-                debug!("ignoring claude system message");
+            subtype => {
+                debug!(subtype, "ignoring claude system message");
                 Vec::new()
             }
         },

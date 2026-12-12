@@ -230,6 +230,13 @@ fn text(text: &str) -> ProviderEvent {
     })
 }
 
+fn permission_mode_changed(mode: &str) -> ProviderEvent {
+    ProviderEvent::Event(EventKind::PermissionModeChanged {
+        mode: mode.to_owned(),
+        auto_approve: false,
+    })
+}
+
 fn usage_output_tokens(event: &ProviderEvent) -> u64 {
     match event {
         ProviderEvent::TurnCompleted { usage: Some(usage) } => usage["output_tokens"]
@@ -1138,11 +1145,49 @@ async fn claude_resume_passes_session_id() {
         .expect("send_user");
     let events = turn_events(&mut session).await;
     assert_no_rate_limited(&events);
-    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events.len(), 4, "{events:?}");
     assert_eq!(events[0], session_started(RESUME_SESSION));
-    assert_eq!(events[1], text("BLUEFISH"));
-    assert!(matches!(events[2], ProviderEvent::TurnCompleted { .. }));
+    assert_eq!(events[1], permission_mode_changed("default"));
+    assert_eq!(events[2], text("BLUEFISH"));
+    assert!(matches!(events[3], ProviderEvent::TurnCompleted { .. }));
     shutdown_quietly(session).await;
+}
+
+#[tokio::test]
+async fn claude_records_mode_from_second_turn_init() {
+    let dir = tempdir().expect("tempdir");
+    let adapter = fake_adapter("synthetic_permission_mode_second_init");
+    for mode in [None, Some("manual"), Some("plan")] {
+        let mut session = start(
+            &adapter,
+            AgentSpec {
+                mode: mode.map(str::to_owned),
+                ..spec(&dir, None, None)
+            },
+        )
+        .await;
+        session.send_user("first").await.expect("send first");
+        let first = turn_events(&mut session).await;
+        session.send_user("second").await.expect("send second");
+        let second = turn_events(&mut session).await;
+        shutdown_quietly(session).await;
+
+        let mut expected_first = vec![session_started("session")];
+        if mode == Some("plan") {
+            expected_first.push(permission_mode_changed("default"));
+        }
+        expected_first.push(ProviderEvent::TurnCompleted { usage: None });
+        assert_eq!(first, expected_first, "launch mode: {mode:?}");
+        assert_eq!(
+            second,
+            [
+                session_started("session"),
+                permission_mode_changed("plan"),
+                ProviderEvent::TurnCompleted { usage: None },
+            ],
+            "launch mode: {mode:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1467,6 +1512,7 @@ fn content_history(h: &Harness, id: &AgentId) -> Vec<String> {
             EventKind::ToolCall { name, .. } => Some(name),
             EventKind::ToolResult { summary, .. } => Some(summary),
             EventKind::Error { message } => Some(message),
+            EventKind::PermissionModeChanged { mode, .. } => Some(format!("mode {mode}")),
             EventKind::StateChanged {
                 state: AgentState::Idle,
             } => Some("idle".to_owned()),
@@ -1705,6 +1751,32 @@ async fn claude_interrupt_content_order_drops_late_text_without_result() {
             "turn started",
             "next text",
             "idle"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn claude_interrupt_keeps_late_permission_mode_change() {
+    let dir = tempdir().expect("tempdir");
+    // The interrupted turn never sends a result. The replacement prompt
+    // reaches the fake only after the actor's interrupt has returned.
+    let late = format!(
+        "{}\n{}",
+        text_step("too late"),
+        r#"{"send":{"type":"system","subtype":"status","permissionMode":"plan"}}"#
+    );
+    let path = interrupt_order_scenario(&dir, "", "", &late);
+    assert_eq!(
+        interrupt_history(&path, None).await,
+        [
+            "user first",
+            "turn started",
+            "idle",
+            "user next",
+            "turn started",
+            "mode plan",
+            "next text",
+            "idle",
         ]
     );
 }
