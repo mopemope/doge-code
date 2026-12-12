@@ -384,7 +384,7 @@ still returns that event. `--follow` keeps streaming until Ctrl-C or the daemon 
 `tool result: SUMMARY` / `tool error: SUMMARY`,
 `permission requested PERM_ID (KIND): SUMMARY`,
 `permission resolved PERM_ID: allow|allow_for_session|deny|cancelled`,
-`permission mode changed to MODE`, `warning: [auto] permission mode changed to MODE (...)`,
+`permission mode: MODE`, `warning: [auto] permission mode: MODE (...)`,
 `turn started`, `turn completed`, `rate limited: DETAIL`, `error: MESSAGE`,
 `state: STATE`, `queued message discarded: TEXT`. Continuation lines of
 multi-line text are indented by four spaces. A prompt or reply longer than
@@ -397,8 +397,8 @@ terminal escape cannot hide or rewrite what is displayed.
 When Claude first reports a mode during initialization, dgc records it if it
 differs from the requested mode, allows auto-approval, or comes from a resumed process.
 For this comparison, an omitted mode and `manual` both mean `default`.
-Later notices record changes. An unrecognized mode is shown as `unknown`
-with the auto-approval warning.
+Later notices record changes. An unrecognized mode name is shown as `unknown`
+with the auto-approval warning; a notice whose mode is not a string is ignored.
 
 ### Handoff between providers
 

@@ -569,7 +569,7 @@ fn claude_warns_about_initial_project_permission_mode() {
         for output in [&followed, &logs] {
             let human = stdout(output);
             assert!(
-                human.contains("warning: [auto] permission mode changed to acceptEdits"),
+                human.contains("warning: [auto] permission mode: acceptEdits"),
                 "{human}"
             );
             assert!(human.contains("assistant: ok"), "{human}");
@@ -637,7 +637,7 @@ fn claude_flags_auto_approve_mode_change() {
         let human = stdout(output);
         let warnings: Vec<_> = human
             .lines()
-            .filter_map(|line| line.split_once("warning: [auto] permission mode changed to "))
+            .filter_map(|line| line.split_once("warning: [auto] permission mode: "))
             .map(|(_, mode)| mode.split_whitespace().next().expect("warned mode"))
             .collect();
         assert_eq!(
@@ -646,7 +646,7 @@ fn claude_flags_auto_approve_mode_change() {
             "{human}"
         );
         assert_eq!(
-            human.matches("permission mode changed to default").count(),
+            human.matches("permission mode: default").count(),
             1,
             "{human}"
         );

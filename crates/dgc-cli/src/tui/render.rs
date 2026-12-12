@@ -1294,7 +1294,7 @@ mod tests {
         update(&mut f.state, AppEvent::AgentEvent(event));
         let text = screen(&draw(&f.state, 120, 30));
         assert!(
-            text.contains("[auto] permission mode changed to acceptEdits"),
+            text.contains("[auto] permission mode: acceptEdits"),
             "{text}"
         );
     }

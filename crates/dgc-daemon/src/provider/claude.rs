@@ -388,11 +388,12 @@ impl State {
         let previous = self.permission_mode.replace(mode);
         let initial = if init { self.initial_mode.take() } else { None };
         let report = match initial {
-            Some(initial) => {
+            // A notice before the first init already set the baseline.
+            Some(initial) if previous.is_none() => {
                 let actual = if mode == "manual" { "default" } else { mode };
                 initial.resumed || auto_approve || actual != initial.requested
             }
-            None => previous != Some(mode),
+            _ => previous != Some(mode),
         };
         report.then(|| {
             ProviderEvent::Event(EventKind::PermissionModeChanged {
@@ -1415,5 +1416,54 @@ mod tests {
             joined.push_str(text);
         }
         assert_eq!(joined, text);
+    }
+
+    fn reported_mode(event: Option<ProviderEvent>) -> Option<(String, bool)> {
+        match event {
+            Some(ProviderEvent::Event(EventKind::PermissionModeChanged { mode, auto_approve })) => {
+                Some((mode, auto_approve))
+            }
+            None => None,
+            Some(other) => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_status_before_the_first_init_sets_the_permission_mode_baseline() {
+        let initial = || InitialPermissionMode {
+            requested: "default".to_owned(),
+            resumed: true,
+        };
+        let mode = |value: &str| serde_json::json!(value);
+
+        // The same mode in the init after the status is not recorded twice,
+        // even for a resumed process.
+        let mut state = State {
+            initial_mode: Some(initial()),
+            ..State::default()
+        };
+        assert_eq!(
+            reported_mode(state.update_permission_mode(&mode("plan"), false)),
+            Some(("plan".to_owned(), false))
+        );
+        assert_eq!(
+            reported_mode(state.update_permission_mode(&mode("plan"), true)),
+            None
+        );
+
+        // An init that matches the requested mode still records the change
+        // away from an auto-approve status, so the history is not stale.
+        let mut state = State {
+            initial_mode: Some(initial()),
+            ..State::default()
+        };
+        assert_eq!(
+            reported_mode(state.update_permission_mode(&mode("acceptEdits"), false)),
+            Some(("acceptEdits".to_owned(), true))
+        );
+        assert_eq!(
+            reported_mode(state.update_permission_mode(&mode("default"), true)),
+            Some(("default".to_owned(), false))
+        );
     }
 }

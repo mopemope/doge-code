@@ -840,6 +840,7 @@
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
 
+- 2026-12-12 WP1 再レビューの nit 対応（Linux、Rust 1.99.0）。初回の `system/init` より前に `system/status` が来た場合は、それを基準にして同じモードを二重に記録しない（新規 `a_status_before_the_first_init_sets_the_permission_mode_baseline`。判定を戻すと失敗）。人間向けの表示を、変化しない初回記録にも合う `permission mode: MODE` に改め、文字列でないモードは無視すると README に明記した。`bash scripts/verify.sh rust` と `guidance` は成功。
 - 2026-12-12 WP1 独立レビューへの対応（Linux、Rust 1.99.0、偽 Claude、実 CLI を除いた `PATH`）。
   - `bash scripts/verify.sh test <名前>` で `claude_warns_about_initial_project_permission_mode`、`claude_records_initial_plan_mode_after_resume`、`claude_flags_auto_approve_mode_change`、`claude_records_mode_from_second_turn_init` は修正前に各 1 件失敗し、修正後に各 1 件成功。第 2 ターンの `init` の処理と中断後のモード通知の保持を個別に外すと、対応するテストが各 1 件失敗した。保持を戻した `claude_interrupt_keeps_late_permission_mode_change` と、新しい再開通知を確認する `claude_resume_passes_session_id` は各 1 件成功。
   - `cargo fmt --all`、`bash scripts/verify.sh rust`（整形・Clippy・876 件）、`bash scripts/verify.sh guidance`（文書・ログ検査・Python テスト 40 件）、`bash scripts/verify.sh tui-deps`、`git diff --check` は成功。新規 fixture を一時 `DGC_STATE_ROOT` で再生し、TUI の初回 `acceptEdits` 警告を `tmux capture-pane -p` で記録した。今回の確認は実 CLI と macOS を使用していない。
