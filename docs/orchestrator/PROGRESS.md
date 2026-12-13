@@ -852,6 +852,8 @@
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
 
+- 2026-12-13 PR #200 の macOS CI。`b26000d` 以降、`purge_bounds_large_dry_run_and_real_batches` は通ったが、`accepts_connections_while_backfilling_archive_times` が補完完了の 10 秒待ちで失敗した（run 49116839353）。3,000 件の書き直しは、各書き込みでファイルとディレクトリを `F_FULLFSYNC` するため遅い。大量の記録を書くテストだけ `BULK_WAIT`（120 秒）にした。Linux では両テストとも成功。
+
 - 2026-12-13 WP5 macOS CI のタイムアウト対応（Linux、Rust 1.99.0、実 CLI のない `PATH`）。
   - `bash scripts/verify.sh test <名前>` で、組ごとの同期、退避中の履歴と重複 purge、最初の同期失敗、unlink 失敗時の復元を個別に検証。修正前と保護を外した場合に各 1 件失敗し、修正後は各 1 件成功。複数の退避を扱う起動時回復と、28,000 件の応答上限も各 1 件成功。
   - `cargo test --locked -p dgc-daemon --lib --test server <名前>` を `purge`（21 件/回）、`retention`（3 件/回）、`backfill`（4 件/回）で各 10 回実行し、全回成功。`cargo test --locked -p dgc-cli --test agent_cli purge` も 10 回すべて成功（2 件/回）。

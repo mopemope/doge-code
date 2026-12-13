@@ -22,6 +22,9 @@ use tokio::time::{sleep, timeout};
 mod executable;
 
 const WAIT: Duration = Duration::from_secs(10);
+/// For tests that write or rewrite thousands of records. Each atomic write
+/// syncs its file and directory, and `sync_all` is `F_FULLFSYNC` on macOS.
+const BULK_WAIT: Duration = Duration::from_secs(120);
 
 struct Running {
     _dir: TempDir,
@@ -1717,7 +1720,7 @@ async fn purge_bounds_large_dry_run_and_real_batches() {
                 json!({
                     "archived_before":"2001-01-01T00:00:00Z", "dry_run":dry_run
                 }),
-                Duration::from_secs(120),
+                BULK_WAIT,
             )
             .await;
         assert!(
@@ -1875,7 +1878,8 @@ async fn accepts_connections_while_backfilling_archive_times() {
         client.call_ok("agent.get", json!({"id":agent.id})).await["archived_at"].is_null(),
         "hello should be served before the last backfill write"
     );
-    timeout(WAIT, async {
+    // The backfill rewrites 3,000 records atomically.
+    timeout(BULK_WAIT, async {
         while store
             .get_agent(&agent.id)
             .expect("read")
