@@ -1096,10 +1096,12 @@ impl AgentManager {
                 archived_at: None,
                 last_error: None,
             };
-            self.shared.put_agent(&agent)?;
+            // put_agent can rename the record successfully and then fail to
+            // sync the directory. Invalidate purge snapshots even on error.
             self.shared
                 .create_generation
                 .fetch_add(1, Ordering::Relaxed);
+            self.shared.put_agent(&agent)?;
             #[cfg(test)]
             if let Some(recorded) = lock(&self.create_recorded).take() {
                 let _ = recorded.send(self.shared.live.try_lock().is_err());
@@ -1566,6 +1568,11 @@ impl AgentManager {
                 }
                 Err(err) => {
                     warn!(agent_id = %id, error_kind = err.kind(), "could not stage agent purge");
+                    // A failed directory sync can leave the unlink visible.
+                    if matches!(self.load(id), Err(AgentError::NotFound(_))) {
+                        lock(&self.shared.logs).forget(id);
+                        self.shared.removals.send_replace(());
+                    }
                     return Ok(Err(PurgeSkipReason::Error));
                 }
             }
@@ -1578,7 +1585,13 @@ impl AgentManager {
         let store = &self.shared.store;
         let mut ready = Vec::new();
         let mut snapshot = None;
-        for trash in store.purge_trash().map_err(storage)? {
+        let entries = store.purge_trash().map_err(storage)?;
+        if !entries.is_empty() {
+            // A previous worker may have unlinked the record and crashed
+            // before syncing the directory. Persist that before cleanup.
+            store.sync_agents_dir().map_err(storage)?;
+        }
+        for trash in entries {
             if let Some(id) = Store::staged_agent(&trash).map_err(storage)?
                 && store.get_agent(&id).map_err(storage)?.is_some()
             {

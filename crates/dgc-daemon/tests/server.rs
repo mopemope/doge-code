@@ -1307,19 +1307,11 @@ fn purge_fixture(
         "id": id, "workspace_id": WorkspaceId::generate(),
         "parent_id": parent, "title": "fixture", "provider": "codex",
         "state": state, "auto_approve": false, "labels": {}, "created_at": "2000-01-01T00:00:00Z",
+        "archived_at": archived_at,
     }))
     .expect("fixture agent");
     store.put_agent(&agent).expect("store agent");
     let dir = paths.state_dir.join("agents");
-    let record = dir.join(format!("{id}.json"));
-    let mut stored: Value =
-        serde_json::from_slice(&std::fs::read(&record).expect("read record")).expect("stored JSON");
-    let fields = stored["data"].as_object_mut().expect("agent object");
-    match archived_at {
-        Some(at) => fields.insert("archived_at".to_owned(), json!(at)),
-        None => fields.remove("archived_at"),
-    };
-    std::fs::write(record, serde_json::to_vec(&stored).expect("JSON")).expect("write record");
     let state_dir = dir.join(id.as_str());
     std::fs::create_dir(&state_dir).expect("agent state dir");
     for file in ["events.jsonl", "events.jsonl.1", "queue.json"] {
@@ -1327,6 +1319,8 @@ fn purge_fixture(
     }
     id
 }
+
+const ARCHIVED_AT_FIXTURE: &str = "2000-01-02T00:00:00Z";
 
 async fn purge_test_client(daemon: &Running) -> Client {
     let mut client = Client::connect(&daemon.paths.socket).await;
@@ -1341,7 +1335,7 @@ async fn purge_test_client(daemon: &Running) -> Client {
 async fn purge_removes_only_archived_agents() {
     let daemon = start().await;
     let mut client = purge_test_client(&daemon).await;
-    let archived = purge_fixture(&daemon.paths, "archived", None, None);
+    let archived = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
     let idle = purge_fixture(&daemon.paths, "idle", None, None);
     let stopped = purge_fixture(&daemon.paths, "stopped", None, None);
     let missing = dgc_protocol::ids::AgentId::generate();
@@ -1371,8 +1365,13 @@ async fn purge_removes_only_archived_agents() {
 async fn purge_keeps_archived_parents_of_live_children() {
     let daemon = start().await;
     let mut client = purge_test_client(&daemon).await;
-    let grandparent = purge_fixture(&daemon.paths, "archived", None, None);
-    let parent = purge_fixture(&daemon.paths, "archived", Some(&grandparent), None);
+    let grandparent = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let parent = purge_fixture(
+        &daemon.paths,
+        "archived",
+        Some(&grandparent),
+        Some(ARCHIVED_AT_FIXTURE),
+    );
     let _child = purge_fixture(&daemon.paths, "stopped", Some(&parent), None);
     assert_eq!(
         client
@@ -1393,8 +1392,8 @@ async fn purge_does_not_follow_symlinks() {
 
     let daemon = start().await;
     let mut client = purge_test_client(&daemon).await;
-    let outer = purge_fixture(&daemon.paths, "archived", None, None);
-    let inner = purge_fixture(&daemon.paths, "archived", None, None);
+    let outer = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let inner = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
     let outside = tempdir().expect("outside state root");
     let target = outside.path().join("events.jsonl");
     fs::write(&target, b"outside").expect("real outside file");
@@ -1427,7 +1426,7 @@ async fn purge_does_not_follow_symlinks() {
 async fn purge_dry_run_changes_nothing() {
     let daemon = start().await;
     let mut client = purge_test_client(&daemon).await;
-    let id = purge_fixture(&daemon.paths, "archived", None, None);
+    let id = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
     let dir = daemon.paths.state_dir.join("agents");
     let record = dir.join(format!("{id}.json"));
     let log = dir.join(id.as_str()).join("events.jsonl");
@@ -1515,7 +1514,7 @@ async fn purge_races_with_resume_and_send() {
     let mut resuming = purge_test_client(&daemon).await;
     let mut sending = purge_test_client(&daemon).await;
     for _ in 0..12 {
-        let id: AgentId = purge_fixture(&daemon.paths, "archived", None, None);
+        let id: AgentId = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
         let (purge, (resume, _), (send, _)) = tokio::join!(
             purging.call_ok("agent.purge", json!({"ids":[id]})),
             resuming.call_collect("agent.resume", json!({"id":id})),
@@ -1545,7 +1544,7 @@ async fn purge_races_with_resume_and_send() {
 async fn purge_ends_the_target_subscription() {
     let daemon = start().await;
     let mut client = purge_test_client(&daemon).await;
-    let id = purge_fixture(&daemon.paths, "archived", None, None);
+    let id = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
     let other = purge_fixture(&daemon.paths, "stopped", None, None);
     let mut subscriber = purge_test_client(&daemon).await;
     subscriber
@@ -1643,7 +1642,7 @@ async fn retention_purges_old_archived_agents_at_startup() {
 async fn purge_stops_when_ancestry_records_cannot_be_read() {
     let daemon = start().await;
     let mut client = purge_test_client(&daemon).await;
-    let parent = purge_fixture(&daemon.paths, "archived", None, None);
+    let parent = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
     let child = purge_fixture(&daemon.paths, "stopped", Some(&parent), None);
     let dir = daemon.paths.state_dir.join("agents");
     std::fs::write(dir.join(format!("{child}.json")), "{").expect("damaged child record");
@@ -1770,8 +1769,8 @@ async fn startup_finishes_interrupted_purge_and_unlinks_trash_symlinks() {
 async fn purge_reports_a_target_failure_and_continues() {
     let daemon = start().await;
     let mut client = purge_test_client(&daemon).await;
-    let blocked = purge_fixture(&daemon.paths, "archived", None, None);
-    let good = purge_fixture(&daemon.paths, "archived", None, None);
+    let blocked = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let good = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
     let dir = daemon.paths.state_dir.join("agents");
     std::fs::rename(dir.join(blocked.as_str()), daemon._dir.path().join("saved"))
         .expect("move fixture");
@@ -1860,4 +1859,58 @@ async fn accepts_connections_while_backfilling_archive_times() {
     .await
     .expect("backfill eventually finishes");
     daemon.stop().await.expect("stop");
+}
+
+async fn check_startup_restores_purge_trash(state: &str, protect_descendant: bool) {
+    use std::fs;
+
+    let root = tempdir().expect("root");
+    let paths = DaemonPaths::under(root.path());
+    let agent = purge_fixture(&paths, state, None, Some("2000-01-02T00:00:00Z"));
+    let child = protect_descendant.then(|| purge_fixture(&paths, "idle", Some(&agent), None));
+    let agents = paths.state_dir.join("agents");
+    let original = agents.join(agent.as_str());
+    let trash = agents.join(format!(".purging-{agent}-00000000000000000000000000000001"));
+    let queue = original.join("queue.json");
+    fs::write(&queue, br#"{"version":1,"items":[]}"#).expect("write state");
+    fs::rename(&original, &trash).expect("stage state without unlinking record");
+
+    let daemon = start_in(root).await;
+    let mut client = purge_test_client(&daemon).await;
+    let ids = client
+        .call_ok("agent.list", json!({"include_archived":true}))
+        .await;
+    let ids: Vec<_> = ids["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .map(|entry| entry["id"].clone())
+        .collect();
+    assert!(
+        ids.contains(&json!(agent)),
+        "startup lost the protected {state} record"
+    );
+    assert_eq!(
+        fs::read(queue).expect("restored state"),
+        br#"{"version":1,"items":[]}"#
+    );
+    assert!(!trash.exists(), "staged directory was moved back");
+    if let Some(child) = child {
+        assert!(ids.contains(&json!(child)), "startup lost the descendant");
+        assert!(
+            agents.join(child.as_str()).is_dir(),
+            "startup lost descendant state"
+        );
+    }
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn startup_restores_purge_trash_for_unarchived_record() {
+    check_startup_restores_purge_trash("stopped", false).await;
+}
+
+#[tokio::test]
+async fn startup_restores_purge_trash_for_parent_of_live_descendant() {
+    check_startup_restores_purge_trash("archived", true).await;
 }

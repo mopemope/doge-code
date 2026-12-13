@@ -73,7 +73,7 @@
 //!     `item/started` (command line / `<kind> <path>` list) and `tool_result`
 //!     on `item/completed` (output or status; an error unless `completed`
 //!     with exit 0).
-//!   - `turn/completed` → `TurnCompleted { usage }` with the last
+//!   - `turn/completed` → `TurnCompleted` with the outcome and the last
 //!     `thread/tokenUsage/updated` of that turn; `status: failed` is preceded
 //!     by an `Error` with the turn's `error` notification message (bounded).
 //!     The `items` of `turn/completed` are not used (often `notLoaded`).
@@ -1388,7 +1388,10 @@ fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
             .unwrap_or_else(|| "provider turn failed".to_owned());
         events.push(ProviderEvent::Event(EventKind::Error { message }));
     }
-    events.push(ProviderEvent::TurnCompleted { usage });
+    events.push(ProviderEvent::TurnCompleted {
+        usage,
+        completed: turn["status"] == "completed",
+    });
     if let Some(interrupt) = &mut state.interrupting
         && interrupt.turn_id == turn_id
     {

@@ -13,6 +13,9 @@
 //!   for any reason other than [`ProviderSession::shutdown`]; the manager then
 //!   marks the agent failed. Closing the event channel without it counts as an
 //!   unexpected exit.
+//! - `TurnCompleted` reports a turn ending. Set `completed` to true on
+//!   success and to false when the provider reports failure or interruption,
+//!   including through its normal completion message.
 //! - After [`ProviderSession::interrupt`] returns `Ok`, the adapter must not emit
 //!   `TurnCompleted` or `PermissionRequested` for the interrupted turn: the
 //!   manager is about to mark the agent idle or start another turn. It first
@@ -106,7 +109,11 @@ pub enum ProviderEvent {
         raw: Value,
     },
     /// The current turn ended.
-    TurnCompleted { usage: Option<Value> },
+    TurnCompleted {
+        usage: Option<Value>,
+        /// The provider reported success.
+        completed: bool,
+    },
     /// The provider process ended unexpectedly.
     Exited { success: bool, stderr_tail: String },
 }

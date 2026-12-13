@@ -27,6 +27,9 @@
 - 既存保留で優先度を上げるもの: `Client::call` 全体タイムアウトなし（M1 Task 6、`dgc mcp` に影響）、git タイムアウトが子孫を kill しない（Task 7）、lag 後のアイドル購読（Task 13）、biased select（Task 8）、systemd の cgroup 停止の注記（Task 14）。
 
 ## 低
+- Purge はスナップショット取得が 4 回競合すると、フォールバックで全件を `live` ロック内で読み取る。
+- 停止で中断された purge は `daemon_shutting_down` を返し、削除済み ID の一覧を返せない。RPC の purge ワーカーは停止時に明示的に join していない。
+- フィルタ付きの `agent.list` は、該当件数が少ないと残りの全記録を非同期ワーカー上で同期的に走査する。従来からある制約。
 - テストのプロバイダ探索を隔離する。`crates/dgc-cli/tests/agent_cli.rs` に 17 か所ある `with_workspace(None)` では、デーモンが親の `PATH` を継承する。Codex の設定がないテストでも、デーモンが実 `codex --version` を照会する場合がある。
 - プロトコル版の完全一致でアップグレードのたびに全エージェント停止（`server.rs:596`）、`mcp_program` が旧 exe を指す（`agent.rs:667`）、README に systemd のアップグレード手順なし。
 - `daemon.log` のローテーションなし・権限締め直しなし（`lib.rs:287-302`）。

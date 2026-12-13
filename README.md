@@ -219,11 +219,14 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   `12h`, or `7d`). Add `--dry-run` to either form to preview the selection.
   `purged ID` lists each selected agent (the agents that would be deleted
   in a dry run). `skipped ID (REASON)` explains why an agent was skipped.
+  The `error` reason means a filesystem step failed for that agent. Purge
+  continues with the remaining targets.
   Archived agents with an unarchived descendant are kept. Purge requires a
   user connection. Large results list as many IDs as fit within the socket
-  budget and include the full purged and skipped counts. The daemon detaches
-  an agent's state before unlinking its record and cleans up any staged
-  directories left behind by an interruption on restart.
+  budget. Omitted results are reported as `... and N more purged` or
+  `... and N more skipped`. The final line is `N purged, M skipped`.
+  The daemon detaches an agent's state before unlinking its record and
+  cleans up staged directories left behind by an interruption on restart.
 - `dgc send ID [--behavior queue|steer|interrupt] TEXT` prints the outcome:
   `sent` (the agent was idle), `queued` (sent when the turn ends), `steered`,
   or `interrupted_and_sent` (also used when a provider cannot steer). An
@@ -538,8 +541,9 @@ run in memory. `ls` and `show` include it while the daemon retries the save.
 
 A scheduled agent stops when it goes idle with an empty queue.
 `--archive-when-done` archives an opted-in schedule's agent after a successful
-run. Failed or interrupted runs remain available for inspection. Agents from
-schedules without the flag stay listed until you archive them. If you resume a
+run. `dgc schedule show` displays `archive when done: yes` when enabled. Failed
+or interrupted runs remain available for inspection. Agents from schedules
+without the flag stay listed until you archive them. If you resume a
 stopped agent with `dgc resume AGENT`, that agent stays live when idle. A heartbeat
 ends if its agent is archived or disappears. Either registration ends if
 its workspace is archived or disappears.
@@ -814,7 +818,9 @@ The setting accepts integers from 1 through 3650 and defaults to disabled.
 Startup maintenance runs while the daemon serves commands. Older archived
 records without an archive timestamp receive a timestamp before the first
 retention pass. If the system clock is earlier than the newest agent creation
-time, the daemon defers both operations and retries on the next hourly pass.
+time, the daemon defers backfill and retention until the clock catches up,
+warns in `daemon.log`, and retries on the next hourly pass. Retention uses the
+wall clock. A large forward clock jump can purge records earlier than intended.
 
 | Variable | Effect |
 |---|---|

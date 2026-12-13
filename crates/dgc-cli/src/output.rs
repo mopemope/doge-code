@@ -394,6 +394,9 @@ pub fn schedule_details(schedule: &Schedule, auto_approve: bool) -> String {
             optional(model),
             optional(mode)
         ));
+        if schedule.archive_when_done {
+            text.push_str("\narchive when done: yes");
+        }
     }
     if let Some(reason) = &schedule.end_reason {
         text.push_str(&format!("\nend_reason: {}", escape_line(reason)));

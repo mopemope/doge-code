@@ -35,6 +35,7 @@ Dependencies are deliberately few; adding one needs a reason in PROGRESS
 Startup order (`server.rs`, `run_daemon`): instance lock → store → bind the
 socket and set modes → resolve providers (`provider/resolve.rs`: configured
 absolute path or the daemon's own `PATH`, `--version` with a timeout) →
+`AgentManager::recover_purge_trash` (reconcile staged purge records) →
 `AgentManager::recover_live_on_startup` (agents that were live become
 `stopped`) → accept. Archive timestamp backfill and the first retention pass
 run in a background worker while the listener serves clients. Shutdown stops

@@ -497,7 +497,7 @@ impl Actor {
         }
         for event in self.session.drain_interrupt_events() {
             match event {
-                ProviderEvent::TurnCompleted { usage } => self
+                ProviderEvent::TurnCompleted { usage, .. } => self
                     .shared
                     .emit_or_warn(&self.agent.id, EventKind::TurnCompleted { usage }),
                 ProviderEvent::PermissionRequested { .. } => {
@@ -590,7 +590,12 @@ impl Actor {
                 }
                 Flow::Continue
             }
-            ProviderEvent::TurnCompleted { usage } => self.turn_completed(usage).await,
+            ProviderEvent::TurnCompleted { usage, completed } => {
+                if !completed {
+                    self.archive_when_done = false;
+                }
+                self.turn_completed(usage).await
+            }
             ProviderEvent::Exited {
                 success,
                 stderr_tail,

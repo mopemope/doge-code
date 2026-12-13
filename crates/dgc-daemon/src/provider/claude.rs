@@ -20,9 +20,9 @@
 //!     `tool_use` block → [`EventKind::tool_call`]; `thinking` is ignored.
 //!   - `user` `tool_result` blocks → [`EventKind::tool_result`]; plain text
 //!     user blocks (e.g. the interrupt marker) are ignored.
-//!   - `result` → `TurnCompleted { usage }`; with `is_error: true` (success is
-//!     judged by `is_error`, not `subtype`) an `Error` event with the
-//!     provider's bounded message comes first.
+//!   - `result` → `TurnCompleted` with its outcome and usage. A successful
+//!     turn has `subtype: "success"` and no `is_error: true`. When `is_error`
+//!     is true, an `Error` event with the bounded provider message comes first.
 //!   - `control_request` `can_use_tool` → `PermissionRequested` (`Bash` →
 //!     Command, `Edit|Write|MultiEdit|NotebookEdit` → FileChange, others →
 //!     Tool); other control requests are answered with an error response.
@@ -1367,7 +1367,8 @@ fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
     };
     let mut events = Vec::with_capacity(3);
     events.extend(rate_limited);
-    if message["is_error"].as_bool().unwrap_or(false) {
+    let is_error = message["is_error"].as_bool().unwrap_or(false);
+    if is_error {
         let text = message["result"].as_str().unwrap_or("").trim();
         let error = if text.is_empty() {
             format!(
@@ -1382,6 +1383,7 @@ fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
     }
     events.push(ProviderEvent::TurnCompleted {
         usage: message.get("usage").cloned(),
+        completed: !is_error && message["subtype"] == "success",
     });
     events
 }

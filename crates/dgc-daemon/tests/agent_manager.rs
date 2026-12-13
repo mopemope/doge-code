@@ -92,6 +92,7 @@ struct ScriptedAdapter {
     fail_start: bool,
     start_hangs: bool,
     interrupt_hangs: bool,
+    shutdown_fails: bool,
     fake_child: bool,
     sessions: mpsc::UnboundedSender<SessionHandle>,
 }
@@ -153,6 +154,7 @@ impl ProviderAdapter for ScriptedAdapter {
             Ok(Box::new(ScriptedSession {
                 steer_supported: self.steer_supported,
                 interrupt_hangs: self.interrupt_hangs,
+                shutdown_fails: self.shutdown_fails,
                 events: events_rx,
                 events_tx,
                 interrupt_emits,
@@ -166,6 +168,7 @@ impl ProviderAdapter for ScriptedAdapter {
 struct ScriptedSession {
     steer_supported: bool,
     interrupt_hangs: bool,
+    shutdown_fails: bool,
     events: mpsc::Receiver<ProviderEvent>,
     events_tx: mpsc::Sender<ProviderEvent>,
     interrupt_emits: Arc<Mutex<Vec<ProviderEvent>>>,
@@ -229,7 +232,13 @@ impl ProviderSession for ScriptedSession {
     }
 
     fn shutdown(&mut self) -> BoxFut<'_, Result<(), ProviderError>> {
-        Box::pin(async move { self.record(Call::Shutdown) })
+        Box::pin(async move {
+            self.record(Call::Shutdown)?;
+            if self.shutdown_fails {
+                return Err(ProviderError::Io("scripted shutdown failure".to_owned()));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -247,6 +256,7 @@ struct Options {
     fail_start: bool,
     start_hangs: bool,
     interrupt_hangs: bool,
+    shutdown_fails: bool,
     fake_child: bool,
 }
 
@@ -255,6 +265,7 @@ const DEFAULT: Options = Options {
     fail_start: false,
     start_hangs: false,
     interrupt_hangs: false,
+    shutdown_fails: false,
     fake_child: false,
 };
 
@@ -412,6 +423,7 @@ fn new_manager(
         fail_start: options.fail_start,
         start_hangs: options.start_hangs,
         interrupt_hangs: options.interrupt_hangs,
+        shutdown_fails: options.shutdown_fails,
         fake_child: options.fake_child,
         sessions,
     });
@@ -445,7 +457,10 @@ fn permission_request(id: &str) -> ProviderEvent {
 }
 
 fn turn_completed() -> ProviderEvent {
-    ProviderEvent::TurnCompleted { usage: None }
+    ProviderEvent::TurnCompleted {
+        usage: None,
+        completed: true,
+    }
 }
 
 async fn wait_for_state_event(
@@ -2704,7 +2719,10 @@ async fn a_huge_prompt_is_stored_in_bounded_chunks() {
     let (agent, mut session) = h.running(&prompt).await;
     let followup = "q".repeat(2 * 1024 * 1024);
     session
-        .emit(ProviderEvent::TurnCompleted { usage: None })
+        .emit(ProviderEvent::TurnCompleted {
+            usage: None,
+            completed: true,
+        })
         .await;
     h.wait_state(&agent.id, AgentState::Idle).await;
     assert_eq!(
@@ -3746,4 +3764,35 @@ fn legacy_titles_are_only_cut_in_rpc_responses() {
             .title,
         agent.title
     );
+}
+
+#[tokio::test]
+async fn scheduled_agent_preserved_when_provider_shutdown_fails() {
+    let mut h = Harness::new(Options {
+        shutdown_fails: true,
+        ..DEFAULT
+    });
+    let agent = h
+        .manager
+        .create_with(
+            h.create_params("scheduled turn"),
+            CreateOptions {
+                stop_when_idle: true,
+                archive_when_done: true,
+            },
+        )
+        .await
+        .expect("scheduled launch");
+    let mut session = h.next_session().await;
+    assert_eq!(
+        session.next_call().await,
+        Call::SendUser("scheduled turn".to_owned())
+    );
+    session.emit(turn_completed()).await;
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    h.manager.shutdown_all(WAIT).await;
+    let stored = h.manager.get(&agent.id).expect("stored agent");
+    assert_eq!(stored.state, AgentState::Stopped);
+    assert!(stored.archived_at.is_none());
+    assert!(!state_changes(&h.events(&agent.id)).contains(&AgentState::Archived));
 }

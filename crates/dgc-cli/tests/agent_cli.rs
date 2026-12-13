@@ -1212,6 +1212,7 @@ fn ls_all_lists_thousands_of_agents() {
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": AgentId::generate(), "workspace_id": workspace,
             "title": "x".repeat(256), "provider": "codex", "state": "archived",
+            "archived_at": "2000-01-02T00:00:00Z",
             "created_at": "2026-12-12T00:00:00Z", "labels": {}, "auto_approve": false
         }))
         .expect("fixture agent");
@@ -1253,19 +1254,11 @@ fn purge_cli_reports_ids_dry_run_and_age_cutoff() {
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": AgentId::generate(), "workspace_id": workspace,
             "title": "fixture", "provider": "codex", "state": "archived",
-            "created_at": "2000-01-01T00:00:00Z", "labels": {}, "auto_approve": false
+            "created_at": "2000-01-01T00:00:00Z", "labels": {}, "auto_approve": false,
+            "archived_at": at,
         }))
         .expect("fixture agent");
         store.put_agent(&agent).expect("store agent");
-        let path = env
-            .paths
-            .state_dir
-            .join("agents")
-            .join(format!("{}.json", agent.id));
-        let mut record: Value =
-            serde_json::from_slice(&fs::read(&path).expect("read record")).expect("JSON");
-        record["data"]["archived_at"] = serde_json::json!(at);
-        fs::write(path, serde_json::to_vec(&record).expect("JSON")).expect("write archive time");
         agent.id
     };
     let recent = seed("2099-01-01T00:00:00Z");

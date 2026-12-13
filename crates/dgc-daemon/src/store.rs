@@ -252,7 +252,9 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(io_err(&dir)(err)),
         };
-        if let Err(err) = self.remove_purged_record(id) {
+        // Make detachment durable before unlinking the record.
+        sync_dir(&agents)?;
+        if let Err(err) = self.remove(AGENTS_DIR, id.as_str()) {
             if let Some(trash) = &trash
                 && let Err(restore) = fs::rename(trash, &dir)
             {
@@ -260,6 +262,8 @@ impl Store {
             }
             return Err(err);
         }
+        // Leave the staged directory for startup cleanup if this fails.
+        sync_dir(&agents)?;
         Ok(trash)
     }
 
@@ -308,7 +312,12 @@ impl Store {
     }
 
     pub(crate) fn remove_purged_record(&self, id: &AgentId) -> Result<(), StoreError> {
-        self.remove(AGENTS_DIR, id.as_str()).map(drop)
+        self.remove(AGENTS_DIR, id.as_str())?;
+        self.sync_agents_dir()
+    }
+
+    pub(crate) fn sync_agents_dir(&self) -> Result<(), StoreError> {
+        sync_dir(&self.state_dir.join(AGENTS_DIR))
     }
 
     pub(crate) fn restore_purge_trash(trash: &Path, id: &AgentId) -> Result<(), StoreError> {
@@ -499,9 +508,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     result?;
 
     // Persist the rename itself.
-    File::open(parent)
+    sync_dir(parent)
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    open_owned_dir(path)
         .and_then(|dir| dir.sync_all())
-        .map_err(io_err(parent))
+        .map_err(io_err(path))
 }
 
 fn write_and_rename(

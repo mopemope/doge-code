@@ -1323,6 +1323,7 @@ async fn schedule_archive_when_done_only_after_successful_turn() {
         ("complete", true, AgentState::Archived),
         ("complete", false, AgentState::Stopped),
         ("failed_turn", true, AgentState::Stopped),
+        ("aborted_result", true, AgentState::Stopped),
         ("fail_start", true, AgentState::Failed),
     ] {
         let h = Harness::new(scenario, DaemonConfig::default());
@@ -1372,4 +1373,31 @@ async fn schedule_archive_when_done_only_after_successful_turn() {
             opt_in
         );
     }
+}
+
+#[tokio::test]
+async fn heartbeat_rejects_archive_when_done() {
+    let h = Harness::default();
+    let agent = h.create_agent().await;
+    wait_state(&h.agents, &agent.id, AgentState::Idle).await;
+    let result = h
+        .manager
+        .create_at(
+            ScheduleCreateParams {
+                target: ScheduleTargetParams::Agent { agent_id: agent.id },
+                archive_when_done: true,
+                ..h.params()
+            },
+            NOW,
+        )
+        .await;
+    h.shutdown().await;
+    let err = result.expect_err("archive_when_done must be rejected for heartbeats");
+    assert_eq!(err.code(), INVALID_PARAMS);
+    assert!(
+        err.to_string()
+            .contains("archive_when_done requires a new-agent schedule"),
+        "{err}"
+    );
+    assert!(h.store.list_schedules().expect("schedules").is_empty());
 }
