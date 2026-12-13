@@ -151,6 +151,8 @@ dgc 側の状況は次のとおり。
 
 ## WP2: 異常終了後の生存プロセス（P0、improvements 高 3）
 
+タスク単位の計画: [WP2 の計画](2026-12-13-wp2-survivor-containment.md)。収容方式はユーザーが 2026-12-13 に「cgroup＋記録で段階的」を選んだ。
+
 **問題（実測）**
 - SIGKILL の後、スクリプトの `sleep`、監視ループ、ターン中のプロバイダは systemd --user に引き取られて生き続けた。
 - 約 2 秒後、監視ループ内の `dgc script ls` が新しいデーモンを自動起動した。それ以後、同じループの呼び出しは FORBIDDEN から成功に変わった。
@@ -231,7 +233,7 @@ dgc 側の状況は次のとおり。
 
 ## WP5: タイトル長の上限、記録の削除、一覧のページング（P2、improvements 高 1）
 
-**状態** 実装済み（Task 1〜4）。最終仕様と検証項目は [WP5 の計画](2026-12-12-wp5-agent-purge-list-paging.md) を参照。
+**状態** 完了。[PR #200](https://github.com/mopemope/doge-code/pull/200) で 2026-12-13 にマージ（Task 1〜4）。最終仕様と検証項目は [WP5 の計画](2026-12-12-wp5-agent-purge-list-paging.md) を参照。
 
 **調査時点の問題（実測）**
 - `agent.list` 上のエージェント 1 件の大きさは、手動 run で 442 B、hourly スケジュール（100 文字のプロンプト）で約 525 B。
