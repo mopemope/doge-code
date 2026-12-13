@@ -28,7 +28,8 @@ const FILE: &CStr = c"generation.jsonl";
 const NEXT: &CStr = c".generation.next";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const TERM_TIMEOUT: Duration = Duration::from_secs(2);
-const KILL_WAIT: Duration = Duration::from_millis(500);
+const KILL_WAIT: Duration = Duration::from_secs(1);
+const COMPACT_AFTER: usize = 4096;
 const POLL: Duration = Duration::from_millis(20);
 const MAX_LINE: usize = 32 * 1024;
 
@@ -37,6 +38,8 @@ struct Header {
     generation: String,
     pid: Pid,
     started: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
     cgroup: Option<PathBuf>,
     clean: bool,
 }
@@ -58,6 +61,22 @@ impl Identity {
     pub(crate) fn alive(self) -> bool {
         self.pid > 1
             && process_info(self.pid).is_ok_and(|info| info.started == self.started && !info.exited)
+    }
+
+    pub(crate) fn possibly_alive(self) -> bool {
+        if self.pid <= 1 {
+            return false;
+        }
+        match process_info(self.pid) {
+            Ok(info) => info.started == self.started && !info.exited,
+            Err(_) => {
+                // SAFETY: signal 0 checks existence without delivering a signal.
+                unsafe {
+                    libc::kill(self.pid, 0) == 0
+                        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                }
+            }
+        }
     }
 
     fn in_group(self, pgid: Pid) -> bool {
@@ -86,7 +105,12 @@ enum Entry {
 pub(crate) type PreviousProviders = BTreeMap<AgentId, Vec<Identity>>;
 
 pub(crate) struct Generation {
+    dir: File,
     file: File,
+    header: Header,
+    records: BTreeMap<Identity, Record>,
+    retired: BTreeSet<Identity>,
+    appended: usize,
     survivors: Vec<Record>,
     #[cfg(target_os = "linux")]
     pub(crate) containment: Containment,
@@ -97,14 +121,15 @@ impl Generation {
         let run = state.join("run");
         ensure_private_dir(&run)?;
         let dir = open_owned_dir(&run)?;
+        let boot = boot_id();
+        let previous = Previous::read(&dir, boot.as_deref())?;
         let deadline = Instant::now() + STARTUP_TIMEOUT;
-        let previous = Previous::read(&dir, deadline)?;
         #[cfg(target_os = "linux")]
         let previous_cgroup = previous
             .cgroup
             .as_deref()
             .and_then(|path| Cgroup::stop_previous(path, deadline));
-        let survivors = previous.stop(deadline)?;
+        let survivors = previous.stop(deadline);
         let daemon = Identity::read(std::process::id() as Pid)?;
         let mut random = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
@@ -112,29 +137,38 @@ impl Generation {
             generation: uuid::Uuid::from_bytes(random).simple().to_string(),
             pid: daemon.pid,
             started: daemon.started,
+            boot_id: boot,
             cgroup: None,
             clean: false,
         };
         #[cfg(target_os = "linux")]
-        let (file, containment) = {
+        let (file, header, containment) = {
             let mut header = header;
             let planned = Planned::new(&header.generation);
             // Publish the name before mkdir so a crash between creation and
             // the first spawn still leaves a usable cgroup record.
             header.cgroup = planned.as_ref().ok().map(|group| group.path().to_owned());
-            let file = replace(&dir, &header, &survivors, deadline)?;
+            let file = replace(&dir, &header, &survivors)?;
             let containment = Containment::new(planned.and_then(Planned::create), previous_cgroup);
             let file = if containment.current.is_none() && header.cgroup.take().is_some() {
-                replace(&dir, &header, &survivors, deadline)?
+                replace(&dir, &header, &survivors)?
             } else {
                 file
             };
-            (file, containment)
+            (file, header, containment)
         };
         #[cfg(not(target_os = "linux"))]
-        let file = replace(&dir, &header, &survivors, deadline)?;
+        let file = replace(&dir, &header, &survivors)?;
         Ok(Self {
+            dir,
             file,
+            header,
+            records: survivors
+                .iter()
+                .map(|record| (record.identity, record.clone()))
+                .collect(),
+            retired: BTreeSet::new(),
+            appended: 0,
             survivors,
             #[cfg(target_os = "linux")]
             containment,
@@ -155,14 +189,62 @@ impl Generation {
     }
 
     pub(crate) fn register(&mut self, record: Record) -> io::Result<()> {
-        write_line(&mut self.file, &Entry::Add { add: record })
+        write_line(
+            &mut self.file,
+            &Entry::Add {
+                add: record.clone(),
+            },
+        )?;
+        self.records.insert(record.identity, record);
+        self.appended += 1;
+        if let Err(error) = self.maintain() {
+            tracing::warn!(error_kind = ?error.kind(), "could not maintain generation records");
+        }
+        Ok(())
     }
 
     pub(crate) fn unregister(&mut self, identity: Identity) -> io::Result<()> {
-        // If the leader was reaped but its group still exists, keep the
-        // record. The process owner may still be tearing down descendants.
-        if !group_exists(identity.pid) {
-            write_line(&mut self.file, &Entry::Remove { remove: identity })?;
+        if group_exists(identity.pid) {
+            // A registered leader can exit before its descendants.
+            self.retired.insert(identity);
+            return Ok(());
+        }
+        self.remove_record(identity)
+    }
+
+    fn remove_record(&mut self, identity: Identity) -> io::Result<()> {
+        write_line(&mut self.file, &Entry::Remove { remove: identity })?;
+        self.records.remove(&identity);
+        self.retired.remove(&identity);
+        self.appended += 1;
+        Ok(())
+    }
+
+    pub(crate) fn maintain(&mut self) -> io::Result<()> {
+        let gone: Vec<_> = self
+            .retired
+            .iter()
+            .copied()
+            .filter(|identity| !group_exists(identity.pid))
+            .collect();
+        for identity in gone {
+            self.remove_record(identity)?;
+        }
+        if self.appended >= COMPACT_AFTER.max(self.records.len()) {
+            let records: Vec<_> = self
+                .records
+                .values()
+                .filter(|record| record.identity.possibly_alive() || group_exists(record.pgid))
+                .cloned()
+                .collect();
+            self.file = replace(&self.dir, &self.header, &records)?;
+            self.records = records
+                .into_iter()
+                .map(|record| (record.identity, record))
+                .collect();
+            self.retired
+                .retain(|identity| self.records.contains_key(identity));
+            self.appended = 0;
         }
         Ok(())
     }
@@ -186,7 +268,12 @@ impl Generation {
                     .is_ok()
             });
         // Carry verified survivors across another restart until they exit.
-        if clean && self.survivors.iter().all(|record| !record.identity.alive()) {
+        if clean
+            && self
+                .survivors
+                .iter()
+                .all(|record| !record.identity.possibly_alive())
+        {
             write_line(&mut self.file, &Entry::Clean { clean: true })?;
         }
         Ok(())
@@ -205,12 +292,13 @@ impl Drop for Generation {
 #[derive(Default)]
 struct Previous {
     records: BTreeMap<Identity, Record>,
+    owner_alive: bool,
     #[cfg(target_os = "linux")]
     cgroup: Option<PathBuf>,
 }
 
 impl Previous {
-    fn read(dir: &File, deadline: Instant) -> io::Result<Self> {
+    fn read(dir: &File, boot: Option<&str>) -> io::Result<Self> {
         let file = match open_at(dir, FILE, libc::O_RDONLY) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -230,7 +318,7 @@ impl Previous {
         let mut invalid = 0;
         let mut clean = false;
         let mut header = true;
-        while let Some(complete) = read_line(&mut reader, &mut line, deadline)? {
+        while let Some(complete) = read_line(&mut reader, &mut line)? {
             clean = false;
             if header {
                 header = false;
@@ -238,10 +326,26 @@ impl Previous {
                     .then(|| serde_json::from_slice::<Header>(&line).ok())
                     .flatten()
                 {
-                    Some(_record) => {
+                    Some(record) => {
+                        if matches!((boot, record.boot_id.as_deref()), (Some(current), Some(old)) if current != old)
+                        {
+                            return Ok(Self::default());
+                        }
+                        if (Identity {
+                            pid: record.pid,
+                            started: record.started,
+                        })
+                        .alive()
+                        {
+                            tracing::warn!("generation records belong to a live daemon");
+                            return Ok(Self {
+                                owner_alive: true,
+                                ..Self::default()
+                            });
+                        }
                         #[cfg(target_os = "linux")]
                         {
-                            previous.cgroup = _record.cgroup;
+                            previous.cgroup = record.cgroup;
                         }
                     }
                     None => invalid += 1,
@@ -271,13 +375,16 @@ impl Previous {
         Ok(previous)
     }
 
-    fn stop(self, deadline: Instant) -> io::Result<Vec<Record>> {
+    fn stop(self, deadline: Instant) -> Vec<Record> {
         // SAFETY: getpgrp takes no arguments and returns the daemon's own PGID.
         let own_group = unsafe { libc::getpgrp() };
         let mut groups = BTreeMap::new();
+        let _ = self.owner_alive;
         let mut unverified = BTreeSet::new();
         for record in self.records.values() {
-            check_deadline(deadline)?;
+            if Instant::now() >= deadline {
+                break;
+            }
             let pgid = record.pgid;
             if pgid <= 1 || pgid == own_group || record.identity.pid != pgid {
                 continue;
@@ -303,7 +410,6 @@ impl Previous {
 
         let mut survivors = self.records;
         for group in groups.into_values() {
-            check_deadline(deadline)?;
             let agent_id = survivors
                 .get(&group.leader)
                 .and_then(|record| record.agent_id.clone());
@@ -319,8 +425,7 @@ impl Previous {
         }
         let mut living = Vec::new();
         for record in survivors.into_values() {
-            check_deadline(deadline)?;
-            if record.identity.alive() {
+            if record.identity.possibly_alive() {
                 living.push(record);
             }
         }
@@ -336,7 +441,10 @@ impl Previous {
                 "previous generation processes are still running"
             );
         }
-        Ok(living)
+        if Instant::now() >= deadline {
+            tracing::warn!("previous generation stop budget reached");
+        }
+        living
     }
 }
 
@@ -406,6 +514,9 @@ fn group_of(pid: Pid) -> Pid {
 }
 
 fn group_exists(pgid: Pid) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
     // SAFETY: signal 0 only tests the group's existence.
     unsafe {
         libc::killpg(pgid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -432,26 +543,11 @@ fn process_ids() -> impl Iterator<Item = Pid> {
     pids.into_iter().filter(|&pid| pid > 0)
 }
 
-fn check_deadline(deadline: Instant) -> io::Result<()> {
-    if Instant::now() >= deadline {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "previous generation exceeded startup budget",
-        ));
-    }
-    Ok(())
-}
-
 /// Read through a single record, even if it exceeds the buffer limit.
-fn read_line(
-    input: &mut impl BufRead,
-    line: &mut Vec<u8>,
-    deadline: Instant,
-) -> io::Result<Option<bool>> {
+fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
     line.clear();
     let mut oversized = false;
     loop {
-        check_deadline(deadline)?;
         let bytes = input.fill_buf()?;
         if bytes.is_empty() {
             return Ok((!line.is_empty() || oversized).then_some(false));
@@ -469,6 +565,36 @@ fn read_line(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    uuid::Uuid::parse_str(id.trim())
+        .ok()
+        .map(|id| id.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn boot_id() -> Option<String> {
+    let mut value = std::mem::MaybeUninit::<libc::timeval>::uninit();
+    let mut len = std::mem::size_of::<libc::timeval>();
+    // SAFETY: sysctlbyname receives a NUL-terminated name and a writable buffer.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            value.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || len != std::mem::size_of::<libc::timeval>() {
+        return None;
+    }
+    // SAFETY: a successful sysctl wrote a complete timeval.
+    let value = unsafe { value.assume_init() };
+    Some(format!("{}:{}", value.tv_sec, value.tv_usec))
+}
+
 fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
     // SAFETY: the directory fd and terminated name are valid for openat.
     let fd = unsafe {
@@ -476,7 +602,7 @@ fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
             dir.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            0o600 as libc::mode_t,
+            0o600 as libc::c_uint,
         )
     };
     if fd == -1 {
@@ -486,13 +612,7 @@ fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn replace(
-    dir: &File,
-    header: &Header,
-    survivors: &[Record],
-    deadline: Instant,
-) -> io::Result<File> {
-    check_deadline(deadline)?;
+fn replace(dir: &File, header: &Header, survivors: &[Record]) -> io::Result<File> {
     let fd = dir.as_raw_fd();
     // SAFETY: unlinkat removes only the named entry in the open directory.
     if unsafe { libc::unlinkat(fd, NEXT.as_ptr(), 0) } == -1 {
@@ -504,7 +624,6 @@ fn replace(
     let mut file = open_at(dir, NEXT, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
     write_line(&mut file, header)?;
     for record in survivors {
-        check_deadline(deadline)?;
         write_line(
             &mut file,
             &Entry::Add {
@@ -512,7 +631,6 @@ fn replace(
             },
         )?;
     }
-    check_deadline(deadline)?;
     // SAFETY: both names are relative to the same verified directory, and
     // renameat replaces a directory entry without following a symlink.
     if unsafe { libc::renameat(fd, NEXT.as_ptr(), fd, FILE.as_ptr()) } == -1 {
@@ -525,4 +643,130 @@ fn write_line(file: &mut File, record: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(record)?;
     line.push(b'\n');
     file.write_all(&line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn recorded_child() -> Record {
+        let identity = Identity::read(std::process::id() as Pid).expect("own process identity");
+        Record {
+            identity,
+            pgid: 0,
+            agent_id: Some(AgentId::generate()),
+        }
+    }
+
+    fn read_synthetic_header(pid: Pid, started: u64, recorded_boot: Option<&str>) -> Previous {
+        let dir = tempfile::tempdir().expect("generation directory");
+        let header = json!({
+            "generation": "synthetic", "pid": pid, "started": started,
+            "cgroup": null, "clean": false, "boot_id": recorded_boot,
+        });
+        let mut file = open_at(
+            &open_owned_dir(dir.path()).expect("directory"),
+            FILE,
+            libc::O_WRONLY | libc::O_EXCL | libc::O_CREAT,
+        )
+        .expect("generation file");
+        write_line(&mut file, &header).expect("write header");
+        write_line(
+            &mut file,
+            &Entry::Add {
+                add: recorded_child(),
+            },
+        )
+        .expect("write record");
+        Previous::read(
+            &open_owned_dir(dir.path()).expect("directory"),
+            boot_id().as_deref(),
+        )
+        .expect("read generation")
+    }
+
+    #[test]
+    fn generation_ignores_live_owner_records() {
+        let owner = recorded_child().identity;
+        assert!(
+            read_synthetic_header(owner.pid, owner.started, None)
+                .records
+                .is_empty()
+        );
+        assert_eq!(
+            read_synthetic_header(owner.pid, owner.started + 1, None)
+                .records
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_ignores_previous_boot_records() {
+        assert!(
+            read_synthetic_header(0, 0, Some("00000000-0000-0000-0000-000000000000"))
+                .records
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn generation_timeout_preserves_live_records() {
+        let record = recorded_child();
+        let previous = Previous {
+            records: BTreeMap::from([(record.identity, record.clone())]),
+            ..Previous::default()
+        };
+        let survivors = previous.stop(Instant::now());
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].identity, record.identity);
+    }
+
+    #[test]
+    fn generation_cleanup_failure_does_not_write_clean() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let mut generation = Generation::begin(dir.path()).expect("generation");
+        generation
+            .finish(false)
+            .expect("finish after injected cleanup error");
+        let contents =
+            std::fs::read_to_string(dir.path().join("run/generation.jsonl")).expect("journal");
+        assert_eq!(
+            contents
+                .lines()
+                .last()
+                .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .and_then(|line| line["clean"].as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn generation_compacts_stale_group_records() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let mut generation = Generation::begin(dir.path()).expect("generation");
+        let live = recorded_child();
+        generation
+            .register(live.clone())
+            .expect("register live record");
+        let stale = Record {
+            identity: Identity {
+                pid: i32::MAX,
+                started: 0,
+            },
+            pgid: i32::MAX,
+            agent_id: Some(AgentId::generate()),
+        };
+        for _ in 0..4100 {
+            generation
+                .register(stale.clone())
+                .expect("register synthetic record");
+        }
+        let file =
+            std::fs::read_to_string(dir.path().join("run/generation.jsonl")).expect("journal");
+        assert!(file.lines().count() < 100, "journal was not compacted");
+        assert!(file.contains(&live.agent_id.expect("live agent").to_string()));
+    }
 }

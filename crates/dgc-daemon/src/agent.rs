@@ -61,6 +61,7 @@ mod actor;
 use self::actor::{Command, Launch, Start, run_actor};
 use crate::config::{DaemonConfig, ProfileConfig};
 use crate::events_log::{EventHistory, EventLog, EventLogError};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::generation::PreviousProviders;
 use crate::paths::{DaemonPaths, ensure_private_dir};
 use crate::provider::{McpLaunch, ProviderAdapter, ProviderError, non_auto_default_mode};
@@ -128,7 +129,7 @@ pub enum AgentError {
     /// `workspace_archived`.
     #[error("operation not allowed in state {state}")]
     InvalidState { state: String },
-    #[error("a provider process from the previous daemon is still running (pid {0})")]
+    #[error("a process started by the previous daemon for this agent is still running (pid {0})")]
     PreviousProvider(libc::pid_t),
     #[error(transparent)]
     McpLaunch(#[from] McpLaunchError),
@@ -797,6 +798,7 @@ pub struct AgentManager {
     workspace_starts: Arc<WorkspaceStartGates>,
     // Reserved under `live`; both locks are released before the directory sync.
     pending_purges: Mutex<HashSet<AgentId>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     previous_providers: PreviousProviders,
     #[cfg(test)]
     handoff_prepared: Mutex<Option<oneshot::Sender<()>>>,
@@ -876,6 +878,7 @@ impl AgentManager {
             }),
             workspace_starts: Arc::default(),
             pending_purges: Mutex::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             previous_providers: PreviousProviders::new(),
             #[cfg(test)]
             handoff_prepared: Mutex::new(None),
@@ -898,6 +901,7 @@ impl AgentManager {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn with_previous_providers(mut self, providers: PreviousProviders) -> Self {
         self.previous_providers = providers;
         self
@@ -1304,8 +1308,9 @@ impl AgentManager {
         {
             return Err(AgentError::state(agent.state));
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(previous) = self.previous_providers.get(id)
-            && let Some(survivor) = previous.iter().find(|identity| identity.alive())
+            && let Some(survivor) = previous.iter().find(|identity| identity.possibly_alive())
         {
             return Err(AgentError::PreviousProvider(survivor.pid));
         }

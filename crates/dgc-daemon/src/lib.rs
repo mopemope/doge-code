@@ -6,6 +6,7 @@ pub mod agent;
 mod cgroup;
 pub mod config;
 pub mod events_log;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod generation;
 pub mod handlers;
 mod handoff;
@@ -43,8 +44,15 @@ pub async fn run_daemon_process(
         })
         .await
     }
-    #[cfg(not(target_os = "linux"))]
-    server::run_daemon_with_cleanup(paths, config, shutdown, true, std::future::ready(Ok(()))).await
+    #[cfg(target_os = "macos")]
+    {
+        server::run_daemon_with_cleanup(paths, config, shutdown, true, std::future::ready(Ok(())))
+            .await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        run_daemon(paths, config, shutdown).await
+    }
 }
 
 /// Whether SIGHUP is currently ignored (an inherited `SIG_IGN`, as under

@@ -31,7 +31,7 @@
     - 2026-12-13 の再レビュー対応を完了。中断したスケジュール実行は調査用に残す。purge の退避と記録削除の順序をディレクトリ同期で永続化し、起動時の復元をテストした。`dgc purge --dry-run` の人間向け出力を `would purge ID` と `N would be purged, M skipped (dry run)` に変え、削除したと読めないようにした。
     - WP5 の macOS CI で 28,000 件の purge が応答待ちの 10 秒を超えた。ディレクトリ同期を最大 256 件にまとめ、負荷テストの 2 つの purge 呼び出しには 120 秒の待ち時間を設定した。
     - WP5 は [PR #200](https://github.com/mopemope/doge-code/pull/200) で 2026-12-13 に develop へマージされた（`22d5b70`、macOS を含む CI 7 ジョブ成功）。
-  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。 Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。Task 2 完了。ソケットの bind 前に世代記録を照合して前世代を止め、確認済みの生存プロバイダがいれば resume を拒否する。Task 3 完了。Linux の委譲済み cgroup で子の移動、前世代の停止、残存 cgroup の接続制限を確認した。Task 4 完了。README・開発ガイドを更新し、実地確認でループの自動起動を防ぎ、後継デーモンの受付前に停止することを確認した。
+  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。Task 2 完了。ソケットの bind 前に世代記録を照合して前世代を止め、確認済みの生存プロバイダがいれば resume を拒否する。Task 3 完了。Linux の委譲済み cgroup で子の移動、前世代の停止、残存 cgroup の接続制限を確認した。Task 4 完了。README・開発ガイドを更新し、実地確認でループの自動起動を防ぎ、後継デーモンの受付前に停止することを確認した。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -858,6 +858,11 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-13 WP2 独立レビュー対応。世代記録が現ブートの終了済みデーモンに属する場合にだけ回収し、起動の停止予算を超えても生存記録を保持して起動する。可変引数の ABI と対象 OS の条件、Git 環境の除去リスト、テスト呼び出しの目印を修正した。
+  - 修正前は `bash scripts/verify.sh test <名前>` の `generation_ignores_live_owner_records`、`generation_ignores_previous_boot_records`、`generation_timeout_preserves_live_records`、`generation_compacts_stale_group_records`、`spawned_daemon_runs_from_root_without_repo_env`、`generation_file_is_private_and_never_follows_symlinks`、`resume_refuses_while_previous_provider_survives` が各 1 件失敗した。
+  - 修正後は `bash scripts/verify.sh test generation::tests` が 5 件成功。クライアント環境、世代ファイル、プロセスグループ停止、再開拒否の各フィルターは各 1 件成功。`DGC_SUPERVISED=1 cargo test -p dgc-cli --test daemon_cli` は修正前 18 件成功・10 件失敗、修正後 28 件成功。
+
 
 - 2026-12-13 WP2 Task 4 実地確認（Linux 7.3.8、実プロバイダなし）。
   - `cargo build --locked -p dgc-cli`、`python3 .superpowers/sdd/wp2-survivor/evidence/field-check.py target/debug/dgc`。cwd は `/tmp/claude-1000/s/591299224842/scratchpad/wp2-field/repo`。同じ親の `root` を `DGC_STATE_ROOT`、`home` を HOME、Git だけを置いた `bin` を PATH に指定した。

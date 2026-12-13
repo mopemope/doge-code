@@ -1,8 +1,8 @@
-use std::process::Command;
+mod common;
 
 #[test]
 fn dgc_reports_its_name_and_version() {
-    let output = Command::new(env!("CARGO_BIN_EXE_dgc"))
+    let output = common::unsupervised_command(env!("CARGO_BIN_EXE_dgc"))
         .arg("--version")
         .output()
         .expect("dgc should start");

@@ -105,6 +105,11 @@ fn spawned_daemon_runs_from_root_without_repo_env() {
         .current_dir(env.dir.path())
         .env("DGC_STATE_ROOT", ".")
         .env("GIT_DIR", "synthetic-git")
+        .env("GIT_CONFIG", "synthetic-config")
+        .env("GIT_CONFIG_COUNT", "42")
+        .env("GIT_CONFIG_KEY_42", "synthetic.key")
+        .env("GIT_CONFIG_VALUE_42", "synthetic-value")
+        .env("GIT_REPLACE_REF_BASE", "refs/synthetic/")
         .env("CLAUDECODE", "synthetic-claude")
         .env("DGC_WORKSPACE_ID", "synthetic-workspace")
         .env("DGC_SUPERVISED", "")
@@ -120,6 +125,11 @@ fn spawned_daemon_runs_from_root_without_repo_env() {
     let vars: Vec<_> = env_bytes.split(|&byte| byte == 0).collect();
     for key in [
         b"GIT_DIR=".as_slice(),
+        b"GIT_CONFIG=",
+        b"GIT_CONFIG_COUNT=",
+        b"GIT_CONFIG_KEY_42=",
+        b"GIT_CONFIG_VALUE_42=",
+        b"GIT_REPLACE_REF_BASE=",
         b"CLAUDECODE=",
         b"DGC_WORKSPACE_ID=",
         b"DGC_SUPERVISED=",
@@ -237,10 +247,18 @@ fn supervised_children_receive_marker() {
     }
 }
 
-struct Foreground<'a>(Child, &'a TestEnv);
+struct Foreground<'a>(
+    Child,
+    &'a TestEnv,
+    #[cfg(target_os = "linux")] Option<cgroups::KnownCgroup>,
+);
 
 impl Drop for Foreground<'_> {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.2.is_none() {
+            self.2 = cgroups::KnownCgroup::from_daemon(self.1, self.0.id());
+        }
         if self.0.try_wait().is_ok_and(|status| status.is_some()) {
             return;
         }
@@ -258,6 +276,8 @@ fn foreground(env: &TestEnv) -> Foreground<'_> {
             .spawn()
             .expect("start foreground daemon"),
         env,
+        #[cfg(target_os = "linux")]
+        None,
     )
 }
 
@@ -275,6 +295,10 @@ fn wait_for_daemon(env: &TestEnv, daemon: &mut Foreground<'_>) {
             .block_on(dgc_client::Client::connect(&env.paths))
             .is_ok_and(|client| client.daemon_pid() == daemon.0.id())
     });
+    #[cfg(target_os = "linux")]
+    {
+        daemon.2 = cgroups::KnownCgroup::from_daemon(env, daemon.0.id());
+    }
 }
 
 fn stop_daemon(env: &TestEnv, daemon: &mut Foreground<'_>) {
@@ -296,7 +320,6 @@ fn generation(env: &TestEnv) -> String {
     fs::read_to_string(generation_path(env)).expect("generation file")
 }
 
-#[cfg(target_os = "linux")]
 fn write_generation(env: &TestEnv, entry: Value, clean: bool) {
     let path = generation_path(env);
     fs::create_dir_all(path.parent().expect("generation directory")).expect("mkdir generation dir");
@@ -315,7 +338,7 @@ fn write_generation(env: &TestEnv, entry: Value, clean: bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_process(pid: i32) -> Option<(u64, bool)> {
+fn process_snapshot(pid: i32) -> Option<(u64, bool)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, rest) = stat.rsplit_once(')')?;
     let mut fields = rest.split_ascii_whitespace();
@@ -324,13 +347,39 @@ fn linux_process(pid: i32) -> Option<(u64, bool)> {
     Some((started, alive))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn process_snapshot(pid: i32) -> Option<(u64, bool)> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most size bytes to the live buffer.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: the full record was written.
+    let info = unsafe { info.assume_init() };
+    if info.pbi_pid != pid.cast_unsigned() {
+        return None;
+    }
+    Some((
+        info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        info.pbi_status != libc::SZOMB,
+    ))
+}
+
 struct ObservedProcess {
     pid: i32,
     started: u64,
 }
 
-#[cfg(target_os = "linux")]
 impl ObservedProcess {
     fn from_file(path: &Path) -> Self {
         let mut pid = None;
@@ -341,17 +390,16 @@ impl ObservedProcess {
             pid.is_some()
         });
         let pid = pid.expect("child PID");
-        let (started, alive) = linux_process(pid).expect("live child identity");
+        let (started, alive) = process_snapshot(pid).expect("live child identity");
         assert!(alive, "child already exited");
         Self { pid, started }
     }
 
     fn alive(&self) -> bool {
-        linux_process(self.pid) == Some((self.started, true))
+        process_snapshot(self.pid) == Some((self.started, true))
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for ObservedProcess {
     fn drop(&mut self) {
         if self.alive() {
@@ -362,7 +410,6 @@ impl Drop for ObservedProcess {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn sleeping_child(own_group: bool) -> (ChildGuard, i32, u64) {
     use std::os::unix::process::CommandExt;
 
@@ -373,12 +420,11 @@ fn sleeping_child(own_group: bool) -> (ChildGuard, i32, u64) {
     }
     let child = ChildGuard(command.spawn().expect("spawn unrelated sleep"));
     let pid = i32::try_from(child.0.id()).expect("sleep PID");
-    let (started, alive) = linux_process(pid).expect("read sleep identity");
+    let (started, alive) = process_snapshot(pid).expect("read sleep identity");
     assert!(alive);
     (child, pid, started)
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn startup_stops_previous_generation_process_groups() {
     let env = TestEnv::new();
@@ -438,6 +484,16 @@ fn startup_stops_previous_generation_process_groups() {
     });
     daemon.0.kill().expect("SIGKILL daemon");
     daemon.0.wait().expect("reap crashed daemon");
+    // Force journal-based group recovery even if the original daemon used cgroups.
+    #[cfg(target_os = "linux")]
+    {
+        let journal = generation(&env);
+        let (header, records) = journal.split_once('\n').expect("generation header");
+        let mut header: Value = serde_json::from_str(header).expect("header JSON");
+        header["cgroup"] = Value::Null;
+        fs::write(generation_path(&env), format!("{header}\n{records}"))
+            .expect("inject process-group recovery");
+    }
     assert!(
         script.alive() && provider.alive(),
         "test requires surviving children"
@@ -498,7 +554,6 @@ fn clean_shutdown_leaves_nothing_to_stop() {
     stop_daemon(&env, &mut restarted);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn resume_refuses_while_previous_provider_survives() {
     let env = TestEnv::new();
@@ -545,7 +600,7 @@ fn resume_refuses_while_previous_provider_survives() {
     );
     assert!(
         stderr.contains(&format!(
-            "a provider process from the previous daemon is still running (pid {pid})"
+            "a process started by the previous daemon for this agent is still running (pid {pid})"
         )),
         "{stderr}"
     );
@@ -580,6 +635,9 @@ fn generation_file_is_private_and_never_follows_symlinks() {
             .is_some_and(|status| !status.success())
     });
     assert_eq!(fs::read(&target).expect("unrelated file"), b"untouched");
+    let log = fs::read_to_string(env.dir.path().join("foreground.log")).expect("startup error");
+    assert!(log.contains("generation.jsonl"), "{log}");
+    assert!(!log.contains(&path.display().to_string()), "{log}");
     assert_eq!(fs::read_link(&path).expect("generation symlink"), target);
     fs::remove_file(&path).expect("remove symlink");
     let mut daemon = foreground(&env);
@@ -669,7 +727,22 @@ mod cgroups {
         Some(KnownCgroup(path))
     }
 
-    struct KnownCgroup(PathBuf);
+    pub(super) struct KnownCgroup(PathBuf);
+
+    impl KnownCgroup {
+        pub(super) fn from_daemon(env: &TestEnv, pid: u32) -> Option<Self> {
+            let journal = fs::read_to_string(generation_path(env)).ok()?;
+            let header: Value = serde_json::from_str(journal.lines().next()?).ok()?;
+            if header["pid"].as_u64()? != u64::from(pid) {
+                return None;
+            }
+            let path = PathBuf::from(header["cgroup"].as_str()?);
+            let parent = cgroup_of("self")?;
+            (path.parent() == Some(parent.as_path())
+                && path.file_name()?.as_encoded_bytes().starts_with(b"dgc-"))
+            .then_some(Self(path))
+        }
+    }
 
     impl Drop for KnownCgroup {
         fn drop(&mut self) {

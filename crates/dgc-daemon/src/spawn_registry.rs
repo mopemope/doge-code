@@ -27,11 +27,14 @@ use {
 static CHILDREN: Mutex<BTreeMap<Pid, Registration>> = Mutex::new(BTreeMap::new());
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static GENERATION: Mutex<Option<Generation>> = Mutex::new(None);
 
 /// Only installed by the dedicated daemon, never by an embedded server.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct GenerationGuard;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl GenerationGuard {
     pub(crate) fn install(generation: Generation) -> Self {
         #[cfg(not(target_os = "linux"))]
@@ -51,12 +54,14 @@ impl GenerationGuard {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for GenerationGuard {
     fn drop(&mut self) {
         active_generation().take();
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn active_generation() -> std::sync::MutexGuard<'static, Option<Generation>> {
     GENERATION
         .lock()
@@ -78,12 +83,23 @@ pub(crate) fn supervised_cgroup(path: &std::path::Path) -> bool {
         .is_some_and(|generation| generation.containment.supervised(path))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn previous_providers() -> PreviousProviders {
     active_generation()
         .as_ref()
         .map_or_else(PreviousProviders::new, Generation::previous_providers)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn maintain_generation() {
+    if let Some(generation) = active_generation().as_mut()
+        && let Err(error) = generation.maintain()
+    {
+        tracing::warn!(error_kind = ?error.kind(), "could not maintain generation records");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn record_spawn(pid: Pid, agent_id: Option<AgentId>) -> io::Result<Option<Identity>> {
     let mut generation = active_generation();
     let Some(generation) = generation.as_mut() else {
@@ -118,6 +134,16 @@ fn prepare_migration(command: &mut tokio::process::Command) -> Option<PipeReader
         });
     }
     Some(reader)
+}
+
+#[cfg(target_os = "linux")]
+fn migration_failed(reader: &mut impl Read) -> bool {
+    loop {
+        match reader.read(&mut [0]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return !matches!(result, Ok(0)),
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -199,7 +225,7 @@ impl Command {
         drop(self.0);
         #[cfg(target_os = "linux")]
         if let Some(mut reader) = migration
-            && !matches!(reader.read(&mut [0]), Ok(0))
+            && migration_failed(&mut reader)
             && let Some(generation) = active_generation().as_mut()
         {
             generation

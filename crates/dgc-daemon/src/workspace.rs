@@ -239,14 +239,15 @@ fn tail(text: &str, max: usize) -> &str {
 
 pub(crate) fn local_command(program: &str, cwd: &Path) -> Command {
     Command::new(program).configure(|command| {
-        // Ignore repository-selection variables inherited from the parent.
+        // Git must use the repository and config selected by this operation.
+        for (key, _) in std::env::vars_os() {
+            if dgc_protocol::is_git_repository_env(key.as_encoded_bytes()) {
+                command.env_remove(key);
+            }
+        }
         command
             .current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_COMMON_DIR")
             .stdin(Stdio::null())
             .kill_on_drop(true);
     })

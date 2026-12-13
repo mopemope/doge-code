@@ -351,15 +351,12 @@ pub fn spawn_daemon(paths: &DaemonPaths, exe: &Path) -> Result<(), ClientError> 
     {
         command.env("DGC_STATE_ROOT", std::path::absolute(root)?);
     }
+    for (key, _) in std::env::vars_os() {
+        if dgc_protocol::is_git_repository_env(key.as_encoded_bytes()) {
+            command.env_remove(key);
+        }
+    }
     for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_PREFIX",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_NAMESPACE",
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
         "DGC_SUPERVISED",

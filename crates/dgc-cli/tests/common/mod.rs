@@ -17,6 +17,17 @@ pub use executable::write_script;
 pub const CLAUDE_VERSION: &str = "2.1.346 (Claude Code)";
 pub const CODEX_VERSION: &str = "codex-cli 0.173.0";
 
+pub fn unsupervised_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_remove("DGC_LOG")
+        .env_remove("DGC_SUPERVISED")
+        .env_remove("DGC_WORKSPACE_ID")
+        .env_remove("DGC_WORKSPACE_PATH")
+        .env_remove("DGC_SCRIPT_NAME");
+    command
+}
+
 /// The fake provider is built next to `dgc` by a workspace build.
 pub fn fake_provider() -> PathBuf {
     let fake = Path::new(env!("CARGO_BIN_EXE_dgc")).with_file_name("dgc-fake-provider");
@@ -64,11 +75,10 @@ impl TestEnv {
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dgc"));
+        let mut command = unsupervised_command(env!("CARGO_BIN_EXE_dgc"));
         command
             .args(args)
             .env("DGC_STATE_ROOT", self.dir.path())
-            .env_remove("DGC_LOG")
             .stdin(Stdio::null());
         command
     }

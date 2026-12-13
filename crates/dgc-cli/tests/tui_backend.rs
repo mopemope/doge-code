@@ -88,7 +88,7 @@ impl Harness {
         write_script(
             &exe,
             &format!(
-                "#!/bin/sh\nunset DGC_LOG\nDGC_STATE_ROOT='{}' exec '{}' \"$@\"\n",
+                "#!/bin/sh\nunset DGC_LOG DGC_SUPERVISED DGC_WORKSPACE_ID DGC_WORKSPACE_PATH DGC_SCRIPT_NAME\nDGC_STATE_ROOT='{}' exec '{}' \"$@\"\n",
                 env.dir.path().display(),
                 env!("CARGO_BIN_EXE_dgc")
             ),
