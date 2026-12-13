@@ -83,6 +83,7 @@ fn init_logging() {
 }
 
 async fn run_foreground(paths: &DaemonPaths) -> CliResult<ExitCode> {
+    dgc_client::check_daemon_start_allowed()?;
     init_logging();
     let config = DaemonConfig::load(&paths.config_file)?;
     let (shutdown, _keepalive) = watch::channel(false);

@@ -63,6 +63,8 @@ pub enum ClientError {
     Closed,
     #[error("daemon did not answer the handshake in time")]
     HelloTimeout,
+    #[error("dgc daemon is not running; supervised processes cannot start it")]
+    SupervisedAutostart,
     #[error(
         "the running daemon is from another dgc version (daemon protocol version {daemon_version}, client protocol version {client}). Run `dgc daemon stop`. The next command starts a new daemon.",
         daemon_version = .daemon.map_or_else(|| "unknown".to_owned(), |version| version.to_string())
@@ -314,10 +316,20 @@ fn daemon_log_path(paths: &DaemonPaths) -> PathBuf {
     paths.state_dir.join("daemon.log")
 }
 
+/// Check the marker inherited from a daemon-managed process.
+pub fn check_daemon_start_allowed() -> Result<(), ClientError> {
+    if std::env::var_os("DGC_SUPERVISED").is_some_and(|value| !value.is_empty()) {
+        return Err(ClientError::SupervisedAutostart);
+    }
+    Ok(())
+}
+
 /// Start `exe daemon run` in a new session with stdin from `/dev/null` and
-/// output appended to `<state_dir>/daemon.log`. The environment (including
-/// `DGC_STATE_ROOT`) is inherited. The child is not waited for.
+/// output appended to `<state_dir>/daemon.log`. Inherit the caller's
+/// environment except for repository context and supervised-child markers.
+/// The child is not waited for.
 pub fn spawn_daemon(paths: &DaemonPaths, exe: &Path) -> Result<(), ClientError> {
+    check_daemon_start_allowed()?;
     ensure_private_dir(&paths.state_dir)?;
     let log = OpenOptions::new()
         .create(true)
@@ -330,9 +342,33 @@ pub fn spawn_daemon(paths: &DaemonPaths, exe: &Path) -> Result<(), ClientError> 
     let mut command = Command::new(exe);
     command
         .args(["daemon", "run"])
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(stderr_log);
+    if let Some(root) = std::env::var_os("DGC_STATE_ROOT").filter(|root| !root.is_empty())
+        && Path::new(&root).is_relative()
+    {
+        command.env("DGC_STATE_ROOT", std::path::absolute(root)?);
+    }
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "DGC_SUPERVISED",
+        "DGC_WORKSPACE_ID",
+        "DGC_WORKSPACE_PATH",
+        "DGC_SCRIPT_NAME",
+    ] {
+        command.env_remove(key);
+    }
     // SAFETY: the closure runs between fork and exec and only calls setsid,
     // which is async-signal-safe and touches no memory shared with the parent.
     unsafe {

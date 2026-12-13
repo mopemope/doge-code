@@ -109,9 +109,11 @@ sets the level (default `info`). Only one daemon runs per state directory.
 Providers: at start the daemon uses `claude_path` / `codex_path` from
 `<config>/config.toml` (absolute paths), or else finds `claude` / `codex` on its
 own `PATH`, and runs `--version` once. A provider that is not found cannot run
-agents. Providers inherit the daemon's environment, and a daemon started on
-demand inherits the environment of the command that started it; to change the
-environment, restart the daemon.
+agents. Providers inherit the daemon's environment. A daemon started on demand
+starts in `/` and inherits its caller's environment after removing Git
+repository variables, Claude nesting markers, and dgc's workspace and
+supervision markers. Provider configuration and credential variables stay in
+the inherited environment. To change the environment, restart the daemon.
 
 If Claude exceeds the control-wait event backlog limit during initialization
 or an interrupt, dgc ends the provider session and marks the agent failed

@@ -89,6 +89,7 @@ impl Command {
     }
 
     pub(crate) fn spawn(mut self, agent: Option<AgentId>) -> io::Result<Child> {
+        self.0.env("DGC_SUPERVISED", "1");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut children = children();
         let raw = self.0.spawn()?;

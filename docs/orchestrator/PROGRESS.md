@@ -31,7 +31,7 @@
     - 2026-12-13 の再レビュー対応を完了。中断したスケジュール実行は調査用に残す。purge の退避と記録削除の順序をディレクトリ同期で永続化し、起動時の復元をテストした。`dgc purge --dry-run` の人間向け出力を `would purge ID` と `N would be purged, M skipped (dry run)` に変え、削除したと読めないようにした。
     - WP5 の macOS CI で 28,000 件の purge が応答待ちの 10 秒を超えた。ディレクトリ同期を最大 256 件にまとめ、負荷テストの 2 つの purge 呼び出しには 120 秒の待ち時間を設定した。
     - WP5 は [PR #200](https://github.com/mopemope/doge-code/pull/200) で 2026-12-13 に develop へマージされた（`22d5b70`、macOS を含む CI 7 ジョブ成功）。
-  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。
+  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。 Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。次は世代記録と起動時の停止。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -855,6 +855,14 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-13 WP2 Task 1（Linux、Rust 1.99.0、偽 CLI のみ）。
+  - `bash scripts/verify.sh test supervised_environment_does_not_autostart` は修正前に `ls` が成功して 1 件失敗、修正後は 1 件成功。
+  - `bash scripts/verify.sh test daemon_start_refuses_supervised_environment` は修正前にソケットを bind して 1 件失敗、修正後は 1 件成功（`start`、`run`、`run --detach`）。
+  - `bash scripts/verify.sh test spawned_daemon_runs_from_root_without_repo_env` は修正前に cwd が呼び出し元で 1 件失敗、修正後は 1 件成功（相対指定の状態ルートでも確認）。
+  - `bash scripts/verify.sh test supervised_children_receive_marker` は修正前にプロバイダの目印が空で 1 件失敗、修正後は 1 件成功（偽プロバイダ、スクリプト、バージョンプローブ）。
+  - `cargo fmt --all` と `bash scripts/verify.sh guidance`（ガイド、ログ検査、Python 40 件）成功。
+
 
 - 2026-12-13 PR #200 の macOS CI。`b26000d` 以降、`purge_bounds_large_dry_run_and_real_batches` は通ったが、`accepts_connections_while_backfilling_archive_times` が補完完了の 10 秒待ちで失敗した（run 49116839353）。3,000 件の書き直しは、各書き込みでファイルとディレクトリを `F_FULLFSYNC` するため遅い。大量の記録を書くテストだけ `BULK_WAIT`（120 秒）にした。Linux では両テストとも成功。
 

@@ -122,14 +122,14 @@
 
 **Files:** `crates/dgc-client/src/lib.rs`、`crates/dgc-cli/src/commands/daemon.rs`、`crates/dgc-daemon/src/process.rs` または `spawn_registry.rs`（子への目印）、`crates/dgc-client` と `crates/dgc-cli/tests` のテスト、README
 
-- [ ] **テストを書く:**
+- [x] **テストを書く:**
   - `supervised_environment_does_not_autostart`: `DGC_SUPERVISED=1` で `dgc ls` を実行すると失敗し、デーモンが起動しない（ソケットも lock の pid も作られない）。エラー文を確かめる。
   - `daemon_start_refuses_supervised_environment`: `daemon start` と `daemon run` も拒否する。
   - `spawned_daemon_runs_from_root_without_repo_env`（Linux）: `GIT_DIR`、`CLAUDECODE`、`DGC_WORKSPACE_ID` を設定して自動起動する。デーモンの `/proc/<pid>/cwd` が `/` で、`/proc/<pid>/environ` にそれらがなく、`PATH` は残っていることを確かめる。
   - `supervised_children_receive_marker`: 偽プロバイダとスクリプトの環境に `DGC_SUPERVISED=1` がある。
-- [ ] 失敗することを確かめ、実装し、成功させる。
-- [ ] README の on-demand daemon の環境変数の説明を更新する。
-- [ ] Commit: `fix: refuse daemon autostart from supervised processes`
+- [x] 失敗することを確かめ、実装し、成功させる。
+- [x] README の on-demand daemon の環境変数の説明を更新する。
+- [x] Commit: `fix: refuse daemon autostart from supervised processes`
 
 ### Task 2: 世代の記録、起動時の停止、resume の拒否
 
