@@ -3,6 +3,10 @@
 //! possible, including children eventually reaped by Tokio after drop.
 use std::ffi::OsStr;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::io::{PipeReader, Read, pipe};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::process::{ExitStatus, Output};
 use std::time::Duration;
 
@@ -30,6 +34,7 @@ pub(crate) struct GenerationGuard;
 
 impl GenerationGuard {
     pub(crate) fn install(generation: Generation) -> Self {
+        #[cfg(not(target_os = "linux"))]
         tracing::warn!(
             reason = "unsupported",
             "using process groups for process containment"
@@ -38,9 +43,9 @@ impl GenerationGuard {
         Self
     }
 
-    pub(crate) fn finish(&self) -> io::Result<()> {
+    pub(crate) fn finish(&self, clean: bool) -> io::Result<()> {
         if let Some(generation) = active_generation().as_mut() {
-            generation.finish()?;
+            generation.finish(clean)?;
         }
         Ok(())
     }
@@ -59,7 +64,18 @@ fn active_generation() -> std::sync::MutexGuard<'static, Option<Generation>> {
 }
 
 pub(crate) fn containment() -> ContainmentStatus {
+    #[cfg(target_os = "linux")]
+    if let Some(generation) = active_generation().as_ref() {
+        return generation.containment_status();
+    }
     ContainmentStatus::process_groups(ContainmentReason::Unsupported)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn supervised_cgroup(path: &std::path::Path) -> bool {
+    active_generation()
+        .as_ref()
+        .is_some_and(|generation| generation.containment.supervised(path))
 }
 
 pub(crate) fn previous_providers() -> PreviousProviders {
@@ -80,6 +96,28 @@ fn record_spawn(pid: Pid, agent_id: Option<AgentId>) -> io::Result<Option<Identi
         agent_id,
     })?;
     Ok(Some(identity))
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_migration(command: &mut tokio::process::Command) -> Option<PipeReader> {
+    let mut generation = active_generation();
+    let containment = &mut generation.as_mut()?.containment;
+    let procs = containment.migration_file()?;
+    let Ok((reader, writer)) = pipe() else {
+        containment.fall_back(ContainmentReason::MoveFailed);
+        return None;
+    };
+    // SAFETY: the closure owns both descriptors. In the child it only calls
+    // async-signal-safe write to migrate itself or report a failed move.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::write(procs.as_raw_fd(), c"0".as_ptr().cast(), 1) != 1 {
+                libc::write(writer.as_raw_fd(), c"1".as_ptr().cast(), 1);
+            }
+            Ok(())
+        });
+    }
+    Some(reader)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -154,7 +192,21 @@ impl Command {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut children = children();
         self.0.process_group(0);
-        let raw = self.0.spawn()?;
+        #[cfg(target_os = "linux")]
+        let migration = prepare_migration(&mut self.0);
+        let raw = self.0.spawn();
+        // Closing the parent's pipe writer makes EOF mean the child moved.
+        drop(self.0);
+        #[cfg(target_os = "linux")]
+        if let Some(mut reader) = migration
+            && !matches!(reader.read(&mut [0]), Ok(0))
+            && let Some(generation) = active_generation().as_mut()
+        {
+            generation
+                .containment
+                .fall_back(ContainmentReason::MoveFailed);
+        }
+        let raw = raw?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let key = if let Some(pid) = raw.id().and_then(|pid| Pid::try_from(pid).ok()) {
             let key = RegistrationKey {

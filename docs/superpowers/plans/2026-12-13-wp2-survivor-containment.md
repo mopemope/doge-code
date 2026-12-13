@@ -149,14 +149,14 @@
 
 **Files:** `crates/dgc-daemon/src/spawn_registry/linux.rs` または新規 `cgroup.rs`、`process.rs`（`pre_exec` での移動）、`peer/linux.rs`（分類）、`generation.rs`、テスト
 
-- [ ] **テストを書く**（cgroup を作れない環境では理由を表示して成功にする）:
+- [x] **テストを書く**（cgroup を作れない環境では理由を表示して成功にする）:
   - `cgroup_contains_setsid_escapes`: スクリプトが `setsid sleep` で抜けたプロセスを作る。デーモンを SIGKILL して再起動すると、それも止まっている。
   - `cgroup_peer_is_supervised`: 前世代の cgroup に残したプロセスからの接続を `Restricted` に分類する。cgroup のパスの判定は単体テストでも確かめる。
   - `cgroup_path_validation_rejects_foreign_paths`: `/sys/fs/cgroup` の外、`..`、`dgc-` 以外の名前、他人の所有を拒否する。
   - `cgroup_is_removed_on_clean_shutdown`
   - `falls_back_to_process_groups_when_cgroup_unavailable`: 書けない cgroup を注入し、`containment` が `process_groups` になって警告が出る。
-- [ ] 失敗することを確かめ、実装し、成功させる。
-- [ ] Commit: `fix(daemon): contain supervised processes in a cgroup on Linux`
+- [x] 失敗することを確かめ、実装し、成功させる。
+- [x] Commit: `fix(daemon): contain supervised processes in a cgroup on Linux`
 
 ### Task 4: 文書と実地確認
 

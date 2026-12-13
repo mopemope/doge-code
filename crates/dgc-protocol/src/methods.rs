@@ -477,12 +477,20 @@ pub enum ContainmentMode {
 #[serde(rename_all = "snake_case")]
 pub enum ContainmentReason {
     Unsupported,
+    PermissionDenied,
+    KillUnavailable,
+    CreateFailed,
+    MoveFailed,
 }
 
 impl ContainmentReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Unsupported => "unsupported",
+            Self::PermissionDenied => "permission_denied",
+            Self::KillUnavailable => "kill_unavailable",
+            Self::CreateFailed => "create_failed",
+            Self::MoveFailed => "move_failed",
         }
     }
 }

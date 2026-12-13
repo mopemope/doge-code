@@ -4,15 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dgc_protocol::ids::AgentId;
+#[cfg(target_os = "linux")]
+use dgc_protocol::methods::ContainmentStatus;
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+use crate::cgroup::{Cgroup, Containment, Planned};
 use crate::paths::{ensure_private_dir, open_owned_dir};
 use crate::peer::Pid;
 #[cfg(target_os = "linux")]
@@ -84,6 +88,8 @@ pub(crate) type PreviousProviders = BTreeMap<AgentId, Vec<Identity>>;
 pub(crate) struct Generation {
     file: File,
     survivors: Vec<Record>,
+    #[cfg(target_os = "linux")]
+    pub(crate) containment: Containment,
 }
 
 impl Generation {
@@ -93,17 +99,46 @@ impl Generation {
         let dir = open_owned_dir(&run)?;
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         let previous = Previous::read(&dir, deadline)?;
+        #[cfg(target_os = "linux")]
+        let previous_cgroup = previous
+            .cgroup
+            .as_deref()
+            .and_then(|path| Cgroup::stop_previous(path, deadline));
         let survivors = previous.stop(deadline)?;
         let daemon = Identity::read(std::process::id() as Pid)?;
+        let mut random = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
         let header = Header {
-            generation: uuid::Uuid::new_v4().simple().to_string(),
+            generation: uuid::Uuid::from_bytes(random).simple().to_string(),
             pid: daemon.pid,
             started: daemon.started,
             cgroup: None,
             clean: false,
         };
+        #[cfg(target_os = "linux")]
+        let (file, containment) = {
+            let mut header = header;
+            let planned = Planned::new(&header.generation);
+            // Publish the name before mkdir so a crash between creation and
+            // the first spawn still leaves a usable cgroup record.
+            header.cgroup = planned.as_ref().ok().map(|group| group.path().to_owned());
+            let file = replace(&dir, &header, &survivors, deadline)?;
+            let containment = Containment::new(planned.and_then(Planned::create), previous_cgroup);
+            let file = if containment.current.is_none() && header.cgroup.take().is_some() {
+                replace(&dir, &header, &survivors, deadline)?
+            } else {
+                file
+            };
+            (file, containment)
+        };
+        #[cfg(not(target_os = "linux"))]
         let file = replace(&dir, &header, &survivors, deadline)?;
-        Ok(Self { file, survivors })
+        Ok(Self {
+            file,
+            survivors,
+            #[cfg(target_os = "linux")]
+            containment,
+        })
     }
 
     pub(crate) fn previous_providers(&self) -> PreviousProviders {
@@ -132,18 +167,46 @@ impl Generation {
         Ok(())
     }
 
-    pub(crate) fn finish(&mut self) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn containment_status(&self) -> ContainmentStatus {
+        self.containment.status_snapshot()
+    }
+
+    pub(crate) fn finish(&mut self, clean: bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(group) = &self.containment.current {
+            group.remove(Instant::now() + Duration::from_millis(500))?;
+            self.containment.current = None;
+        }
+        #[cfg(target_os = "linux")]
+        let clean = clean
+            && self.containment.previous.as_ref().is_none_or(|group| {
+                group
+                    .remove(Instant::now() + Duration::from_millis(500))
+                    .is_ok()
+            });
         // Carry verified survivors across another restart until they exit.
-        if self.survivors.iter().all(|record| !record.identity.alive()) {
+        if clean && self.survivors.iter().all(|record| !record.identity.alive()) {
             write_line(&mut self.file, &Entry::Clean { clean: true })?;
         }
         Ok(())
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for Generation {
+    fn drop(&mut self) {
+        if let Some(group) = &self.containment.current {
+            let _ = group.remove(Instant::now() + POLL);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Previous {
     records: BTreeMap<Identity, Record>,
+    #[cfg(target_os = "linux")]
+    cgroup: Option<PathBuf>,
 }
 
 impl Previous {
@@ -171,8 +234,17 @@ impl Previous {
             clean = false;
             if header {
                 header = false;
-                if !complete || serde_json::from_slice::<Header>(&line).is_err() {
-                    invalid += 1;
+                match complete
+                    .then(|| serde_json::from_slice::<Header>(&line).ok())
+                    .flatten()
+                {
+                    Some(_record) => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            previous.cgroup = _record.cgroup;
+                        }
+                    }
+                    None => invalid += 1,
                 }
                 continue;
             }
@@ -194,7 +266,7 @@ impl Previous {
             tracing::warn!(count = invalid, "ignored malformed generation records");
         }
         if clean {
-            previous.records.clear();
+            return Ok(Self::default());
         }
         Ok(previous)
     }

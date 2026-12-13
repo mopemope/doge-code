@@ -6,7 +6,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::net::UnixStream;
 
 use super::{ConnectionContext, Pid, ProcessInfo, classify};
-use crate::spawn_registry::provider_for;
+use crate::cgroup::membership_path;
+use crate::spawn_registry::{provider_for, supervised_cgroup};
 
 pub(crate) struct Peer {
     pid: Option<Pid>,
@@ -53,7 +54,13 @@ impl Peer {
         if proc_pid != Some(daemon) {
             return ConnectionContext::Restricted;
         }
-        match self.proof {
+        // Collect membership before the ancestry walk's final identity check.
+        // A failed membership read leaves the ancestry result in force.
+        let confined = self.pid.is_some_and(|pid| {
+            fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                .is_ok_and(|contents| membership_path(&contents).is_some_and(supervised_cgroup))
+        });
+        let context = match self.proof {
             PeerProof::PidFd(fd) => {
                 classify(self.pid, daemon, None, process_info, provider_for, || {
                     pidfd_alive(&fd)
@@ -69,6 +76,11 @@ impl Peer {
                 || true,
             ),
             PeerProof::Unavailable => ConnectionContext::Restricted,
+        };
+        if confined && context == ConnectionContext::User {
+            ConnectionContext::Restricted
+        } else {
+            context
         }
     }
 }

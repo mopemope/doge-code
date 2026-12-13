@@ -479,10 +479,14 @@ pub(crate) async fn run_daemon_with_cleanup(
     scripts.shutdown_all(STOP_GRACE).await;
     agents.shutdown_all(AGENT_SHUTDOWN_GRACE).await;
     // Retain the instance lock until the dedicated daemon finishes cleanup.
-    let cleanup_result = cleanup.await.and_then(|()| match &generation {
-        Some(generation) => generation.finish(),
+    let cleanup_result = cleanup.await;
+    let generation_result = match &generation {
+        Some(generation) => generation.finish(cleanup_result.is_ok()),
         None => Ok(()),
-    });
+    };
+    if let Err(error) = &generation_result {
+        tracing::warn!(error_kind = ?error.kind(), "could not finish process generation cleanup");
+    }
 
     match fs::remove_file(&paths.socket) {
         Ok(()) => {}
@@ -490,7 +494,9 @@ pub(crate) async fn run_daemon_with_cleanup(
         Err(err) => tracing::warn!(%err, "could not remove the socket file"),
     }
     tracing::info!("daemon stopped");
-    cleanup_result.map_err(DaemonError::from)
+    cleanup_result
+        .and(generation_result)
+        .map_err(DaemonError::from)
 }
 
 async fn run_retention(

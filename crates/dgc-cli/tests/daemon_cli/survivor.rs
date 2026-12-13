@@ -237,17 +237,31 @@ fn supervised_children_receive_marker() {
     }
 }
 
-fn foreground(env: &TestEnv) -> ChildGuard {
-    ChildGuard(
+struct Foreground<'a>(Child, &'a TestEnv);
+
+impl Drop for Foreground<'_> {
+    fn drop(&mut self) {
+        if self.0.try_wait().is_ok_and(|status| status.is_some()) {
+            return;
+        }
+        let _ = run(self.1, &["daemon", "stop"]);
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn foreground(env: &TestEnv) -> Foreground<'_> {
+    Foreground(
         command(env, &["daemon", "run"])
             .stdout(Stdio::null())
             .stderr(fs::File::create(env.dir.path().join("foreground.log")).expect("daemon log"))
             .spawn()
             .expect("start foreground daemon"),
+        env,
     )
 }
 
-fn wait_for_daemon(env: &TestEnv, daemon: &mut ChildGuard) {
+fn wait_for_daemon(env: &TestEnv, daemon: &mut Foreground<'_>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -263,7 +277,7 @@ fn wait_for_daemon(env: &TestEnv, daemon: &mut ChildGuard) {
     });
 }
 
-fn stop_daemon(env: &TestEnv, daemon: &mut ChildGuard) {
+fn stop_daemon(env: &TestEnv, daemon: &mut Foreground<'_>) {
     assert_success(&run(env, &["daemon", "stop"]));
     until("foreground daemon did not exit", || {
         daemon
@@ -604,4 +618,227 @@ fn daemon_status_reports_containment() {
         other => panic!("missing containment mode: {other:?}"),
     }
     stop_daemon(&env, &mut daemon);
+}
+
+#[cfg(target_os = "linux")]
+mod cgroups {
+    use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    fn cgroup_of(pid: impl std::fmt::Display) -> Option<PathBuf> {
+        let proc_path = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let path = proc_path
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))?;
+        Some(Path::new("/sys/fs/cgroup").join(path))
+    }
+
+    fn try_cgroup(env: &TestEnv) -> Option<KnownCgroup> {
+        let status = json_output(&run(env, &["--json", "daemon", "status"]));
+        let containment = &status["containment"];
+        if containment["mode"] != "cgroup" {
+            let reason = containment["reason"].as_str().expect("fallback reason");
+            if reason == "unsupported"
+                && let Some(parent) = cgroup_of("self")
+                && parent.join("cgroup.kill").exists()
+            {
+                let c_path = CString::new(parent.as_os_str().as_bytes()).expect("cgroup path");
+                // SAFETY: c_path is a terminated string; access only checks permission.
+                assert_ne!(
+                    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) },
+                    0,
+                    "daemon reported unsupported although its own cgroup is writable"
+                );
+            }
+            eprintln!("skipping cgroup operations: {reason}");
+            return None;
+        }
+        let journal = generation(env);
+        let header: Value =
+            serde_json::from_str(journal.lines().next().expect("header")).expect("header JSON");
+        let path = PathBuf::from(header["cgroup"].as_str().expect("generation cgroup"));
+        assert_eq!(path.parent(), cgroup_of("self").as_deref());
+        assert!(
+            path.file_name()
+                .expect("cgroup name")
+                .as_encoded_bytes()
+                .starts_with(b"dgc-")
+        );
+        Some(KnownCgroup(path))
+    }
+
+    struct KnownCgroup(PathBuf);
+
+    impl Drop for KnownCgroup {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir(&self.0)
+                && !matches!(error.kind(), std::io::ErrorKind::NotFound)
+            {
+                eprintln!(
+                    "cgroup cleanup will finish with daemon shutdown: {}",
+                    error.kind()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cgroup_contains_setsid_escapes() {
+        let env = TestEnv::new();
+        let project = env.dir.path().join("project");
+        fs::create_dir(&project).expect("project directory");
+        // The startup probe exercises migration before deciding whether to skip.
+        write_provider(&env, "", &common::scenario("claude_turn"));
+        let mut daemon = foreground(&env);
+        wait_for_daemon(&env, &mut daemon);
+        let Some(cgroup) = try_cgroup(&env) else {
+            return;
+        };
+        let workspace = workspace(&env, &project);
+        start_script(
+            &env,
+            &project,
+            &workspace,
+            "/usr/bin/setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > escaped.pid; exec /bin/sleep 60' & wait",
+        );
+        let child = ObservedProcess::from_file(&project.join("escaped.pid"));
+        assert_eq!(
+            cgroup_of(child.pid),
+            Some(cgroup.0.clone()),
+            "setsid escaped cgroup"
+        );
+        // SAFETY: getsid only queries the observed test child.
+        assert_eq!(unsafe { libc::getsid(child.pid) }, child.pid);
+        daemon.0.kill().expect("SIGKILL daemon");
+        daemon.0.wait().expect("reap daemon");
+        assert!(child.alive(), "test requires a survivor");
+        let mut restarted = foreground(&env);
+        wait_for_daemon(&env, &mut restarted);
+        assert!(!child.alive(), "detached child survived daemon restart");
+        assert!(!cgroup.0.exists(), "previous cgroup remained");
+        stop_daemon(&env, &mut restarted);
+    }
+
+    #[test]
+    fn cgroup_peer_is_supervised() {
+        let env = TestEnv::new();
+        let project = env.dir.path().join("project");
+        fs::create_dir(&project).expect("project directory");
+        write_provider(&env, "", &common::scenario("claude_turn"));
+        let mut daemon = foreground(&env);
+        wait_for_daemon(&env, &mut daemon);
+        let Some(cgroup) = try_cgroup(&env) else {
+            return;
+        };
+        let kill_file = cgroup.0.join("cgroup.kill");
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping cgroup.kill permission injection as root");
+            return;
+        }
+        let Ok(original) = fs::metadata(&kill_file).map(|meta| meta.permissions()) else {
+            eprintln!("skipping permission injection: cgroup.kill metadata unavailable");
+            return;
+        };
+        if let Err(error) = fs::set_permissions(&kill_file, fs::Permissions::from_mode(0o400)) {
+            eprintln!("skipping permission injection: {}", error.kind());
+            return;
+        }
+        struct RestorePermissions(PathBuf, fs::Permissions);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let restore = RestorePermissions(kill_file, original);
+
+        let workspace = workspace(&env, &project);
+        let checker = project.join("check-peer");
+        common::write_script(
+            &checker,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > escaped.pid\n\
+            while [ ! -f check ]; do /bin/sleep 0.05; done\n\
+            '{}' script ls --workspace '{}' > result 2>&1\n",
+                env!("CARGO_BIN_EXE_dgc"),
+                workspace
+            ),
+            0o700,
+        );
+        start_script(
+            &env,
+            &project,
+            &workspace,
+            "/usr/bin/setsid ./check-peer & wait",
+        );
+        let child = ObservedProcess::from_file(&project.join("escaped.pid"));
+        assert_eq!(cgroup_of(child.pid), Some(cgroup.0.clone()));
+        daemon.0.kill().expect("SIGKILL daemon");
+        daemon.0.wait().expect("reap daemon");
+        let mut restarted = foreground(&env);
+        wait_for_daemon(&env, &mut restarted);
+        assert!(
+            child.alive(),
+            "cgroup.kill failure must leave the setsid child for classification"
+        );
+        fs::write(project.join("check"), b"").expect("trigger the connection");
+        until("surviving cgroup peer did not exit", || !child.alive());
+        let reply = fs::read_to_string(project.join("result")).expect("peer reply");
+        assert!(
+            reply.contains(&dgc_protocol::rpc::FORBIDDEN.to_string()),
+            "{reply}"
+        );
+        drop(restore);
+        stop_daemon(&env, &mut restarted);
+    }
+
+    #[test]
+    fn cgroup_path_validation_rejects_foreign_paths() {
+        let env = TestEnv::new();
+        let outside = env.dir.path().join("dgc-outside");
+        fs::create_dir(&outside).expect("outside directory");
+        let kill = outside.join("cgroup.kill");
+        let procs = outside.join("cgroup.procs");
+        fs::write(&kill, b"kill sentinel").expect("outside kill sentinel");
+        fs::write(&procs, b"procs sentinel").expect("outside procs sentinel");
+        write_generation(&env, json!({"remove":{"pid": 2, "started": 0}}), false);
+        let path = generation_path(&env);
+        let prior = generation(&env);
+        let (header, records) = prior.split_once('\n').expect("header line");
+        let mut header: Value = serde_json::from_str(header).expect("header JSON");
+        header["cgroup"] = json!(outside);
+        fs::write(&path, format!("{header}\n{records}")).expect("tamper with generation");
+        let mut daemon = foreground(&env);
+        wait_for_daemon(&env, &mut daemon);
+        assert_eq!(
+            fs::read(&kill).expect("outside kill file"),
+            b"kill sentinel"
+        );
+        assert_eq!(
+            fs::read(&procs).expect("outside procs file"),
+            b"procs sentinel"
+        );
+        let log = fs::read_to_string(env.dir.path().join("foreground.log")).expect("daemon log");
+        assert!(log.contains("rejected previous generation cgroup"), "{log}");
+        stop_daemon(&env, &mut daemon);
+    }
+
+    #[test]
+    fn cgroup_is_removed_on_clean_shutdown() {
+        let env = TestEnv::new();
+        write_provider(&env, "", &common::scenario("claude_turn"));
+        let mut daemon = foreground(&env);
+        wait_for_daemon(&env, &mut daemon);
+        let Some(cgroup) = try_cgroup(&env) else {
+            return;
+        };
+        assert!(cgroup.0.exists(), "generation cgroup was never created");
+        stop_daemon(&env, &mut daemon);
+        assert!(
+            !cgroup.0.exists(),
+            "generation cgroup remained after clean shutdown"
+        );
+        assert_eq!(generation(&env).lines().last(), Some("{\"clean\":true}"));
+    }
 }
