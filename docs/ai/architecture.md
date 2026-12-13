@@ -68,11 +68,16 @@ lock.
   saves `archived_at` in RFC 3339. Backfill fills missing dates before the
   configured retention pass and defers if the clock is earlier than the
   newest creation date. Purge validates descendant protection against a
-  creation generation. It detaches the state directory into `.purging-*`
-  and unlinks the archived record under the lifecycle and log locks.
-  Recursive removal happens on a blocking worker after lock release.
-  Startup completes safe interrupted unlinks and cleans up staged state
-  without following symlinks.
+  creation generation.
+  Purge は最大 256 件ずつ処理する。各対象の状態をライフサイクルとログの排他内で
+  `.purging-*` に退避し、`agents` を一度同期してから、同じ排他を対象ごとに
+  取り直して記録を削除する。再度ディレクトリを同期し、排他外で退避先を削除する。
+  退避中も記録を参照でき、履歴は空になる。引き継ぎは `NOT_FOUND` を返し、
+  購読は記録が消えた時点で終了する。
+  同じ対象を同時に処理する purge は予約済みの ID をスキップする。
+  最初の同期が失敗した組の記録は残り、起動時に回復する。起動時は残った記録の
+  安全条件を再確認し、削除または復元を同期してから退避先を片付ける。
+  退避先の削除でシンボリックリンクをたどらない。
 - **Schedules** (`schedule/manager.rs`). New-agent schedules may set
   `archive_when_done` to archive successful runs after their normal idle
   stop. The setting defaults to false. Failed and interrupted runs keep

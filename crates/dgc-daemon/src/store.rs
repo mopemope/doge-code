@@ -81,6 +81,10 @@ struct EnvelopeIn {
 #[derive(Debug, Clone)]
 pub struct Store {
     state_dir: PathBuf,
+    #[cfg(test)]
+    pub(crate) purge_syncs: std::sync::Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) fail_purge_sync_at: std::sync::Arc<AtomicU64>,
 }
 
 impl Store {
@@ -100,6 +104,10 @@ impl Store {
         }
         Ok(Self {
             state_dir: state_dir.to_owned(),
+            #[cfg(test)]
+            purge_syncs: Default::default(),
+            #[cfg(test)]
+            fail_purge_sync_at: Default::default(),
         })
     }
 
@@ -224,47 +232,49 @@ impl Store {
         Ok(agents)
     }
 
-    /// The caller has verified that the agent is archived and excluded its
-    /// writers. Detach the state before unlinking the record. The caller can
-    /// remove the detached directory after releasing its locks.
-    pub(crate) fn stage_agent_purge(&self, id: &AgentId) -> Result<Option<PathBuf>, StoreError> {
+    /// 呼び出し元が書き込みを排他して状態を退避する。記録を削除する前に
+    /// agents ディレクトリを同期する。
+    pub(crate) fn detach_agent_state(&self, id: &AgentId) -> Result<Option<PathBuf>, StoreError> {
         let agents = self.owned_agents_dir()?;
         let dir = agents.join(id.as_str());
-        let trash = match fs::symlink_metadata(&dir) {
+        match fs::symlink_metadata(&dir) {
             Ok(meta) if meta.is_dir() => {
                 let trash = agents.join(format!(
                     "{PURGE_TRASH_PREFIX}{id}-{}",
                     uuid::Uuid::new_v4().simple()
                 ));
                 fs::rename(&dir, &trash).map_err(io_err(&dir))?;
-                Some(trash)
+                Ok(Some(trash))
             }
             Ok(meta) if meta.file_type().is_symlink() => {
                 fs::remove_file(&dir).map_err(io_err(&dir))?;
-                None
+                Ok(None)
             }
-            Ok(_) => {
-                return Err(io_err(&dir)(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    "agent state is not a directory",
-                )));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(io_err(&dir)(err)),
-        };
-        // Make detachment durable before unlinking the record.
-        sync_dir(&agents)?;
-        if let Err(err) = self.remove(AGENTS_DIR, id.as_str()) {
-            if let Some(trash) = &trash
-                && let Err(restore) = fs::rename(trash, &dir)
+            Ok(_) => Err(io_err(&dir)(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "agent state is not a directory",
+            ))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_err(&dir)(err)),
+        }
+    }
+
+    /// 退避の永続化後に記録を削除する。削除に失敗した場合は、呼び出し元の
+    /// ログ排他内で状態ディレクトリを元に戻す。
+    pub(crate) fn unlink_purged_agent(
+        &self,
+        id: &AgentId,
+        trash: Option<&Path>,
+    ) -> Result<(), StoreError> {
+        if let Err(err) = self.remove_purged_record(id) {
+            if let Some(trash) = trash
+                && let Err(restore) = Self::restore_purge_trash(trash, id)
             {
-                tracing::warn!(agent_id = %id, error_kind = ?restore.kind(), "could not restore staged agent state");
+                tracing::warn!(agent_id = %id, error_kind = restore.kind(), "could not restore staged agent state");
             }
             return Err(err);
         }
-        // Leave the staged directory for startup cleanup if this fails.
-        sync_dir(&agents)?;
-        Ok(trash)
+        Ok(())
     }
 
     pub(crate) fn purge_trash(&self) -> Result<Vec<PathBuf>, StoreError> {
@@ -312,12 +322,20 @@ impl Store {
     }
 
     pub(crate) fn remove_purged_record(&self, id: &AgentId) -> Result<(), StoreError> {
-        self.remove(AGENTS_DIR, id.as_str())?;
-        self.sync_agents_dir()
+        self.remove(AGENTS_DIR, id.as_str()).map(drop)
     }
 
     pub(crate) fn sync_agents_dir(&self) -> Result<(), StoreError> {
-        sync_dir(&self.state_dir.join(AGENTS_DIR))
+        let dir = self.state_dir.join(AGENTS_DIR);
+        #[cfg(test)]
+        if self.purge_syncs.fetch_add(1, Ordering::Relaxed) + 1
+            == self.fail_purge_sync_at.load(Ordering::Relaxed)
+        {
+            return Err(io_err(&dir)(io::Error::other(
+                "injected purge sync failure",
+            )));
+        }
+        sync_dir(&dir)
     }
 
     pub(crate) fn restore_purge_trash(trash: &Path, id: &AgentId) -> Result<(), StoreError> {

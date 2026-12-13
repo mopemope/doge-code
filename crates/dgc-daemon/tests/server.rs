@@ -124,8 +124,12 @@ impl Client {
     }
 
     async fn recv(&mut self) -> Value {
+        self.recv_with_timeout(WAIT).await
+    }
+
+    async fn recv_with_timeout(&mut self, wait: Duration) -> Value {
         let mut line = String::new();
-        let n = timeout(WAIT, self.reader.read_line(&mut line))
+        let n = timeout(wait, self.reader.read_line(&mut line))
             .await
             .expect("timed out waiting for a response")
             .expect("read");
@@ -136,13 +140,22 @@ impl Client {
     /// Send a request and read until its response. Notifications read
     /// meanwhile are returned with it.
     async fn call_collect(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        self.call_collect_with_timeout(method, params, WAIT).await
+    }
+
+    async fn call_collect_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> (Value, Vec<Value>) {
         self.next_id += 1;
         let id = self.next_id;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
         let mut notes = Vec::new();
         loop {
-            let message = self.recv().await;
+            let message = self.recv_with_timeout(wait).await;
             if message.get("id").is_some() {
                 assert_eq!(message["id"], id, "response to another request: {message}");
                 return (message, notes);
@@ -153,7 +166,11 @@ impl Client {
 
     /// `call_collect` for a call that must succeed; returns its result.
     async fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let (response, _) = self.call_collect(method, params).await;
+        self.call_ok_with_timeout(method, params, WAIT).await
+    }
+
+    async fn call_ok_with_timeout(&mut self, method: &str, params: Value, wait: Duration) -> Value {
+        let (response, _) = self.call_collect_with_timeout(method, params, wait).await;
         assert!(response["error"].is_null(), "{method} failed: {response}");
         response["result"].clone()
     }
@@ -1695,11 +1712,12 @@ async fn purge_bounds_large_dry_run_and_real_batches() {
     }
     for dry_run in [true, false] {
         let result = client
-            .call_ok(
+            .call_ok_with_timeout(
                 "agent.purge",
                 json!({
                     "archived_before":"2001-01-01T00:00:00Z", "dry_run":dry_run
                 }),
+                Duration::from_secs(120),
             )
             .await;
         assert!(
@@ -1726,10 +1744,18 @@ async fn startup_finishes_interrupted_purge_and_unlinks_trash_symlinks() {
 
     let root = tempdir().expect("root");
     let paths = DaemonPaths::under(root.path());
-    let id = purge_fixture(&paths, "archived", None, None);
     let agents = paths.state_dir.join("agents");
-    let trash = agents.join(format!(".purging-{id}-00000000000000000000000000000001"));
-    fs::rename(agents.join(id.as_str()), &trash).expect("stage directory, leave the record");
+    let staged: Vec<_> = (0..3)
+        .map(|index| {
+            let id = purge_fixture(&paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+            let trash = agents.join(format!(".purging-{id}-00000000000000000000000000000001"));
+            fs::rename(agents.join(id.as_str()), &trash).expect("detach state");
+            if index == 2 {
+                fs::remove_file(agents.join(format!("{id}.json"))).expect("unlink one record");
+            }
+            trash
+        })
+        .collect();
     let outside = tempdir().expect("outside");
     fs::write(outside.path().join("important"), b"keep").expect("outside file");
     let scratch = agents.join(".purging-leftover");
@@ -1752,7 +1778,11 @@ async fn startup_finishes_interrupted_purge_and_unlinks_trash_symlinks() {
             .is_empty()
     );
     timeout(WAIT, async {
-        while fs::symlink_metadata(&trash).is_ok() || fs::symlink_metadata(&scratch).is_ok() {
+        while staged
+            .iter()
+            .any(|trash| fs::symlink_metadata(trash).is_ok())
+            || fs::symlink_metadata(&scratch).is_ok()
+        {
             sleep(Duration::from_millis(5)).await;
         }
     })

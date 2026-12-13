@@ -76,6 +76,7 @@ const QUEUE_FILE: &str = "queue.json";
 const MAX_IDLE_LOG_HANDLES: usize = 64;
 /// Directory under the state dir holding agent records (same as `Store`).
 const AGENTS_DIR: &str = "agents";
+const PURGE_CHUNK_SIZE: usize = 256;
 
 /// Walk stored parent IDs, including archived intermediates. Bound the walk
 /// even when a malformed record contains a cycle.
@@ -712,6 +713,22 @@ impl PurgeSnapshot {
     }
 }
 
+/// 退避から組の処理終了まで対象を予約する。ログのスロットは二段階の間に
+/// 破棄されうるため、元から状態ディレクトリがない対象も ID で予約する。
+struct DetachedPurge<'a> {
+    id: &'a AgentId,
+    trash: Option<PathBuf>,
+    pending: &'a Mutex<HashSet<AgentId>>,
+}
+
+impl Drop for DetachedPurge<'_> {
+    fn drop(&mut self) {
+        lock(self.pending).remove(self.id);
+    }
+}
+
+type PurgeTarget<'a> = Result<Option<DetachedPurge<'a>>, PurgeSkipReason>;
+
 struct PurgeReport {
     result: AgentPurgeResult,
     remaining: usize,
@@ -771,6 +788,8 @@ type PurgeStageHook = Box<dyn FnMut(PurgeStage) + Send>;
 pub struct AgentManager {
     shared: Arc<Shared>,
     workspace_starts: Arc<WorkspaceStartGates>,
+    // live の排他内で予約し、同期の前に両方の排他を解放する。
+    pending_purges: Mutex<HashSet<AgentId>>,
     #[cfg(test)]
     handoff_prepared: Mutex<Option<oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -779,6 +798,8 @@ pub struct AgentManager {
     purge_snapshot_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     purge_staged: Mutex<Option<PurgeStageHook>>,
+    #[cfg(test)]
+    purge_before_unlink: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     adapters: HashMap<ProviderKind, Arc<dyn ProviderAdapter>>,
     timeouts: ProviderTimeouts,
     profiles: BTreeMap<String, ProfileConfig>,
@@ -846,6 +867,7 @@ impl AgentManager {
                 shutting_down: AtomicBool::new(false),
             }),
             workspace_starts: Arc::default(),
+            pending_purges: Mutex::default(),
             #[cfg(test)]
             handoff_prepared: Mutex::new(None),
             #[cfg(test)]
@@ -854,6 +876,8 @@ impl AgentManager {
             purge_snapshot_read: Mutex::new(None),
             #[cfg(test)]
             purge_staged: Mutex::new(None),
+            #[cfg(test)]
+            purge_before_unlink: Mutex::new(None),
             adapters,
             timeouts: ProviderTimeouts::default(),
             profiles: config.profiles,
@@ -1242,6 +1266,9 @@ impl AgentManager {
 
     fn handoff_source(&self, id: &AgentId) -> Result<(Agent, Workspace), AgentError> {
         let source = self.load(id)?;
+        if lock(&self.pending_purges).contains(id) {
+            return Err(AgentError::NotFound("agent"));
+        }
         let workspace = self.active_workspace(&source.workspace_id)?;
         if source.state == AgentState::Archived {
             return Err(AgentError::state(source.state));
@@ -1462,25 +1489,21 @@ impl AgentManager {
         let mut seen = HashSet::new();
         ids.retain(|id| seen.insert(id.clone()));
         let mut report = PurgeReport::new()?;
-        for id in ids {
-            let result = match snapshot.skip_reason(&id) {
-                Some(reason) => Err(reason),
-                None => self.stage_purge_target(&id, params.dry_run)?,
-            };
-            match result {
-                Ok(trash) => {
-                    if let Some(trash) = trash {
-                        #[cfg(test)]
-                        if let Some(mut staged) = lock(&self.purge_staged).take() {
-                            staged(PurgeStage::Cleanup);
-                        }
-                        if let Err(err) = self.shared.store.delete_purge_trash(&trash) {
-                            warn!(agent_id = %id, error_kind = err.kind(), "could not remove staged agent state");
-                        }
-                    }
-                    report.purged(id)?;
+        for ids in ids.chunks(PURGE_CHUNK_SIZE) {
+            let mut targets = Vec::with_capacity(ids.len());
+            for id in ids {
+                let result = match snapshot.skip_reason(id) {
+                    Some(reason) => Err(reason),
+                    None => self.stage_purge_target(id, params.dry_run)?,
+                };
+                targets.push(result);
+            }
+            self.finish_purge_chunk(&mut targets)?;
+            for (id, result) in ids.iter().cloned().zip(targets) {
+                match result {
+                    Ok(_) => report.purged(id)?,
+                    Err(reason) => report.skipped(PurgeSkipped { id, reason })?,
                 }
-                Err(reason) => report.skipped(PurgeSkipped { id, reason })?,
             }
         }
         Ok(report.result)
@@ -1521,28 +1544,17 @@ impl AgentManager {
         Ok(())
     }
 
-    fn stage_purge_target(
+    fn with_purge_locks<T>(
         &self,
         id: &AgentId,
-        dry_run: bool,
-    ) -> Result<Result<Option<PathBuf>, PurgeSkipReason>, AgentError> {
+        action: impl FnOnce(bool, &mut Option<EventLog>) -> T,
+    ) -> Result<T, AgentError> {
         loop {
             let live = lock(&self.shared.live);
             // A blocking RPC worker can outlive its connection. Once shutdown
             // starts, it cannot detach any additional state or records.
             self.check_purge_running()?;
-            match self.load(id) {
-                Ok(agent) if agent.state == AgentState::Archived && !live.contains_key(id) => {}
-                Ok(_) => return Ok(Err(PurgeSkipReason::NotArchived)),
-                Err(AgentError::NotFound(_)) => return Ok(Err(PurgeSkipReason::NotFound)),
-                Err(err) => {
-                    warn!(agent_id = %id, error_kind = err.kind(), "could not load purge target");
-                    return Ok(Err(PurgeSkipReason::Error));
-                }
-            }
-            if dry_run {
-                return Ok(Ok(None));
-            }
+            // archive がスロットを破棄するため、待機後も live の排他内で取得する。
             let slot = self.shared.log_slot(id);
             let mut log = match slot.try_lock() {
                 Ok(log) => log,
@@ -1555,28 +1567,132 @@ impl AgentManager {
                     continue;
                 }
             };
+            return Ok(action(live.contains_key(id), &mut log));
+        }
+    }
+
+    fn check_purge_target(&self, id: &AgentId, live: bool) -> Result<(), PurgeSkipReason> {
+        if lock(&self.pending_purges).contains(id) {
+            return Err(PurgeSkipReason::NotFound);
+        }
+        match self.load(id) {
+            Ok(agent) if agent.state == AgentState::Archived && !live => Ok(()),
+            Ok(_) => Err(PurgeSkipReason::NotArchived),
+            Err(AgentError::NotFound(_)) => Err(PurgeSkipReason::NotFound),
+            Err(err) => {
+                warn!(agent_id = %id, error_kind = err.kind(), "could not load purge target");
+                Err(PurgeSkipReason::Error)
+            }
+        }
+    }
+
+    fn stage_purge_target<'a>(
+        &'a self,
+        id: &'a AgentId,
+        dry_run: bool,
+    ) -> Result<PurgeTarget<'a>, AgentError> {
+        if dry_run {
+            let live = lock(&self.shared.live);
+            self.check_purge_running()?;
+            return Ok(self
+                .check_purge_target(id, live.contains_key(id))
+                .map(|()| None));
+        }
+        self.with_purge_locks(id, |live, log| {
+            self.check_purge_target(id, live)?;
             #[cfg(test)]
             if let Some(staged) = lock(&self.purge_staged).as_mut() {
                 staged(PurgeStage::Detach);
             }
             *log = None;
-            match self.shared.store.stage_agent_purge(id) {
-                Ok(trash) => {
-                    lock(&self.shared.logs).forget(id);
-                    self.shared.removals.send_replace(());
-                    return Ok(Ok(trash));
-                }
-                Err(err) => {
-                    warn!(agent_id = %id, error_kind = err.kind(), "could not stage agent purge");
-                    // A failed directory sync can leave the unlink visible.
-                    if matches!(self.load(id), Err(AgentError::NotFound(_))) {
-                        lock(&self.shared.logs).forget(id);
-                        self.shared.removals.send_replace(());
+            let trash = self.shared.store.detach_agent_state(id).map_err(|err| {
+                warn!(agent_id = %id, error_kind = err.kind(), "could not stage agent purge");
+                PurgeSkipReason::Error
+            })?;
+            lock(&self.pending_purges).insert(id.clone());
+            // 参照がキャッシュとこの処理だけなら、空のスロットを残さない。
+            let mut logs = lock(&self.shared.logs);
+            if logs
+                .logs
+                .get(id)
+                .is_some_and(|cached| Arc::strong_count(&cached.log) == 2)
+            {
+                logs.forget(id);
+            }
+            Ok(Some(DetachedPurge {
+                id,
+                trash,
+                pending: &self.pending_purges,
+            }))
+        })
+    }
+
+    fn finish_purge_chunk(&self, targets: &mut [PurgeTarget<'_>]) -> Result<(), AgentError> {
+        if !targets.iter().any(|target| matches!(target, Ok(Some(_)))) {
+            return Ok(());
+        }
+        // 組の全退避を永続化してから記録を削除する。どちらの同期も排他の外で行う。
+        if !self.sync_purge_chunk(targets, "detach") {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            let hook = lock(&self.purge_before_unlink).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        for target in targets.iter_mut() {
+            let Ok(Some(staged)) = target else { continue };
+            let id = staged.id;
+            // archived は終端状態。予約により他の purge からも保護される。
+            let result = self.with_purge_locks(id, |_, _| {
+                self.shared
+                    .store
+                    .unlink_purged_agent(id, staged.trash.as_deref())?;
+                lock(&self.shared.logs).forget(id);
+                self.shared.removals.send_replace(());
+                Ok::<_, crate::store::StoreError>(())
+            })?;
+            if let Err(err) = result {
+                warn!(agent_id = %id, error_kind = err.kind(), "could not unlink purged agent record");
+                *target = Err(PurgeSkipReason::Error);
+            }
+        }
+        // 記録の削除を永続化できなければ、退避先は起動時の回復に残す。
+        if self.sync_purge_chunk(targets, "unlink") {
+            for target in targets {
+                if let Ok(Some(staged)) = target
+                    && let Some(trash) = &staged.trash
+                {
+                    #[cfg(test)]
+                    if let Some(mut hook) = lock(&self.purge_staged).take() {
+                        hook(PurgeStage::Cleanup);
                     }
-                    return Ok(Err(PurgeSkipReason::Error));
+                    if let Err(err) = self.shared.store.delete_purge_trash(trash) {
+                        warn!(agent_id = %staged.id, error_kind = err.kind(), "could not remove staged agent state");
+                    }
                 }
             }
         }
+        Ok(())
+    }
+
+    fn sync_purge_chunk(&self, targets: &mut [PurgeTarget<'_>], phase: &'static str) -> bool {
+        if let Err(err) = self.shared.store.sync_agents_dir() {
+            warn!(
+                phase,
+                error_kind = err.kind(),
+                "could not sync agent purge chunk"
+            );
+            for target in targets {
+                if matches!(target, Ok(Some(_))) {
+                    *target = Err(PurgeSkipReason::Error);
+                }
+            }
+            return false;
+        }
+        true
     }
 
     /// Finish crash-interrupted logical deletion before connections are
@@ -1585,6 +1701,7 @@ impl AgentManager {
         let store = &self.shared.store;
         let mut ready = Vec::new();
         let mut snapshot = None;
+        let mut changed = false;
         let entries = store.purge_trash().map_err(storage)?;
         if !entries.is_empty() {
             // A previous worker may have unlinked the record and crashed
@@ -1599,6 +1716,7 @@ impl AgentManager {
                     Some(snapshot) => snapshot,
                     None => snapshot.insert(PurgeSnapshot::read(store)?),
                 };
+                changed = true;
                 if snapshot.skip_reason(&id).is_some() {
                     Store::restore_purge_trash(&trash, &id).map_err(storage)?;
                     continue;
@@ -1606,6 +1724,10 @@ impl AgentManager {
                 store.remove_purged_record(&id).map_err(storage)?;
             }
             ready.push(trash);
+        }
+        // 回復時の削除と復元もまとめて同期してから退避先を片付ける。
+        if changed {
+            store.sync_agents_dir().map_err(storage)?;
         }
         Ok(ready)
     }
@@ -2248,6 +2370,191 @@ mod tests {
                 .expect("trash")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn purge_syncs_the_directory_twice_per_chunk() {
+        let (_dir, manager) = purge_test_manager();
+        let ids = (0..600).map(|_| purge_test_agent(&manager)).collect();
+        let result = manager
+            .purge(AgentPurgeParams {
+                ids,
+                ..AgentPurgeParams::default()
+            })
+            .expect("purge");
+        assert_eq!((result.purged_total, result.skipped_total), (600, 0));
+        assert_eq!(manager.shared.store.purge_syncs.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn purge_window_serves_empty_history_and_excludes_overlapping_purge() {
+        let (_dir, manager) = purge_test_manager();
+        let first = purge_test_agent(&manager);
+        let second = purge_test_agent(&manager);
+        manager
+            .shared
+            .emit(&first, EventKind::TurnCompleted { usage: None })
+            .expect("seed history");
+        let original = manager.shared.agent_dir(&first);
+        let observed = Arc::downgrade(&manager);
+        let target = first.clone();
+        let other = second.clone();
+        *lock(&manager.purge_before_unlink) = Some(Box::new(move || {
+            let observed = observed.upgrade().expect("manager in use");
+            assert!(observed.shared.live.try_lock().is_ok());
+            assert!(observed.shared.log_slot(&target).try_lock().is_ok());
+            assert_eq!(
+                observed.shared.store.purge_syncs.load(Ordering::Relaxed),
+                1,
+                "detachment must be synced before record unlink"
+            );
+            assert!(
+                !original.exists(),
+                "state still attached before record unlink"
+            );
+            assert!(!observed.shared.agent_dir(&other).exists());
+            let params = json!({"id": target});
+            let record = crate::handlers::agent_get(&observed, params.clone()).expect("get");
+            assert_eq!(record["state"], "archived");
+            for query in [
+                json!({"agent_id":target,"since_seq":0}),
+                json!({"agent_id":target,"tail":10}),
+                json!({"agent_id":target,"since_seq":10,"reverse":true}),
+            ] {
+                let events = crate::handlers::agent_events(&observed, query).expect("history");
+                assert_eq!(events, json!({"events":[]}));
+            }
+            assert!(matches!(
+                observed.handoff_source(&target),
+                Err(AgentError::NotFound("agent"))
+            ));
+            let removals = observed.watch_removals(&target).expect("subscribe");
+            assert!(!removals.has_changed().expect("removal channel"));
+            assert!(!original.exists(), "readers recreated state");
+            let overlap = observed
+                .purge(AgentPurgeParams {
+                    ids: vec![target.clone(), other],
+                    ..AgentPurgeParams::default()
+                })
+                .expect("overlapping purge");
+            assert_eq!(overlap.purged_total, 0);
+            assert_eq!(overlap.skipped_total, 2);
+            assert!(
+                overlap
+                    .skipped
+                    .iter()
+                    .all(|s| s.reason == PurgeSkipReason::NotFound)
+            );
+        }));
+        let result = manager
+            .purge(AgentPurgeParams {
+                ids: vec![first.clone(), second.clone()],
+                ..AgentPurgeParams::default()
+            })
+            .expect("purge");
+        assert_eq!(result.purged, [first, second]);
+        assert!(
+            lock(&manager.purge_before_unlink).is_none(),
+            "missed the two-phase window"
+        );
+    }
+
+    #[test]
+    fn purge_first_sync_failure_leaves_the_chunk_for_startup() {
+        let (_dir, manager) = purge_test_manager();
+        let ids = vec![purge_test_agent(&manager), purge_test_agent(&manager)];
+        let store = &manager.shared.store;
+        store.fail_purge_sync_at.store(1, Ordering::Relaxed);
+        let result = manager
+            .purge(AgentPurgeParams {
+                ids: ids.clone(),
+                ..AgentPurgeParams::default()
+            })
+            .expect("purge");
+        assert_eq!((result.purged_total, result.skipped_total), (0, 2));
+        assert!(
+            result
+                .skipped
+                .iter()
+                .all(|s| s.reason == PurgeSkipReason::Error)
+        );
+        assert_eq!(store.purge_syncs.load(Ordering::Relaxed), 1);
+        for id in &ids {
+            assert!(!manager.shared.agent_dir(id).exists());
+            assert!(store.get_agent(id).expect("record").is_some());
+        }
+        assert_eq!(store.purge_trash().expect("trash").len(), 2);
+        let trash = manager.recover_purge_trash().expect("startup recovery");
+        manager.clean_purge_trash(trash);
+        assert!(store.list_agents().expect("records").is_empty());
+        assert!(store.purge_trash().expect("trash").is_empty());
+    }
+
+    #[test]
+    fn purge_unlink_failure_restores_only_the_failed_target() {
+        let (_dir, manager) = purge_test_manager();
+        let blocked = purge_test_agent(&manager);
+        let good = purge_test_agent(&manager);
+        let record = manager.shared.agents_dir.join(format!("{blocked}.json"));
+        let obstructed = record.clone();
+        *lock(&manager.purge_before_unlink) = Some(Box::new(move || {
+            std::fs::rename(&obstructed, obstructed.with_extension("backup")).expect("move record");
+            std::fs::create_dir(&obstructed).expect("obstruct unlink");
+        }));
+        let result = manager
+            .purge(AgentPurgeParams {
+                ids: vec![blocked.clone(), good.clone()],
+                ..AgentPurgeParams::default()
+            })
+            .expect("purge");
+        assert_eq!(result.purged, [good]);
+        assert_eq!(
+            result.skipped,
+            [PurgeSkipped {
+                id: blocked.clone(),
+                reason: PurgeSkipReason::Error
+            }]
+        );
+        std::fs::remove_dir(&record).expect("clear obstruction");
+        std::fs::rename(record.with_extension("backup"), &record).expect("restore record fixture");
+        assert!(
+            manager.shared.agent_dir(&blocked).is_dir(),
+            "state not restored"
+        );
+        assert!(
+            manager
+                .shared
+                .store
+                .purge_trash()
+                .expect("trash")
+                .is_empty()
+        );
+    }
+
+    fn purge_test_manager() -> (tempfile::TempDir, Arc<AgentManager>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let manager = Arc::new(AgentManager::new(
+            store,
+            paths,
+            DaemonConfig::default(),
+            HashMap::new(),
+        ));
+        (dir, manager)
+    }
+
+    fn purge_test_agent(manager: &AgentManager) -> AgentId {
+        let id = AgentId::generate();
+        let agent = serde_json::from_value(json!({
+            "id":id, "workspace_id":WorkspaceId::generate(), "title":"fixture",
+            "provider":"codex", "state":"archived", "created_at":"2000-01-01T00:00:00Z",
+            "auto_approve":false, "labels":{},
+        }))
+        .expect("fixture");
+        manager.shared.store.put_agent(&agent).expect("archive");
+        std::fs::create_dir(manager.shared.agent_dir(&id)).expect("agent state");
+        id
     }
 
     #[test]
