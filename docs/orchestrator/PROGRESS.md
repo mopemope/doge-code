@@ -866,6 +866,10 @@
   - `bash scripts/verify.sh test cgroup` が 14 件成功。移動先の選択、移動拒否、実 UID・実効 UID、資格情報の混在、ピアの cgroup を読めない場合の判定は修正前の方針で各 1 件失敗した。専用デーモンを旧 cgroup 内で起動した統合テストで、移動後に `setsid` の子と旧 cgroup が消えることを確認した。
   - 変更を一時的に外したテストでは、`generation_cleanup_failure_does_not_write_clean`、`startup_stops_previous_generation_process_groups`、`cgroup_remains_classified_across_restarts`、`migration_feedback_retries_interrupted_read` が各 1 件失敗。復元後はすべて成功。`bash scripts/verify.sh test generation_prunes_only_retired_records_that_are_gone` は修正前 1 件失敗、修正後 1 件成功。
   - `bash scripts/verify.sh test startup_preserves_live_generation_owner` は 1 件成功。再ビルド後に一時ディレクトリへ隔離した `copy.sh` でも、2 台目の起動後に元のスクリプトが生存し、元デーモンの記録を無視した警告が出た。両デーモンを停止して一時ディレクトリを削除した。
+  - 元の `bypass.sh` は未実行。旧 cgroup 内から後継デーモンを起動する防御側の統合テストと、権限を変更しない移動拒否の注入で確認した。
+  - 最終検証は `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt・Clippy・Rust 957 件成功、失敗 0、ignored 3）、`bash scripts/verify.sh guidance`（ガイド、ログ検査、Python 40 件成功）、`bash scripts/verify.sh tui-deps`、`bash scripts/verify.sh msrv`（Rust 1.94.0 の locked check）、`git diff --check` が成功。`DGC_SUPERVISED=1 cargo test -p dgc-cli --test daemon_cli` は 31 件成功。
+  - stable 1.100.1 と `RUSTC_BOOTSTRAP=1 cargo check --locked -Zbuild-std --workspace --all-targets --target <ターゲット>` で `aarch64-apple-darwin` と `x86_64-unknown-freebsd` が成功。FreeBSD は UID 限定経路の未使用分岐で警告 1 件。両 OS の実行テストは未実施。
+  - 全体スイート後の `pgrep -af 'dgc daemon run|dgc-fake-provider|sleep 3'` は出力なし（終了 1）。`find /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup) -maxdepth 2 -name 'dgc-*'` は出力なし（終了 0）。
 
 
 - 2026-12-13 WP2 独立レビュー対応。別ブートや稼働中の所有デーモンの記録を除外し、起動の停止予算を超えても生存記録を保持して起動する。可変引数の ABI と対象 OS の条件、Git 環境の除去リスト、テスト呼び出しの目印を修正した。

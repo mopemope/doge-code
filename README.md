@@ -110,10 +110,12 @@ Providers: at start the daemon uses `claude_path` / `codex_path` from
 `<config>/config.toml` (absolute paths), or else finds `claude` / `codex` on its
 own `PATH`, and runs `--version` once. A provider that is not found cannot run
 agents. Providers inherit the daemon's environment. A daemon started on demand
-starts in `/` and inherits its caller's environment after removing Git
-repository variables, Claude nesting markers, and dgc's workspace and
-supervision markers. Provider configuration and credential variables stay in
-the inherited environment. To change the environment, restart the daemon.
+starts in `/` and inherits its caller's environment after removing Git's
+repository-local variables, including its indexed configuration pairs, Claude
+nesting markers, and dgc's workspace and supervision markers. The daemon also
+removes the same Git variables when it runs Git commands. Provider configuration
+and credential variables stay in the inherited environment. To change the
+environment, restart the daemon.
 
 If Claude exceeds the control-wait event backlog limit during initialization
 or an interrupt, dgc ends the provider session and marks the agent failed
@@ -863,17 +865,33 @@ wall clock. A large forward clock jump can purge records earlier than intended.
 - Managed children inherit `DGC_SUPERVISED=1`. In an environment with a nonempty
   marker, commands can connect to an existing daemon. Autostart, `dgc daemon
   start`, and `dgc daemon run` cannot launch one. A process can clear the marker,
-  so startup also checks the previous generation.
+  so startup also checks the previous generation. Containment addresses
+  accidental survivors. The trust boundary remains the UID. A process with
+  your UID can leave a cgroup when it has permission to migrate or append
+  `{"clean":true}` to the generation journal.
 - The daemon records its managed children in a private, 0600 generation file.
   On restart it takes the instance lock and attempts to stop the previous
-  generation before binding the socket. `resume` reports the PID of a verified
-  surviving provider and can be retried after that provider exits.
+  generation before binding the socket. Recovery ignores records from a
+  different boot or a live daemon. If the stop budget expires, the daemon warns
+  and starts serving while keeping surviving processes on record. `resume`
+  reports the PID of a surviving process for that agent and can be retried
+  after the process exits. An error naming `generation.jsonl` indicates a
+  journal that dgc could not safely open or update, for example a symlink.
 - On Linux with usable cgroup v2 delegation, the daemon moves its managed
-  children into a generation cgroup before exec. At the next start it uses
-  `cgroup.kill` on that cgroup, which also covers descendants that used
-  `setsid`. Connections from the current cgroup and a surviving previous
-  cgroup are restricted unless ancestry identifies a registered agent, in which
-  case that agent's existing permissions apply.
+  children into a generation cgroup before exec. This covers descendants that
+  used `setsid`. Startup moves the daemon itself out of any enclosing
+  generation cgroups before cleanup. If migration fails, status reports
+  `process groups (nested)` and the enclosing cgroups get supervised access.
+- Linux recovery uses `cgroup.kill` when it can freeze the cgroup and verify
+  that each process's real and effective UIDs both match the daemon UID. When credentials
+  differ, including descendants that changed UID through `sudo`, recovery
+  signals only verified same-UID processes and warns with a count of the
+  processes it leaves running. Surviving cgroups carry over across restarts.
+  Each new daemon checks them again and removes those that have emptied.
+  The current and tracked previous cgroups get supervised access. Ancestry
+  can identify a registered agent and apply its existing permissions.
+  When the daemon is tracking cgroups and cannot read a peer's membership,
+  the peer gets restricted access.
 - On macOS or when Linux cgroup containment is unavailable, the daemon warns
   and uses recorded process groups. Descendants that leave a group, for
   example with `setsid`, can survive a crash. A group whose original leader

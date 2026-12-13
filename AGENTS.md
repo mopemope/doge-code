@@ -71,10 +71,10 @@ Do not weaken these.
   dedicated daemon reaps only unregistered children; graceful shutdown aborts
   stuck actors, then kills adopted orphans (never inherited children).
   Managed children inherit `DGC_SUPERVISED=1`, which blocks daemon autostart and
-  explicit daemon launch from that environment. The dedicated daemon stops
-  the previous generation after taking the instance lock and before binding
-  the socket. Linux uses a validated generation cgroup when available, with
-  recorded process identities for process-group cleanup on Linux and macOS.
+  explicit daemon launch from that environment. The dedicated daemon attempts
+  to stop the previous generation's processes after taking the instance lock
+  and before binding the socket. Linux uses a validated generation cgroup when
+  available, with recorded process identities for process-group cleanup on Linux and macOS.
 - dgc never reads, stores or forwards provider credentials. Providers inherit
   the daemon's environment. An on-demand daemon starts in `/` and inherits its
   caller's environment with repository variables and child markers removed.
