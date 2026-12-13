@@ -225,7 +225,10 @@ fn text(text: &str, final_: bool) -> ProviderEvent {
 /// `usage.total.totalTokens` of a `TurnCompleted`.
 fn usage_total_tokens(event: &ProviderEvent) -> u64 {
     match event {
-        ProviderEvent::TurnCompleted { usage: Some(usage) } => usage["total"]["totalTokens"]
+        ProviderEvent::TurnCompleted {
+            usage: Some(usage),
+            completed: true,
+        } => usage["total"]["totalTokens"]
             .as_u64()
             .expect("usage.total.totalTokens"),
         other => panic!("expected TurnCompleted with usage, got {other:?}"),
@@ -735,7 +738,11 @@ async fn codex_resume_calls_thread_resume() {
     assert_eq!(events.len(), 3, "{events:?}");
     assert_eq!(events[0], session_started(thread));
     assert_eq!(events[1], text("BLUEFISH", true));
-    let ProviderEvent::TurnCompleted { usage: Some(usage) } = &events[2] else {
+    let ProviderEvent::TurnCompleted {
+        usage: Some(usage),
+        completed: true,
+    } = &events[2]
+    else {
         panic!("expected TurnCompleted with usage, got {:?}", events[2]);
     };
     assert_eq!(usage["last"]["outputTokens"], Value::from(7));
@@ -1095,7 +1102,10 @@ async fn codex_failed_turn_reports_error_and_completes() {
     assert!(message.contains("model is not supported"), "{message}");
     assert!(matches!(
         events[2],
-        ProviderEvent::TurnCompleted { usage: None }
+        ProviderEvent::TurnCompleted {
+            usage: None,
+            completed: false
+        }
     ));
     shutdown_quietly(session).await;
 }

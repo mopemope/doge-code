@@ -56,10 +56,10 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 ### Upgrading
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
-for the daemon's bounded shutdown; a scheduled run still starting its agent
-can take longer). The next command starts
-the new daemon. If a daemon with an incompatible protocol is still running,
-`dgc` reports that it is from another version and shows the stop command.
+for the daemon's bounded shutdown). A scheduled run still starting its agent
+or a purge in progress can take longer. This release uses socket protocol 6.
+Every command that connects to the daemon requires the restart when upgrading
+from an earlier protocol. The next command starts the new daemon.
 
 ## Quick start
 
@@ -177,7 +177,9 @@ handoff preview (`--dry-run`) can proceed while its source is available.
 - `dgc run --workspace ID [--provider claude|codex] [--profile NAME] [--model M] [--mode MODE]
   [--title T] [--mcp] [--follow] PROMPT` starts an agent and prints its id (`--json`:
   the agent record). Supply a provider or a profile. The title defaults to the
-  prompt's first line (60 chars).
+  prompt's first line (60 chars). The daemon cuts titles to 256 UTF-8 bytes
+  at a character boundary, including schedule and handoff titles. Agent
+  responses apply the same display limit to older records.
   `--mcp` enables the dgc MCP server for the agent. A profile with `mcp = true`
   enables it on every `dgc run` launch using that profile, with no per-launch
   opt-out.
@@ -187,6 +189,9 @@ handoff preview (`--dry-run`) can proceed while its source is available.
 - Model names accept up to 256 UTF-8 bytes and cannot begin with `-`.
   Agent creation, schedule creation and handoff previews check the explicitly
   supplied model, or the profile’s model when no model is supplied.
+- Agent creation through the socket accepts up to 32 labels, with keys of
+  up to 64 UTF-8 bytes and values of up to 256 UTF-8 bytes. It rejects
+  requests that exceed these limits.
 - `--mode` is the provider's permission mode. Claude: `acceptEdits`, `auto`,
   `bypassPermissions`, `manual`, `dontAsk`, `plan`. Codex: `read-only`,
   `workspace-write` (default; sandboxed commands inside the workspace run
@@ -205,7 +210,25 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   keeps its indentation and shows `↳ parent <short id>`. Each row now
   ends with `depth=N`. For scripts, `dgc ls --json` is the stable
   interface and includes `parent_id`, `depth`, and `mcp`.
-  `show` prints the full parent ID.
+  `show` prints the full parent ID. `ls`, the TUI, and MCP fetch the agent
+  list in pages automatically, including when the full list exceeds the
+  socket's per-message limit.
+- `dgc purge ID...` permanently deletes archived agent records and their
+  stored event history and queues. Use `dgc purge --archived-before DURATION`
+  to select agents archived more than that long ago (for example `30m`,
+  `12h`, or `7d`). Add `--dry-run` to either form to preview the selection.
+  `purged ID` lists each deleted agent; a dry run prints `would purge ID`
+  instead and deletes nothing. `skipped ID (REASON)` explains why an agent
+  was skipped.
+  The `error` reason means a filesystem step failed for that agent. Purge
+  continues with the remaining targets.
+  Archived agents with an unarchived descendant are kept. Purge requires a
+  user connection. Large results list as many IDs as fit within the socket
+  budget. Omitted results are reported as `... and N more purged` or
+  `... and N more skipped`. The final line is `N purged, M skipped`
+  (`N would be purged, M skipped (dry run)` for a dry run).
+  The daemon detaches an agent's state before unlinking its record and
+  cleans up staged directories left behind by an interruption on restart.
 - `dgc send ID [--behavior queue|steer|interrupt] TEXT` prints the outcome:
   `sent` (the agent was idle), `queued` (sent when the turn ends), `steered`,
   or `interrupted_and_sent` (also used when a provider cannot steer). An
@@ -379,6 +402,7 @@ after `SEQ` (all events by default). `--tail N` prints the newest `N` events in
 sequence order and overrides `--since`. The tail page holds up to 1000 events
 within 768 KiB. If the newest event alone exceeds that budget, a positive `N`
 still returns that event. `--follow` keeps streaming until Ctrl-C or the daemon stops.
+If the agent is purged, the stream ends with an error and exit status 1.
 `--json` prints one event JSON object per line. Each human line is `[seq] <event>`:
 `user (queue): TEXT`, `assistant: TEXT`, `tool: NAME SUMMARY`,
 `tool result: SUMMARY` / `tool error: SUMMARY`,
@@ -461,7 +485,7 @@ A schedule launches a new agent in a workspace on each run. A heartbeat sends
 the same prompt to an existing agent when it is idle.
 
 - `dgc schedule create --cron EXPR --workspace WS (--provider P | --profile N)
-  [--model M] [--mode MODE] [--name NAME] [--max-runs N] [--expires-in DUR]
+  [--model M] [--mode MODE] [--name NAME] [--max-runs N] [--expires-in DUR] [--archive-when-done]
   PROMPT` registers a schedule and prints its id. Choose exactly one of
   `--provider` and `--profile`. As with `dgc run`, pass the prompt as one
   positional argument and use shell quoting for spaces or line breaks.
@@ -517,8 +541,12 @@ earlier time as the next run.
 If saving a run fails after the provider accepted it, the daemon keeps the
 run in memory. `ls` and `show` include it while the daemon retries the save.
 
-A scheduled agent stops when it goes idle with an empty queue. If you start it
-again with `dgc resume AGENT`, that agent stays live when idle. A heartbeat
+A scheduled agent stops when it goes idle with an empty queue.
+`--archive-when-done` archives an opted-in schedule's agent after a successful
+run. `dgc schedule show` displays `archive when done: yes` when enabled. Failed
+or interrupted runs remain available for inspection. Agents from schedules
+without the flag stay listed until you archive them. If you resume a
+stopped agent with `dgc resume AGENT`, that agent stays live when idle. A heartbeat
 ends if its agent is archived or disappears. Either registration ends if
 its workspace is archived or disappears.
 
@@ -775,7 +803,7 @@ experiments).
 | Schedule and heartbeat records | `$XDG_STATE_HOME/dgc/schedules/` |
 | Workspace script output | `$XDG_STATE_HOME/dgc/scripts/` |
 | Trusted `dgc.json` snapshots | `$XDG_STATE_HOME/dgc/script-trust/` |
-| Config (`claude_path`, `codex_path`, `events_max_bytes`, `max_agent_depth`, `profiles`) | `$XDG_CONFIG_HOME/dgc/config.toml` |
+| Config (`claude_path`, `codex_path`, `events_max_bytes`, `max_agent_depth`, `archived_retention_days`, `profiles`) | `$XDG_CONFIG_HOME/dgc/config.toml` |
 | Managed worktrees | `$XDG_DATA_HOME/dgc/worktrees` (`~/.local/share/dgc/worktrees`) |
 
 Each agent's events are in `agents/<id>/events.jsonl` under the state
@@ -785,6 +813,16 @@ the limit and asks for a shorter `DGC_STATE_ROOT` before trying to connect or
 start the daemon.
 The top-level `max_agent_depth` setting defaults to 3 and accepts 1 through 8.
 Root agents have depth 0.
+
+Set the top-level `archived_retention_days = N` in `config.toml` to purge
+agents archived more than `N` days ago at daemon startup and once an hour.
+The setting accepts integers from 1 through 3650 and defaults to disabled.
+Startup maintenance runs while the daemon serves commands. Older archived
+records without an archive timestamp receive a timestamp before the first
+retention pass. If the system clock is earlier than the newest agent creation
+time, the daemon defers backfill and retention until the clock catches up,
+warns in `daemon.log`, and retries on the next hourly pass. Retention uses the
+wall clock. A large forward clock jump can purge records earlier than intended.
 
 | Variable | Effect |
 |---|---|
@@ -829,7 +867,7 @@ Root agents have depth 0.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc to socket protocol 5. Every command
+- Restart the daemon after upgrading dgc to socket protocol 6. Every command
   that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment

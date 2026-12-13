@@ -1,0 +1,7 @@
+// Synthetic: recorded non-success result subtype with is_error false to test each field independently.
+{"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{}}}}
+{"expect":{"type":"user"}}
+{"send":{"type":"system","subtype":"init","session_id":"schedule-session"}}
+{"send":{"type":"result","subtype":"error_during_execution","terminal_reason":"aborted_streaming","is_error":false}}

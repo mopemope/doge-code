@@ -5,7 +5,7 @@
 2026-12-12 の再調査で各項目を再検証し、新しい不足と合わせて[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)の作業パッケージに割り当てた。着手順はその計画に従う。
 
 ## 高
-1. エージェントのレコードを削除する経路が無い（`store.rs:201` `remove_agent` は本番未使用、確認済み）。`agent.list`（`handlers.rs:230-238`）は全件を 1 行で返し、送信側のサイズ検査なし、クライアントは `MAX_MESSAGE_BYTES`（1 MiB）超を拒否。NewAgent スケジュールは実行ごとにエージェントを作る。MCP `list_agents` は `include_archived: true` で全件取得（`mcp/tools.rs:336-343`）。→ 数週間で `dgc ls`・TUI・MCP が恒久的に失敗。events.jsonl（最大 2×32 MiB）も残り続ける。方針: list のフィルタ・ページング、送信側サイズ検査、`agent purge`/保持方針、タイトル長上限。
+1. **対応済み（WP5）。** タイトルとラベルに上限を設け、CLI・TUI・MCP の一覧をページングした。アーカイブ済みの記録と状態ファイルはユーザー専用の `dgc purge` または任意の保持期間で削除できる。新規エージェント用スケジュールは `--archive-when-done` で成功した実行だけを自動アーカイブできる。未指定の実行と失敗は記録が残る。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)
 2. **対応済み。** Codex の `workspace-write` から AF_UNIX でデーモンに接続できることを確認した。監督下の接続はサーバーで読み取りと許可された子孫操作に制限し、Linux では孤児も subreaper で引き取る。観測・判断・検証は [PROGRESS](PROGRESS.md#監督プロセスからのソケット認可) を参照。
 3. <a id="daemon-abnormal-exit"></a> デーモンの異常終了（SIGKILL、OOM、クラッシュ）でプロバイダーやスクリプトが生存すると、再開時の二重起動や、次のデーモンでのユーザー扱いにつながる。Linux の正常停止（SIGTERM、SIGINT、SIGHUP、`daemon stop`）では、応答しないプロバイダーを止めてから孤児を回収する。異常終了に備えてデーモンごとの cgroup または systemd scope にプロセスを収容し、`cgroup.kill` を使った終了と起動時の残存回収を検討する。[決定事項](PROGRESS.md#決定事項) [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 4. 権限待ち・完了の通知なし（`render.rs:427-450` は件数表示のみ）。方針: TUI のベル/OSC 9/777、明示設定時のみの `notify_command`（ID と種別だけ渡す）。
@@ -27,6 +27,9 @@
 - 既存保留で優先度を上げるもの: `Client::call` 全体タイムアウトなし（M1 Task 6、`dgc mcp` に影響）、git タイムアウトが子孫を kill しない（Task 7）、lag 後のアイドル購読（Task 13）、biased select（Task 8）、systemd の cgroup 停止の注記（Task 14）。
 
 ## 低
+- Purge はスナップショット取得が 4 回競合すると、フォールバックで全件を `live` ロック内で読み取る。
+- 停止で中断された purge は `daemon_shutting_down` を返し、削除済み ID の一覧を返せない。RPC の purge ワーカーは停止時に明示的に join していない。
+- フィルタ付きの `agent.list` は、該当件数が少ないと残りの全記録を非同期ワーカー上で同期的に走査する。従来からある制約。
 - テストのプロバイダ探索を隔離する。`crates/dgc-cli/tests/agent_cli.rs` に 17 か所ある `with_workspace(None)` では、デーモンが親の `PATH` を継承する。Codex の設定がないテストでも、デーモンが実 `codex --version` を照会する場合がある。
 - プロトコル版の完全一致でアップグレードのたびに全エージェント停止（`server.rs:596`）、`mcp_program` が旧 exe を指す（`agent.rs:667`）、README に systemd のアップグレード手順なし。
 - `daemon.log` のローテーションなし・権限締め直しなし（`lib.rs:287-302`）。

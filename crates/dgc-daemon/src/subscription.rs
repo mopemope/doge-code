@@ -21,6 +21,7 @@
 //!   `{agent_id, next_seq}` with the first seq not sent for a one-agent
 //!   subscription, `{agent_id: null, next_seq: 0}` for an all-agents one.
 //!   The client recovers with `agent.events` and subscribes again.
+//! - Purging an agent ends its targeted subscriptions with `subscription_ended`.
 //! - A task ends when its connection closes, on `unsubscribe`, or when
 //!   [`Subscriptions::clear`] runs at connection end.
 
@@ -31,14 +32,16 @@ use dgc_protocol::event::AgentEvent;
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
     AgentEventsParams, LaggedParams, MAX_EVENTS_LIMIT, NOTIFY_EVENT, NOTIFY_LAGGED,
+    NOTIFY_SUBSCRIPTION_ENDED,
 };
 use dgc_protocol::rpc::Notification;
+use serde_json::json;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
-use crate::agent::AgentManager;
+use crate::agent::{AgentError, AgentManager};
 use crate::server::ConnCtx;
 
 /// The subscription tasks of one connection.
@@ -66,14 +69,27 @@ impl Subscriptions {
         ctx: ConnCtx,
         agent: Option<AgentId>,
         since_seq: Option<u64>,
-    ) {
+    ) -> Result<(), AgentError> {
         let receiver = agents.subscribe(agent.clone());
+        let removals = agent
+            .as_ref()
+            .map(|id| agents.watch_removals(id))
+            .transpose()?;
         let (open, gate) = oneshot::channel();
         lock(&self.gates).push(open);
-        let task = tokio::spawn(run(agents, ctx, agent.clone(), since_seq, receiver, gate));
+        let task = tokio::spawn(run(
+            agents,
+            ctx,
+            agent.clone(),
+            since_seq,
+            receiver,
+            removals,
+            gate,
+        ));
         if let Some(old) = self.tasks().insert(agent, task.abort_handle()) {
             old.abort();
         }
+        Ok(())
     }
 
     /// Stop the subscription to `agent`, or every subscription when `None`.
@@ -170,7 +186,7 @@ impl Forwarder {
             let page = match agents.events_page(&params) {
                 Ok(page) => page,
                 Err(err) => {
-                    warn!(conn = self.ctx.id(), agent_id = %agent, error = %err, "backfill failed");
+                    warn!(conn = self.ctx.id(), agent_id = %agent, error_kind = err.code(), "backfill failed");
                     return false;
                 }
             };
@@ -200,7 +216,8 @@ async fn run(
     ctx: ConnCtx,
     filter: Option<AgentId>,
     since_seq: Option<u64>,
-    mut receiver: broadcast::Receiver<AgentEvent>,
+    receiver: broadcast::Receiver<AgentEvent>,
+    removals: Option<watch::Receiver<()>>,
     gate: oneshot::Receiver<()>,
 ) {
     tokio::select! {
@@ -209,17 +226,44 @@ async fn run(
             return;
         },
     }
+    let events = forward(&agents, &ctx, &filter, since_seq, receiver);
+    let (Some(id), Some(mut removals)) = (&filter, removals) else {
+        events.await;
+        return;
+    };
+    let removed = || matches!(agents.get(id), Err(AgentError::NotFound(_)));
+    let wait_for_removal = async { while !removed() && removals.changed().await.is_ok() {} };
+    tokio::select! {
+        biased;
+        () = wait_for_removal => {},
+        () = events => {},
+    }
+    if removed() {
+        ctx.notify_wait(&Notification::new(
+            NOTIFY_SUBSCRIPTION_ENDED,
+            json!({"agent_id": id}),
+        ))
+        .await;
+    }
+}
+
+async fn forward(
+    agents: &AgentManager,
+    ctx: &ConnCtx,
+    filter: &Option<AgentId>,
+    since_seq: Option<u64>,
+    mut receiver: broadcast::Receiver<AgentEvent>,
+) {
     let mut forwarder = Forwarder {
         ctx: ctx.clone(),
         filter: filter.clone(),
         sent: HashMap::new(),
     };
-    if let (Some(agent), Some(since)) = (&filter, since_seq)
-        && !forwarder.backfill(&agents, agent, since).await
+    if let (Some(agent), Some(since)) = (filter, since_seq)
+        && !forwarder.backfill(agents, agent, since).await
     {
         return;
     }
-    drop(agents);
     loop {
         let received = tokio::select! {
             () = ctx.closed() => return,

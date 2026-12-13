@@ -394,6 +394,9 @@ pub fn schedule_details(schedule: &Schedule, auto_approve: bool) -> String {
             optional(model),
             optional(mode)
         ));
+        if schedule.archive_when_done {
+            text.push_str("\narchive when done: yes");
+        }
     }
     if let Some(reason) = &schedule.end_reason {
         text.push_str(&format!("\nend_reason: {}", escape_line(reason)));
@@ -649,6 +652,7 @@ mod tests {
             depth: 0,
             labels: Default::default(),
             created_at: String::new(),
+            archived_at: None,
             last_error: None,
         }
     }
@@ -708,6 +712,7 @@ mod tests {
     fn single_line_fields_escape_newlines_too() {
         let agent = Agent {
             title: "t\nfake\x1b".into(),
+            archived_at: None,
             last_error: Some("e\r".into()),
             ..idle_agent()
         };

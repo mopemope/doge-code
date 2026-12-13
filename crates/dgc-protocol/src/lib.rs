@@ -12,11 +12,26 @@ pub mod rpc;
 /// Maximum stored agent ancestry supported by the daemon and MCP tools.
 pub const MAX_AGENT_DEPTH: u32 = 8;
 
+pub const MAX_TITLE_BYTES: usize = 256;
+pub const MAX_AGENT_LABELS: usize = 32;
+pub const MAX_LABEL_KEY_BYTES: usize = 64;
+pub const MAX_LABEL_VALUE_BYTES: usize = 256;
+
+/// Keep a title's prefix within the byte limit on a UTF-8 boundary.
+pub fn truncate_title(title: &str) -> String {
+    title[..title.floor_char_boundary(MAX_TITLE_BYTES)].to_owned()
+}
+
 /// Major version of the daemon socket protocol. Clients and daemon must agree.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Upper bound for one newline-delimited protocol message, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
+
+/// Serialized byte budget for an agent list result.
+pub const AGENT_LIST_PAGE_BYTES: usize = 786_432;
+pub const DEFAULT_AGENT_LIST_LIMIT: u32 = 500;
+pub const MAX_AGENT_LIST_LIMIT: u32 = 1000;
 
 /// Upper bound for human-readable summaries carried in events, in bytes.
 pub const MAX_SUMMARY_BYTES: usize = 4096;

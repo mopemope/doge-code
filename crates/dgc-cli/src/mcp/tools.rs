@@ -1,22 +1,19 @@
 //! Translate the seven scoped tools to daemon calls.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
-use dgc_client::{Client, ClientError};
+use dgc_client::{Client, ClientError, list_agents};
 use dgc_daemon::paths::{DaemonPaths, PathsError};
 use dgc_protocol::MAX_AGENT_DEPTH;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
-    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_LIST, AGENT_SEND,
+    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_SEND,
     AgentCreateParams, AgentEventsParams, AgentEventsQuery, AgentIdParams, AgentListParams,
     AgentSendParams, MAX_EVENTS_LIMIT, NOTIFY_EVENT, NOTIFY_LAGGED, SubscribeParams,
 };
 use dgc_protocol::model::{Agent, AgentState, ProviderKind, SendBehavior};
-use dgc_protocol::rpc::{
-    FORBIDDEN, INVALID_PARAMS, NOT_FOUND, Notification, RpcError, VERSION_MISMATCH,
-};
+use dgc_protocol::rpc::{FORBIDDEN, INVALID_PARAMS, Notification, VERSION_MISMATCH};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -158,8 +155,8 @@ enum ToolError {
 #[cfg(test)]
 #[test]
 fn socket_auth_mcp_reports_forbidden_without_echoing_daemon_details() {
-    let error = ClientError::Rpc(RpcError::new(
-        dgc_protocol::rpc::FORBIDDEN,
+    let error = ClientError::Rpc(dgc_protocol::rpc::RpcError::new(
+        FORBIDDEN,
         "synthetic detail",
     ));
     assert_eq!(
@@ -355,38 +352,17 @@ async fn require_descendant(
 }
 
 async fn list_descendants(client: &mut Client, caller_id: &AgentId) -> Result<Value, ToolError> {
-    let mut listed: Value = client
-        .call(
-            AGENT_LIST,
-            &AgentListParams {
-                include_archived: true,
-            },
-        )
-        .await?;
-    let agents: Vec<Agent> = serde_json::from_value(
-        listed
-            .get_mut("agents")
-            .map(Value::take)
-            .unwrap_or_default(),
+    let agents = list_agents(
+        client,
+        AgentListParams {
+            include_archived: true,
+            descendants_of: Some(caller_id.clone()),
+            ..AgentListParams::default()
+        },
     )
-    .map_err(ClientError::from)?;
-    let by_id: HashMap<_, _> = agents.iter().map(|agent| (&agent.id, agent)).collect();
-    let caller = by_id
-        .get(caller_id)
-        .ok_or_else(|| ClientError::Rpc(RpcError::new(NOT_FOUND, "Caller not found")))?;
+    .await?;
     let descendants: Vec<Value> = agents
-        .iter()
-        .filter(|agent| {
-            let mut parent = agent.parent_id.as_ref();
-            for _ in 0..ancestry_steps(caller, agent) {
-                let Some(id) = parent else { break };
-                if id == caller_id {
-                    return true;
-                }
-                parent = by_id.get(id).and_then(|agent| agent.parent_id.as_ref());
-            }
-            false
-        })
+        .into_iter()
         .map(|agent| {
             json!({
                 "agent_id": agent.id, "state": agent.state, "title": agent.title,

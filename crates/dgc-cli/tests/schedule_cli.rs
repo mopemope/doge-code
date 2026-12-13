@@ -3,10 +3,13 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{CLAUDE_VERSION, TestEnv, assert_success, scenario, stdout, write_wrapper};
+use common::{
+    CLAUDE_VERSION, CODEX_VERSION, TestEnv, assert_success, scenario, stdout, write_wrapper,
+};
 use dgc_daemon::schedule::localtime::format_local;
 use dgc_daemon::store::Store;
 use dgc_protocol::PROTOCOL_VERSION;
@@ -27,17 +30,21 @@ struct ScheduleEnv {
 
 impl ScheduleEnv {
     fn new() -> Self {
+        Self::with_scenario("claude", CLAUDE_VERSION, &scenario("claude_turn"))
+    }
+
+    fn with_scenario(provider: &str, version: &str, fixture: &Path) -> Self {
         let env = TestEnv::new();
         let bin = env.dir.path().join("bin");
         fs::create_dir(&bin).expect("create bin");
-        let claude = write_wrapper(&bin, "claude", CLAUDE_VERSION, &scenario("claude_turn"));
+        let executable = write_wrapper(&bin, provider, version, fixture);
         fs::create_dir_all(env.paths.config_file.parent().expect("config dir"))
             .expect("create config dir");
         fs::write(
             &env.paths.config_file,
             format!(
-                "claude_path = {:?}\n[profiles.review]\nprovider = \"claude\"\nmodel = \"review-model\"\n",
-                claude.to_str().expect("provider path")
+                "{provider}_path = {:?}\n[profiles.review]\nprovider = \"claude\"\nmodel = \"review-model\"\n",
+                executable.to_str().expect("provider path")
             ),
         )
         .expect("write config");
@@ -332,6 +339,7 @@ fn heartbeat_create_ls_rm_round_trip() {
         depth: 0,
         labels: Default::default(),
         created_at: "2026-11-27T00:00:00Z".to_owned(),
+        archived_at: None,
         last_error: None,
     };
     store.put_agent(&agent).expect("seed agent");
@@ -382,7 +390,14 @@ fn heartbeat_create_ls_rm_round_trip() {
         }
     }
 
-    assert!(store.remove_agent(&agent.id).expect("remove fixture agent"));
+    std::fs::remove_file(
+        env.env
+            .paths
+            .state_dir
+            .join("agents")
+            .join(format!("{}.json", agent.id)),
+    )
+    .expect("remove fixture agent");
     for cmd in [
         &["heartbeat", "ls"][..],
         &["heartbeat", "show", schedule_id][..],
@@ -465,4 +480,129 @@ fn schedule_json_output_is_machine_readable() {
         parse_json(&env.run(&["schedule", "rm", schedule_id, "--json"])),
         json!({})
     );
+}
+
+#[test]
+fn schedule_cli_accepts_archive_when_done_flag() {
+    let env = ScheduleEnv::new();
+    let output = env.create(
+        &["--provider", "claude", "--archive-when-done", "--json"],
+        "Review",
+    );
+    let created = parse_json(&output);
+    assert_eq!(created["archive_when_done"], true);
+    let shown = parse_json(&env.run(&["schedule", "show", id(&created), "--json"]));
+    assert_eq!(shown["archive_when_done"], true);
+}
+
+#[test]
+fn schedule_show_reports_archive_when_done_when_enabled() {
+    let env = ScheduleEnv::new();
+    for (opts, expected) in [
+        (
+            &["--provider", "claude", "--archive-when-done", "--json"][..],
+            true,
+        ),
+        (&["--provider", "claude", "--json"][..], false),
+    ] {
+        let created = parse_json(&env.create(opts, "Review"));
+        let shown = env.run(&["schedule", "show", id(&created)]);
+        assert_success(&shown);
+        assert_eq!(
+            stdout(&shown)
+                .lines()
+                .any(|line| line == "archive when done: yes"),
+            expected
+        );
+    }
+}
+
+const CODEX_INTERRUPT_ACK: &str = r#"
+{"expect":{"method":"turn/interrupt","id":"${ANY}","params":{"threadId":"thread-1","turnId":"turn-1"}}}
+{"capture":"interrupt","path":"/id"}
+{"send":{"id":"${interrupt}","result":{}}}
+"#;
+
+fn run_opted_in_codex_schedule(tail: &str, action: impl FnOnce(&ScheduleEnv, &str)) -> Agent {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = dir.path().join("schedule.jsonl");
+    fs::write(
+        &fixture,
+        format!(
+            "{}{tail}\n{{\"expect_eof\":true}}\n",
+            include_str!("fixtures/scenarios/codex_schedule_start.jsonl")
+        ),
+    )
+    .expect("write synthetic schedule fixture");
+    let env = ScheduleEnv::with_scenario("codex", CODEX_VERSION, &fixture);
+    let created = parse_json(&env.create(
+        &["--provider", "codex", "--archive-when-done", "--json"],
+        "first",
+    ));
+    let run = parse_json(&env.run(&["schedule", "run", id(&created), "--json"]));
+    assert_eq!(run["outcome"]["kind"], "started");
+    let id = run["outcome"]["agent_id"].as_str().expect("agent ID");
+    action(&env, id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = parse_json(&env.run(&["show", id, "--json"]));
+        match status["state"].as_str() {
+            Some("stopped" | "archived") => break,
+            Some("failed") => panic!("synthetic provider failed: {status}"),
+            _ => assert!(
+                Instant::now() < deadline,
+                "scheduled run did not settle: {status}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The Stopped and Archived writes are in one lifecycle section. Stop
+    // the daemon before inspecting the final stored state.
+    assert_success(&env.run(&["daemon", "stop"]));
+    Store::open(&env.env.paths.state_dir)
+        .expect("store")
+        .get_agent(&id.parse().expect("agent ID"))
+        .expect("load")
+        .expect("record")
+}
+
+#[test]
+fn schedule_cli_interrupt_preserves_the_run() {
+    // Synthetic: the interrupt is acknowledged with no further turn output.
+    let agent = run_opted_in_codex_schedule(CODEX_INTERRUPT_ACK, |env, id| {
+        assert_success(&env.run(&["interrupt", id]));
+    });
+    assert_eq!(agent.state, AgentState::Stopped);
+    assert!(agent.archived_at.is_none());
+}
+
+#[test]
+fn schedule_cli_send_interrupt_preserves_the_run() {
+    // Synthetic: the replacement turn succeeds after the first was interrupted.
+    let replacement = r#"
+{"expect":{"method":"turn/start","id":"${ANY}","params":{"threadId":"thread-1","input":[{"type":"text","text":"second"}]}}}
+{"capture":"next","path":"/id"}
+{"send":{"id":"${next}","result":{"turn":{"id":"turn-2","status":"inProgress"}}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-2","status":"completed"}}}}
+"#;
+    let agent =
+        run_opted_in_codex_schedule(&format!("{CODEX_INTERRUPT_ACK}{replacement}"), |env, id| {
+            let result = env.run(&["send", id, "--behavior", "interrupt", "second"]);
+            assert_success(&result);
+            assert_eq!(stdout(&result).trim(), "interrupted_and_sent");
+        });
+    assert_eq!(agent.state, AgentState::Stopped);
+    assert!(agent.archived_at.is_none());
+}
+
+#[test]
+fn scheduled_codex_interrupted_turn_is_not_archived() {
+    // Synthetic: the recorded interrupted completion shape, with no dgc
+    // interrupt RPC to the daemon and no accompanying failure event.
+    let tail = r#"
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"interrupted","error":null,"items":[]}}}}
+"#;
+    let agent = run_opted_in_codex_schedule(tail, |_, _| {});
+    assert_eq!(agent.state, AgentState::Stopped);
+    assert!(agent.archived_at.is_none());
 }

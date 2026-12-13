@@ -205,6 +205,7 @@ fn startup_recovery_warning_includes_the_storage_error() {
         depth: 0,
         labels: Default::default(),
         created_at: String::new(),
+        archived_at: None,
         last_error: None,
     };
     store.put_agent(&agent).expect("put agent");

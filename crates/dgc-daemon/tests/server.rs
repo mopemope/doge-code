@@ -22,6 +22,9 @@ use tokio::time::{sleep, timeout};
 mod executable;
 
 const WAIT: Duration = Duration::from_secs(10);
+/// For tests that write or rewrite thousands of records. Each atomic write
+/// syncs its file and directory, and `sync_all` is `F_FULLFSYNC` on macOS.
+const BULK_WAIT: Duration = Duration::from_secs(120);
 
 struct Running {
     _dir: TempDir,
@@ -124,8 +127,12 @@ impl Client {
     }
 
     async fn recv(&mut self) -> Value {
+        self.recv_with_timeout(WAIT).await
+    }
+
+    async fn recv_with_timeout(&mut self, wait: Duration) -> Value {
         let mut line = String::new();
-        let n = timeout(WAIT, self.reader.read_line(&mut line))
+        let n = timeout(wait, self.reader.read_line(&mut line))
             .await
             .expect("timed out waiting for a response")
             .expect("read");
@@ -136,13 +143,22 @@ impl Client {
     /// Send a request and read until its response. Notifications read
     /// meanwhile are returned with it.
     async fn call_collect(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        self.call_collect_with_timeout(method, params, WAIT).await
+    }
+
+    async fn call_collect_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> (Value, Vec<Value>) {
         self.next_id += 1;
         let id = self.next_id;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
         let mut notes = Vec::new();
         loop {
-            let message = self.recv().await;
+            let message = self.recv_with_timeout(wait).await;
             if message.get("id").is_some() {
                 assert_eq!(message["id"], id, "response to another request: {message}");
                 return (message, notes);
@@ -153,7 +169,11 @@ impl Client {
 
     /// `call_collect` for a call that must succeed; returns its result.
     async fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let (response, _) = self.call_collect(method, params).await;
+        self.call_ok_with_timeout(method, params, WAIT).await
+    }
+
+    async fn call_ok_with_timeout(&mut self, method: &str, params: Value, wait: Duration) -> Value {
+        let (response, _) = self.call_collect_with_timeout(method, params, wait).await;
         assert!(response["error"].is_null(), "{method} failed: {response}");
         response["result"].clone()
     }
@@ -761,6 +781,7 @@ async fn profile_provider_conflict_is_invalid_params() {
         errors.push((response, message));
     }
     let listed = client.call_ok("agent.list", json!({})).await;
+    assert_eq!(listed.get("next"), Some(&Value::Null));
     daemon.stop().await.expect("stop");
     for (response, message) in errors {
         assert_eq!(
@@ -871,6 +892,7 @@ async fn agent_and_permission_methods_map_results_and_errors() {
     wait_state(&mut client, &agent, "idle").await;
 
     let listed = client.call_ok("agent.list", json!({})).await;
+    assert_eq!(listed.get("next"), Some(&Value::Null));
     assert_eq!(listed["agents"][0]["id"], agent.as_str());
     let page = client
         .call_ok("agent.events", json!({"agent_id": agent, "limit": 2}))
@@ -899,10 +921,11 @@ async fn agent_and_permission_methods_map_results_and_errors() {
     let archived = client.call_ok("agent.archive", json!({"id": agent})).await;
     assert_eq!(archived["state"], "archived");
     let active = client.call_ok("agent.list", json!({})).await;
-    assert_eq!(active, json!({"agents": []}));
+    assert_eq!(active, json!({"agents": [], "next": null}));
     let all = client
         .call_ok("agent.list", json!({"include_archived": true}))
         .await;
+    assert_eq!(all.get("next"), Some(&Value::Null));
     assert_eq!(all["agents"][0]["state"], "archived");
     daemon.stop().await.expect("clean stop");
 }
@@ -1287,4 +1310,641 @@ async fn script_rpcs_round_trip() {
     daemon.stop().await.expect("clean stop");
     // SAFETY: signal 0 only tests the PID's existence.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}
+
+fn purge_fixture(
+    paths: &DaemonPaths,
+    state: &str,
+    parent: Option<&dgc_protocol::ids::AgentId>,
+    archived_at: Option<&str>,
+) -> dgc_protocol::ids::AgentId {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::ids::{AgentId, WorkspaceId};
+
+    let store = Store::open(&paths.state_dir).expect("store");
+    let id = AgentId::generate();
+    let agent = serde_json::from_value(json!({
+        "id": id, "workspace_id": WorkspaceId::generate(),
+        "parent_id": parent, "title": "fixture", "provider": "codex",
+        "state": state, "auto_approve": false, "labels": {}, "created_at": "2000-01-01T00:00:00Z",
+        "archived_at": archived_at,
+    }))
+    .expect("fixture agent");
+    store.put_agent(&agent).expect("store agent");
+    let dir = paths.state_dir.join("agents");
+    let state_dir = dir.join(id.as_str());
+    std::fs::create_dir(&state_dir).expect("agent state dir");
+    for file in ["events.jsonl", "events.jsonl.1", "queue.json"] {
+        std::fs::write(state_dir.join(file), "").expect("agent state file");
+    }
+    id
+}
+
+const ARCHIVED_AT_FIXTURE: &str = "2000-01-02T00:00:00Z";
+
+async fn purge_test_client(daemon: &Running) -> Client {
+    let mut client = Client::connect(&daemon.paths.socket).await;
+    assert_eq!(
+        client.hello().await["result"]["protocol_version"],
+        PROTOCOL_VERSION
+    );
+    client
+}
+
+#[tokio::test]
+async fn purge_removes_only_archived_agents() {
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let archived = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let idle = purge_fixture(&daemon.paths, "idle", None, None);
+    let stopped = purge_fixture(&daemon.paths, "stopped", None, None);
+    let missing = dgc_protocol::ids::AgentId::generate();
+    assert_eq!(
+        client
+            .call_ok(
+                "agent.purge",
+                json!({"ids":[archived, idle, stopped, missing]})
+            )
+            .await,
+        json!({"purged_total":1,"skipped_total":3,"truncated":false,"purged":[archived], "skipped":[
+            {"id":idle, "reason":"not_archived"}, {"id":stopped, "reason":"not_archived"},
+            {"id":missing, "reason":"not_found"}
+        ]})
+    );
+    let agents = daemon.paths.state_dir.join("agents");
+    assert!(!agents.join(archived.as_str()).exists());
+    assert!(!agents.join(format!("{archived}.json")).exists());
+    for id in [idle, stopped] {
+        assert!(agents.join(id.as_str()).join("events.jsonl.1").is_file());
+        assert!(agents.join(format!("{id}.json")).is_file());
+    }
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_keeps_archived_parents_of_live_children() {
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let grandparent = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let parent = purge_fixture(
+        &daemon.paths,
+        "archived",
+        Some(&grandparent),
+        Some(ARCHIVED_AT_FIXTURE),
+    );
+    let _child = purge_fixture(&daemon.paths, "stopped", Some(&parent), None);
+    assert_eq!(
+        client
+            .call_ok("agent.purge", json!({"ids":[parent, grandparent]}))
+            .await,
+        json!({"purged_total":0,"skipped_total":2,"truncated":false,"purged":[], "skipped":[
+            {"id":parent, "reason":"has_live_descendant"},
+            {"id":grandparent, "reason":"has_live_descendant"}
+        ]})
+    );
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_does_not_follow_symlinks() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let outer = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let inner = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let outside = tempdir().expect("outside state root");
+    let target = outside.path().join("events.jsonl");
+    fs::write(&target, b"outside").expect("real outside file");
+    let dir = daemon.paths.state_dir.join("agents");
+    let outer_state = dir.join(outer.as_str());
+    let inner_state = dir.join(inner.as_str());
+    fs::rename(&outer_state, outside.path().join("displaced")).expect("move fixture state");
+    symlink(outside.path(), &outer_state).expect("symlinked state directory");
+    fs::remove_file(inner_state.join("events.jsonl")).expect("remove fixture log");
+    symlink(&target, inner_state.join("events.jsonl")).expect("symlinked event log");
+
+    let result = client
+        .call_ok("agent.purge", json!({"ids":[outer, inner]}))
+        .await;
+    assert_eq!(result["purged"], json!([outer, inner]));
+    for path in [outer_state, inner_state] {
+        assert_eq!(
+            fs::symlink_metadata(path).expect_err("removed").kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+    assert_eq!(
+        fs::read(target).expect("outside file must survive"),
+        b"outside"
+    );
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_dry_run_changes_nothing() {
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let id = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let dir = daemon.paths.state_dir.join("agents");
+    let record = dir.join(format!("{id}.json"));
+    let log = dir.join(id.as_str()).join("events.jsonl");
+    std::fs::write(&log, b"event").expect("write state");
+    let original = std::fs::read(&record).expect("read record");
+    assert_eq!(
+        client
+            .call_ok("agent.purge", json!({"ids":[id], "dry_run":true}))
+            .await,
+        json!({"purged_total":1,"skipped_total":0,"truncated":false,"purged":[id], "skipped":[]})
+    );
+    assert_eq!(std::fs::read(record).expect("record remains"), original);
+    assert_eq!(std::fs::read(log).expect("log remains"), b"event");
+
+    for params in [
+        json!({}),
+        json!({"ids":[id], "archived_before":"2026-01-01T00:00:00Z"}),
+        json!({"archived_before":"2026-02-29T00:00:00Z"}),
+        json!({"archived_before":"2026-01-01T00:00Z"}),
+    ] {
+        let (response, _) = client.call_collect("agent.purge", params).await;
+        assert_eq!(
+            error_code(&response),
+            i64::from(rpc::INVALID_PARAMS),
+            "{response}"
+        );
+    }
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_archived_before_uses_archived_at() {
+    let dir = tempdir().expect("tempdir");
+    let paths = DaemonPaths::under(dir.path());
+    let before = purge_fixture(&paths, "archived", None, Some("2005-01-01T01:00:00.000Z"));
+    let equal = purge_fixture(&paths, "archived", None, Some("2005-01-01T01:00:00.001Z"));
+    let after = purge_fixture(&paths, "archived", None, Some("2005-01-01T01:00:00.002Z"));
+    let legacy = purge_fixture(&paths, "archived", None, None);
+    let daemon = start_in(dir).await;
+    let mut client = purge_test_client(&daemon).await;
+    let result = client
+        .call_ok(
+            "agent.purge",
+            json!({"archived_before":"2005-01-01T03:00:00.0010000000+02:00"}),
+        )
+        .await;
+    assert_eq!(
+        result,
+        json!({"purged_total":1,"skipped_total":0,"truncated":false,"purged":[before], "skipped":[]})
+    );
+    for (id, stamp) in [
+        (equal, "2005-01-01T01:00:00.001Z"),
+        (after, "2005-01-01T01:00:00.002Z"),
+    ] {
+        let found = client.call_ok("agent.get", json!({"id":id})).await;
+        assert_eq!(found["archived_at"], stamp);
+    }
+    let backfill = timeout(WAIT, async {
+        loop {
+            let found = client.call_ok("agent.get", json!({"id":legacy})).await;
+            if let Some(stamp) = found["archived_at"].as_str() {
+                break stamp.to_owned();
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("backfill saved");
+    let status = client.call_ok("daemon.status", json!({})).await;
+    let started = status["started_at"].as_str().expect("daemon started time");
+    assert_eq!(backfill, started);
+
+    let stopped = purge_fixture(&paths, "stopped", None, None);
+    let archived = client.call_ok("agent.archive", json!({"id":stopped})).await;
+    assert!(archived["archived_at"].as_str().expect("archive timestamp") >= backfill.as_str());
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_races_with_resume_and_send() {
+    use dgc_protocol::ids::AgentId;
+
+    let daemon = start().await;
+    let mut purging = purge_test_client(&daemon).await;
+    let mut resuming = purge_test_client(&daemon).await;
+    let mut sending = purge_test_client(&daemon).await;
+    for _ in 0..12 {
+        let id: AgentId = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+        let (purge, (resume, _), (send, _)) = tokio::join!(
+            purging.call_ok("agent.purge", json!({"ids":[id]})),
+            resuming.call_collect("agent.resume", json!({"id":id})),
+            sending.call_collect("agent.send", json!({"agent_id":id, "text":"hello"})),
+        );
+        assert_eq!(purge["purged"], json!([id]));
+        for response in [resume, send] {
+            let code = error_code(&response);
+            assert!(code == i64::from(rpc::INVALID_STATE) || code == i64::from(rpc::NOT_FOUND));
+        }
+        for (method, params) in [
+            ("agent.resume", json!({"id":id})),
+            ("agent.send", json!({"agent_id":id, "text":"hello"})),
+            ("subscribe", json!({"agent_id":id})),
+        ] {
+            let (response, _) = resuming.call_collect(method, params).await;
+            assert_eq!(error_code(&response), i64::from(rpc::NOT_FOUND));
+        }
+        let dir = daemon.paths.state_dir.join("agents");
+        assert!(!dir.join(id.as_str()).exists());
+        assert!(!dir.join(format!("{id}.json")).exists());
+    }
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_ends_the_target_subscription() {
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let id = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let other = purge_fixture(&daemon.paths, "stopped", None, None);
+    let mut subscriber = purge_test_client(&daemon).await;
+    subscriber
+        .call_ok("subscribe", json!({"agent_id": id}))
+        .await;
+    subscriber
+        .call_ok("subscribe", json!({"agent_id": other}))
+        .await;
+
+    client.call_ok("agent.purge", json!({"ids":[id]})).await;
+    assert_eq!(
+        subscriber.recv().await,
+        json!({"method":"subscription_ended", "params":{"agent_id": id}})
+    );
+    client.call_ok("agent.archive", json!({"id": other})).await;
+    assert_eq!(subscriber.recv().await["params"]["agent_id"], json!(other));
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[test]
+fn retention_days_is_validated() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    for value in [0, 3651] {
+        std::fs::write(&path, format!("archived_retention_days = {value}\n")).expect("config");
+        let err = DaemonConfig::load(&path).expect_err("invalid retention days");
+        assert!(
+            err.to_string().contains("archived_retention_days")
+                && err.to_string().contains("1..=3650"),
+            "{err}"
+        );
+    }
+    for value in [1, 3650] {
+        std::fs::write(&path, format!("archived_retention_days = {value}\n")).expect("config");
+        DaemonConfig::load(&path).expect("valid retention days");
+    }
+}
+
+#[tokio::test]
+async fn retention_purges_old_archived_agents_at_startup() {
+    let root = tempdir().expect("tempdir");
+    let paths = DaemonPaths::under(root.path());
+    let dir = paths.state_dir.join("agents");
+    let archived_at = "2000-01-01T00:00:00Z";
+    let old = purge_fixture(&paths, "archived", None, Some(archived_at));
+    let recent = purge_fixture(&paths, "archived", None, Some("2099-01-01T00:00:00Z"));
+    let legacy = purge_fixture(&paths, "archived", None, None);
+    let stopped = purge_fixture(&paths, "stopped", None, Some(archived_at));
+    let protected = purge_fixture(&paths, "archived", None, Some(archived_at));
+    let _child = purge_fixture(&paths, "stopped", Some(&protected), None);
+    let config_path = root.path().join("retention.toml");
+    std::fs::write(&config_path, "archived_retention_days = 7\n").expect("config");
+    let config = DaemonConfig {
+        claude_path: hermetic_config().claude_path,
+        codex_path: hermetic_config().codex_path,
+        ..DaemonConfig::load(&config_path).expect("configured retention")
+    };
+    let daemon = start_with(root, config).await;
+    let mut client = purge_test_client(&daemon).await;
+    timeout(WAIT, async {
+        loop {
+            let (response, _) = client.call_collect("agent.get", json!({"id": old})).await;
+            if response["error"]["code"] == rpc::NOT_FOUND {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("startup retention eventually removes old records");
+    assert!(
+        !dir.join(old.as_str()).exists(),
+        "old archived state must be purged"
+    );
+    for id in [recent, legacy, stopped, protected] {
+        let found = client.call_ok("agent.get", json!({"id": id})).await;
+        assert_eq!(found["id"], json!(id));
+        assert!(dir.join(id.as_str()).is_dir());
+    }
+    daemon
+        .stop()
+        .await
+        .expect("stop daemon with retention timer");
+
+    let root = tempdir().expect("tempdir");
+    let paths = DaemonPaths::under(root.path());
+    let retained = purge_fixture(&paths, "archived", None, Some(archived_at));
+    let daemon = start_in(root).await;
+    let mut client = purge_test_client(&daemon).await;
+    client.call_ok("agent.get", json!({"id": retained})).await;
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_stops_when_ancestry_records_cannot_be_read() {
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let parent = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let child = purge_fixture(&daemon.paths, "stopped", Some(&parent), None);
+    let dir = daemon.paths.state_dir.join("agents");
+    std::fs::write(dir.join(format!("{child}.json")), "{").expect("damaged child record");
+
+    let (response, _) = client
+        .call_collect("agent.purge", json!({"ids":[parent]}))
+        .await;
+    assert_eq!(
+        response["error"]["code"],
+        rpc::INTERNAL,
+        "incomplete ancestry must stop deletion"
+    );
+    let error = response["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(error.contains(&format!("{child}.json")), "{error}");
+    assert!(
+        !error.contains(daemon.paths.state_dir.to_str().expect("UTF-8 fixture path")),
+        "{error}"
+    );
+
+    assert!(dir.join(format!("{parent}.json")).is_file());
+    assert!(dir.join(parent.as_str()).is_dir());
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_bounds_large_dry_run_and_real_batches() {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::{
+        AGENT_LIST_PAGE_BYTES,
+        ids::{AgentId, WorkspaceId},
+        model::Agent,
+    };
+
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let store = Store::open(&daemon.paths.state_dir).expect("store");
+    let mut agent: Agent = serde_json::from_value(json!({
+        "id": AgentId::generate(), "workspace_id": WorkspaceId::generate(),
+        "title":"fixture", "provider":"codex", "state":"archived",
+        "created_at":"2000-01-01T00:00:00Z", "archived_at":"2000-01-02T00:00:00Z",
+        "labels":{}, "auto_approve":false,
+    }))
+    .expect("fixture");
+    let count = 28_000;
+    for _ in 0..count {
+        agent.id = AgentId::generate();
+        store.put_agent(&agent).expect("store fixture");
+    }
+    for dry_run in [true, false] {
+        let result = client
+            .call_ok_with_timeout(
+                "agent.purge",
+                json!({
+                    "archived_before":"2001-01-01T00:00:00Z", "dry_run":dry_run
+                }),
+                BULK_WAIT,
+            )
+            .await;
+        assert!(
+            serde_json::to_vec(&result).expect("JSON").len() <= AGENT_LIST_PAGE_BYTES,
+            "purge result exceeds byte budget"
+        );
+        assert_eq!(result["purged_total"], count);
+        assert_eq!(result["skipped_total"], 0);
+        assert_eq!(result["truncated"], true);
+        assert_eq!(
+            std::fs::read_dir(daemon.paths.state_dir.join("agents"))
+                .expect("entries")
+                .count(),
+            if dry_run { count } else { 0 }
+        );
+    }
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn startup_finishes_interrupted_purge_and_unlinks_trash_symlinks() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let root = tempdir().expect("root");
+    let paths = DaemonPaths::under(root.path());
+    let agents = paths.state_dir.join("agents");
+    let staged: Vec<_> = (0..3)
+        .map(|index| {
+            let id = purge_fixture(&paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+            let trash = agents.join(format!(".purging-{id}-00000000000000000000000000000001"));
+            fs::rename(agents.join(id.as_str()), &trash).expect("detach state");
+            if index == 2 {
+                fs::remove_file(agents.join(format!("{id}.json"))).expect("unlink one record");
+            }
+            trash
+        })
+        .collect();
+    let outside = tempdir().expect("outside");
+    fs::write(outside.path().join("important"), b"keep").expect("outside file");
+    let scratch = agents.join(".purging-leftover");
+    symlink(outside.path(), &scratch).expect("trash link");
+    let daemon = start_in(root).await;
+    let mut client = purge_test_client(&daemon).await;
+    let listed = client
+        .call_ok("agent.list", json!({"include_archived":true}))
+        .await;
+    assert_eq!(
+        listed["agents"],
+        json!([]),
+        "interrupted purge record still visible"
+    );
+    assert!(
+        dgc_daemon::store::Store::open(&paths.state_dir)
+            .expect("store")
+            .list_agents()
+            .expect("list store")
+            .is_empty()
+    );
+    timeout(WAIT, async {
+        while staged
+            .iter()
+            .any(|trash| fs::symlink_metadata(trash).is_ok())
+            || fs::symlink_metadata(&scratch).is_ok()
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("startup trash cleanup");
+    assert_eq!(
+        fs::read(outside.path().join("important")).expect("outside survived"),
+        b"keep"
+    );
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn purge_reports_a_target_failure_and_continues() {
+    let daemon = start().await;
+    let mut client = purge_test_client(&daemon).await;
+    let blocked = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let good = purge_fixture(&daemon.paths, "archived", None, Some(ARCHIVED_AT_FIXTURE));
+    let dir = daemon.paths.state_dir.join("agents");
+    std::fs::rename(dir.join(blocked.as_str()), daemon._dir.path().join("saved"))
+        .expect("move fixture");
+    std::fs::write(dir.join(blocked.as_str()), b"unexpected regular file").expect("bad state");
+    let result = client
+        .call_ok("agent.purge", json!({"ids":[blocked, good]}))
+        .await;
+    assert_eq!(result["purged"], json!([good]));
+    assert_eq!(result["skipped"], json!([{"id":blocked, "reason":"error"}]));
+    assert!(dir.join(format!("{blocked}.json")).exists());
+    assert!(!dir.join(format!("{good}.json")).exists());
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn archive_and_resume_rpc_bound_legacy_titles() {
+    use dgc_daemon::store::Store;
+
+    let scenario = claude_scenario(&[text_turn(&["done"])]);
+    let (daemon, mut client, ws) = start_agents(&scenario).await;
+    let store = Store::open(&daemon.paths.state_dir).expect("store");
+    for method in ["agent.archive", "agent.resume"] {
+        let id = purge_fixture(&daemon.paths, "stopped", None, None);
+        let mut agent = store.get_agent(&id).expect("load").expect("record");
+        agent.workspace_id = ws.parse().expect("workspace");
+        agent.provider = dgc_protocol::model::ProviderKind::Claude;
+        agent.title = "あ".repeat(100);
+        store.put_agent(&agent).expect("save old title");
+        std::fs::write(
+            daemon
+                .paths
+                .state_dir
+                .join("agents")
+                .join(id.as_str())
+                .join("queue.json"),
+            br#"{"version":1,"items":[]}"#,
+        )
+        .expect("valid empty queue");
+        let response = client.call_ok(method, json!({"id":id})).await;
+        assert_eq!(response["title"], agent.title[..255], "{method}");
+        assert_eq!(
+            store.get_agent(&id).expect("load").expect("record").title,
+            agent.title
+        );
+    }
+    daemon.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn accepts_connections_while_backfilling_archive_times() {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::{
+        ids::{AgentId, WorkspaceId},
+        model::Agent,
+    };
+    let root = tempdir().expect("root");
+    let paths = DaemonPaths::under(root.path());
+    let store = Store::open(&paths.state_dir).expect("store");
+    let mut agent: Agent = serde_json::from_value(json!({
+        "id":AgentId::generate(), "workspace_id":WorkspaceId::generate(), "title":"fixture",
+        "provider":"codex", "state":"archived", "created_at":"2000-01-01T00:00:00Z",
+        "labels":{}, "auto_approve":false,
+    }))
+    .expect("legacy record");
+    for _ in 0..3000 {
+        agent.id = AgentId::generate();
+        store.put_agent(&agent).expect("write legacy record");
+    }
+    let daemon = start_in(root).await;
+    let mut client = purge_test_client(&daemon).await;
+    assert!(
+        client.call_ok("agent.get", json!({"id":agent.id})).await["archived_at"].is_null(),
+        "hello should be served before the last backfill write"
+    );
+    // The backfill rewrites 3,000 records atomically.
+    timeout(BULK_WAIT, async {
+        while store
+            .get_agent(&agent.id)
+            .expect("read")
+            .expect("record")
+            .archived_at
+            .is_none()
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("backfill eventually finishes");
+    daemon.stop().await.expect("stop");
+}
+
+async fn check_startup_restores_purge_trash(state: &str, protect_descendant: bool) {
+    use std::fs;
+
+    let root = tempdir().expect("root");
+    let paths = DaemonPaths::under(root.path());
+    let agent = purge_fixture(&paths, state, None, Some("2000-01-02T00:00:00Z"));
+    let child = protect_descendant.then(|| purge_fixture(&paths, "idle", Some(&agent), None));
+    let agents = paths.state_dir.join("agents");
+    let original = agents.join(agent.as_str());
+    let trash = agents.join(format!(".purging-{agent}-00000000000000000000000000000001"));
+    let queue = original.join("queue.json");
+    fs::write(&queue, br#"{"version":1,"items":[]}"#).expect("write state");
+    fs::rename(&original, &trash).expect("stage state without unlinking record");
+
+    let daemon = start_in(root).await;
+    let mut client = purge_test_client(&daemon).await;
+    let ids = client
+        .call_ok("agent.list", json!({"include_archived":true}))
+        .await;
+    let ids: Vec<_> = ids["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .map(|entry| entry["id"].clone())
+        .collect();
+    assert!(
+        ids.contains(&json!(agent)),
+        "startup lost the protected {state} record"
+    );
+    assert_eq!(
+        fs::read(queue).expect("restored state"),
+        br#"{"version":1,"items":[]}"#
+    );
+    assert!(!trash.exists(), "staged directory was moved back");
+    if let Some(child) = child {
+        assert!(ids.contains(&json!(child)), "startup lost the descendant");
+        assert!(
+            agents.join(child.as_str()).is_dir(),
+            "startup lost descendant state"
+        );
+    }
+    daemon.stop().await.expect("stop daemon");
+}
+
+#[tokio::test]
+async fn startup_restores_purge_trash_for_unarchived_record() {
+    check_startup_restores_purge_trash("stopped", false).await;
+}
+
+#[tokio::test]
+async fn startup_restores_purge_trash_for_parent_of_live_descendant() {
+    check_startup_restores_purge_trash("archived", true).await;
 }

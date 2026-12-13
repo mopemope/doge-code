@@ -841,20 +841,27 @@ fn list_agents_returns_only_descendants() {
     let probe = WaitProbe::new(&daemon.env.paths.socket);
     let mut mcp = Mcp::initialized(&probe.env, caller.as_str().expect("agent id"));
     let result = tool_json(&mcp.call("list_agents", json!({})));
-    let methods: Vec<_> = probe
+    let requests: Vec<_> = probe
         .observations
         .try_iter()
         .filter_map(|event| match event {
-            Observation::Request(request) => request["method"].as_str().map(str::to_owned),
+            Observation::Request(request) => Some(request),
             _ => None,
         })
         .collect();
-    assert_eq!(methods, ["hello", "agent.list"]);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["method"], "hello");
+    assert_eq!(requests[1]["method"], "agent.list");
+    assert_eq!(requests[1]["params"]["descendants_of"], caller);
+    assert_eq!(requests[1]["params"]["include_archived"], true);
     let agents = result["agents"].as_array().expect("agents");
     let ids: Vec<&Value> = agents.iter().map(|agent| &agent["agent_id"]).collect();
     assert_eq!(ids.len(), 2);
     assert!(ids.contains(&&child));
     assert!(ids.contains(&&grandchild));
+    assert!(agents.contains(&json!({
+        "agent_id": child, "state": "archived", "title": "test agent", "provider": "claude"
+    })));
     assert_eq!(
         tool_json(&mcp.call("get_agent", json!({"agent_id":grandchild})))["title"],
         "test agent"

@@ -1,22 +1,26 @@
 //! Agent commands: `run`, `ls`, `show`, `send`, `interrupt`, `archive`,
-//! `resume`, `logs`.
+//! `purge`, `resume`, `logs`.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
-use clap::{Subcommand, ValueEnum};
-use dgc_client::Client;
+use clap::{ArgGroup, Subcommand, ValueEnum};
+use dgc_client::{Client, list_agents};
+use dgc_daemon::time::rfc3339_before;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, WorkspaceId};
 use dgc_protocol::methods::{
-    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_LIST,
+    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_PURGE,
     AGENT_RESUME, AGENT_SEND, AgentCreateParams, AgentEventsParams, AgentIdParams, AgentListParams,
-    AgentSendParams, LaggedParams, MAX_EVENTS_LIMIT, NOTIFY_EVENT, NOTIFY_LAGGED, SubscribeParams,
+    AgentPurgeParams, AgentPurgeResult, AgentSendParams, LaggedParams, MAX_EVENTS_LIMIT,
+    NOTIFY_EVENT, NOTIFY_LAGGED, NOTIFY_SUBSCRIPTION_ENDED, SubscribeParams,
+    SubscriptionEndedParams,
 };
 use dgc_protocol::model::{Agent, AgentState, ProviderKind, SendBehavior, SendOutcome};
 use serde_json::Value;
 
 use super::stdout::write_line;
-use super::{CliResult, connect};
+use super::{CliResult, connect, parse_duration};
 use crate::output;
 
 /// Longest default title taken from the prompt, in chars.
@@ -105,6 +109,19 @@ pub enum AgentCommand {
     Interrupt { id: AgentId },
     /// Stop the agent and archive it.
     Archive { id: AgentId },
+    /// Permanently delete archived agent records and history.
+    #[command(group(ArgGroup::new("selection").required(true).args(["ids", "archived_before"])))]
+    Purge {
+        /// Archived agent IDs to delete.
+        #[arg(value_name = "ID", num_args = 1..)]
+        ids: Vec<AgentId>,
+        /// Select records archived more than this long ago (e.g. 7d).
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        archived_before: Option<Duration>,
+        /// List the selected agents without deleting them.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Restart a stopped or failed agent from its provider session.
     Resume { id: AgentId },
     /// Print the agent's events (with --follow, keep streaming new ones).
@@ -164,18 +181,18 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             }
         }
         AgentCommand::Ls { all } => {
-            let result: Value = client
-                .call(
-                    AGENT_LIST,
-                    &AgentListParams {
-                        include_archived: all,
-                    },
-                )
-                .await?;
+            let agents = list_agents(
+                &mut client,
+                AgentListParams {
+                    include_archived: all,
+                    ..AgentListParams::default()
+                },
+            )
+            .await?;
             if json {
+                let result = serde_json::json!({"agents": agents});
                 write_line!("{}", output::escape_json_line(&result.to_string()))?;
             } else {
-                let agents: Vec<Agent> = serde_json::from_value(result["agents"].clone())?;
                 for entry in output::agent_tree(&agents) {
                     write_line!("{}", output::agent_tree_line(&entry))?;
                 }
@@ -217,6 +234,63 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
         AgentCommand::Resume { id } => {
             let agent: Agent = client.call(AGENT_RESUME, &AgentIdParams { id }).await?;
             print_agent(&agent, json)?;
+        }
+        AgentCommand::Purge {
+            ids,
+            archived_before,
+            dry_run,
+        } => {
+            let archived_before = archived_before
+                .map(|age| {
+                    rfc3339_before(age).ok_or("archive cutoff is outside the RFC 3339 date range")
+                })
+                .transpose()?;
+            let result: AgentPurgeResult = client
+                .call(
+                    AGENT_PURGE,
+                    &AgentPurgeParams {
+                        ids,
+                        archived_before,
+                        dry_run,
+                    },
+                )
+                .await?;
+            if json {
+                write_line!(
+                    "{}",
+                    output::escape_json_line(&serde_json::to_string(&result)?)
+                )?;
+            } else {
+                let more_purged = result
+                    .purged_total
+                    .saturating_sub(result.purged.len() as u64);
+                let more_skipped = result
+                    .skipped_total
+                    .saturating_sub(result.skipped.len() as u64);
+                // A preview must not read as if it deleted anything.
+                let (verb, outcome, suffix) = if dry_run {
+                    ("would purge", "would be purged", " (dry run)")
+                } else {
+                    ("purged", "purged", "")
+                };
+                for id in result.purged {
+                    write_line!("{verb} {id}")?;
+                }
+                for skipped in result.skipped {
+                    write_line!("skipped {} ({})", skipped.id, skipped.reason)?;
+                }
+                if more_purged > 0 {
+                    write_line!("... and {more_purged} more {outcome}")?;
+                }
+                if more_skipped > 0 {
+                    write_line!("... and {more_skipped} more skipped")?;
+                }
+                write_line!(
+                    "{} {outcome}, {} skipped{suffix}",
+                    result.purged_total,
+                    result.skipped_total
+                )?;
+            }
         }
         AgentCommand::Logs {
             id,
@@ -443,6 +517,13 @@ async fn follow_events<T>(
                     if notice.agent_id.as_ref().is_none_or(|agent| agent == id) {
                         lagged = true;
                         break;
+                    }
+                }
+                NOTIFY_SUBSCRIPTION_ENDED => {
+                    let ended: SubscriptionEndedParams =
+                        serde_json::from_value(notification.params)?;
+                    if ended.agent_id == *id {
+                        return Err(format!("agent {id} was purged").into());
                     }
                 }
                 _ => {}

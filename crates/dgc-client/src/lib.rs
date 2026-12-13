@@ -14,7 +14,11 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use dgc_daemon::paths::{DaemonPaths, ensure_private_dir};
-use dgc_protocol::methods::{HELLO, HelloParams, SUBSCRIBE, SubscribeParams};
+use dgc_protocol::methods::{
+    AGENT_LIST, AgentListParams, AgentListResult, HELLO, HelloParams, NOTIFY_SUBSCRIPTION_ENDED,
+    SUBSCRIBE, SubscribeParams, SubscriptionEndedParams,
+};
+use dgc_protocol::model::Agent;
 use dgc_protocol::rpc::{Notification, Request, Response, RpcError, VERSION_MISMATCH};
 use dgc_protocol::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION};
 use serde::Serialize;
@@ -231,7 +235,8 @@ impl Client {
     /// Send `subscribe` and turn the connection into a notification stream.
     /// A background task forwards each notification into the returned bounded
     /// channel (capacity 256); it stops, closing the channel, when the daemon
-    /// disconnects or sends an invalid line, and stops (closing the
+    /// disconnects, sends the matching `subscription_ended` notice (which
+    /// is delivered to the receiver), or sends an invalid line. It stops (closing the
     /// connection) as soon as the receiver is dropped.
     pub async fn subscribe(
         mut self,
@@ -245,11 +250,17 @@ impl Client {
             pending,
             ..
         } = self;
+        let ended = move |notification: &Notification| {
+            notification.method == NOTIFY_SUBSCRIPTION_ENDED
+                && serde_json::from_value::<SubscriptionEndedParams>(notification.params.clone())
+                    .is_ok_and(|end| params.agent_id.as_ref() == Some(&end.agent_id))
+        };
         tokio::spawn(async move {
             // Dropping the write half would close the connection.
             let _writer = writer;
             for notification in pending {
-                if tx.send(notification).await.is_err() {
+                let terminal = ended(&notification);
+                if tx.send(notification).await.is_err() || terminal {
                     return;
                 }
             }
@@ -263,7 +274,8 @@ impl Client {
                 };
                 match message {
                     Ok(Incoming::Notification(notification)) => {
-                        if tx.send(notification).await.is_err() {
+                        let terminal = ended(&notification);
+                        if tx.send(notification).await.is_err() || terminal {
                             return;
                         }
                     }
@@ -274,6 +286,27 @@ impl Client {
             }
         });
         Ok(rx)
+    }
+}
+
+/// Collect every page matching the query, starting after any supplied cursor.
+pub async fn list_agents(
+    client: &mut Client,
+    mut params: AgentListParams,
+) -> Result<Vec<Agent>, ClientError> {
+    let mut agents = Vec::new();
+    loop {
+        let page: AgentListResult = client.call(AGENT_LIST, &params).await?;
+        agents.extend(page.agents);
+        let Some(next) = page.next else {
+            return Ok(agents);
+        };
+        if params.after.as_ref().is_some_and(|after| next <= *after) {
+            return Err(ClientError::Protocol(
+                "agent.list cursor did not advance".to_owned(),
+            ));
+        }
+        params.after = Some(next);
     }
 }
 
@@ -481,6 +514,103 @@ mod tests {
                 .expect("notification arrives")
                 .expect("channel open");
             assert_eq!(notification.params, json!({"seq": seq}));
+        }
+    }
+
+    #[tokio::test]
+    async fn subscription_ended_closes_only_the_matching_stream() {
+        use dgc_protocol::ids::AgentId;
+        for pending in [false, true] {
+            let target = AgentId::generate();
+            let other = AgentId::generate();
+            let ended = Notification::new(NOTIFY_SUBSCRIPTION_ENDED, json!({"agent_id":target}));
+            let unrelated = Notification::new(NOTIFY_SUBSCRIPTION_ENDED, json!({"agent_id":other}));
+            let target_end = ended.clone();
+            let other_end = unrelated.clone();
+            let (_dir, paths) = fake_server(move |mut reader, mut write| async move {
+                let request = read_request(&mut reader).await;
+                send(&mut write, &other_end).await;
+                if pending {
+                    send(&mut write, &target_end).await;
+                }
+                send(&mut write, &Response::ok(request.id, json!({}))).await;
+                if !pending {
+                    send(&mut write, &target_end).await;
+                }
+                // The client's matching notification must close this stream.
+                let mut tail = Vec::new();
+                reader
+                    .read_to_end(&mut tail)
+                    .await
+                    .expect("client drops connection");
+            })
+            .await;
+            let client = Client::connect(&paths).await.expect("connect");
+            let mut rx = client
+                .subscribe(SubscribeParams {
+                    agent_id: Some(target),
+                    since_seq: None,
+                })
+                .await
+                .expect("subscribe");
+            assert_eq!(
+                rx.recv().await.expect("unrelated notice").params,
+                unrelated.params
+            );
+            assert_eq!(
+                rx.recv().await.expect("matching terminal notice").params,
+                ended.params
+            );
+            assert!(
+                timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .expect("channel should close")
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_agents_rejects_equal_and_descending_cursors() {
+        use dgc_protocol::ids::AgentId;
+        let mut cursors = [AgentId::generate(), AgentId::generate()];
+        cursors.sort();
+        let [lower, higher] = cursors;
+        for next in [higher.clone(), lower] {
+            let first = higher.clone();
+            let (_dir, paths) = fake_server(move |mut reader, mut write| async move {
+                let request = read_request(&mut reader).await;
+                assert_eq!(request.method, AGENT_LIST);
+                send(
+                    &mut write,
+                    &Response::ok(request.id, json!({"agents":[], "next":first})),
+                )
+                .await;
+                let request = read_request(&mut reader).await;
+                assert_eq!(request.params["after"], json!(first));
+                send(
+                    &mut write,
+                    &Response::ok(request.id, json!({"agents":[], "next":next})),
+                )
+                .await;
+                // A buggy client may fetch again. Return a final page so
+                // that it falsely succeeds instead of just hitting EOF.
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.expect("read") > 0 {
+                    let request: Request = serde_json::from_str(&line).expect("request");
+                    send(
+                        &mut write,
+                        &Response::ok(request.id, json!({"agents":[], "next":null})),
+                    )
+                    .await;
+                }
+            })
+            .await;
+            let mut client = Client::connect(&paths).await.expect("connect");
+            let err = list_agents(&mut client, AgentListParams::default())
+                .await
+                .expect_err("cursor must advance");
+            assert!(matches!(err, ClientError::Protocol(_)), "{err}");
         }
     }
 

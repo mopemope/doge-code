@@ -1198,3 +1198,170 @@ fn handoff_with_profile_and_explicit_overrides() {
     assert_eq!(json(&output)["agent"]["model"], "profile-model");
     assert_eq!(json(&output)["agent"]["auto_approve"], true);
 }
+
+#[test]
+fn ls_all_lists_thousands_of_agents() {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::ids::{AgentId, WorkspaceId};
+    use dgc_protocol::model::Agent;
+
+    let env = TestEnv::new();
+    let store = Store::open(&env.paths.state_dir).expect("store");
+    let workspace = WorkspaceId::generate();
+    for _ in 0..3000 {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": AgentId::generate(), "workspace_id": workspace,
+            "title": "x".repeat(256), "provider": "codex", "state": "archived",
+            "archived_at": "2000-01-02T00:00:00Z",
+            "created_at": "2026-12-12T00:00:00Z", "labels": {}, "auto_approve": false
+        }))
+        .expect("fixture agent");
+        store.put_agent(&agent).expect("store agent");
+    }
+    let text = env
+        .command(&["ls", "--all"])
+        .env("PATH", "")
+        .output()
+        .expect("run ls");
+    let structured = env.run(&["--json", "ls", "--all"]);
+    assert!(
+        text.status.success() && structured.status.success(),
+        "ls: {}; JSON: {}",
+        stderr(&text),
+        stderr(&structured)
+    );
+    assert_eq!(stdout(&text).lines().count(), 3000);
+    assert_eq!(
+        json(&structured)["agents"]
+            .as_array()
+            .expect("agents")
+            .len(),
+        3000
+    );
+}
+
+#[test]
+fn purge_cli_reports_ids_dry_run_and_age_cutoff() {
+    use dgc_daemon::store::Store;
+    use dgc_protocol::ids::{AgentId, WorkspaceId};
+    use dgc_protocol::model::Agent;
+
+    let env = TestEnv::new();
+    let missing = AgentId::generate();
+    let store = Store::open(&env.paths.state_dir).expect("store");
+    let workspace = WorkspaceId::generate();
+    let seed = |at: &str| {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": AgentId::generate(), "workspace_id": workspace,
+            "title": "fixture", "provider": "codex", "state": "archived",
+            "created_at": "2000-01-01T00:00:00Z", "labels": {}, "auto_approve": false,
+            "archived_at": at,
+        }))
+        .expect("fixture agent");
+        store.put_agent(&agent).expect("store agent");
+        agent.id
+    };
+    let recent = seed("2099-01-01T00:00:00Z");
+    let old = seed("2001-01-01T00:00:00Z");
+    let dry = env
+        .command(&["purge", "--dry-run", recent.as_str(), missing.as_str()])
+        .env("PATH", "")
+        .output()
+        .expect("run purge");
+    assert_success(&dry);
+    assert_eq!(
+        stdout(&dry),
+        format!(
+            "would purge {recent}\nskipped {missing} (not_found)\n1 would be purged, 1 skipped (dry run)\n"
+        )
+    );
+    assert!(store.get_agent(&recent).expect("load recent").is_some());
+    let by_age = env.run(&["purge", "--archived-before", "7d"]);
+    assert_success(&by_age);
+    assert_eq!(
+        stdout(&by_age),
+        format!("purged {old}\n1 purged, 0 skipped\n")
+    );
+    let explicit = env.run(&["purge", recent.as_str()]);
+    assert_success(&explicit);
+    assert_eq!(
+        stdout(&explicit),
+        format!("purged {recent}\n1 purged, 0 skipped\n")
+    );
+    for args in [
+        vec!["purge"],
+        vec!["purge", "--archived-before", "7d", recent.as_str()],
+        vec!["purge", "--archived-before", "7w"],
+        vec!["purge", "--archived-before", "0d"],
+    ] {
+        assert!(!env.run(&args).status.success(), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn logs_follow_reports_when_agent_is_purged() {
+    use dgc_protocol::rpc::{Notification, Request, Response};
+    use dgc_protocol::{
+        PROTOCOL_VERSION,
+        ids::AgentId,
+        methods::{HELLO, NOTIFY_SUBSCRIPTION_ENDED, SUBSCRIBE},
+    };
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::time::timeout;
+
+    let env = TestEnv::new();
+    let id = AgentId::generate();
+    fs::create_dir_all(env.paths.socket.parent().expect("socket dir")).expect("mkdir");
+    let listener = UnixListener::bind(&env.paths.socket).expect("listen");
+    let command = env.command(&["logs", id.as_str(), "--follow"]);
+    let mut command = tokio::process::Command::from(command);
+    command.env("PATH", "").kill_on_drop(true);
+    let server = async {
+        for subscribed in [false, true] {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let (read, mut write) = socket.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("hello");
+            let req: Request = serde_json::from_str(&line).expect("request");
+            assert_eq!(req.method, HELLO);
+            let hello = Response::ok(
+                req.id,
+                json!({"protocol_version":PROTOCOL_VERSION,"daemon_pid":42}),
+            );
+            write
+                .write_all(format!("{}\n", serde_json::to_string(&hello).expect("JSON")).as_bytes())
+                .await
+                .expect("hello reply");
+            if subscribed {
+                line.clear();
+                reader.read_line(&mut line).await.expect("subscribe");
+                let req: Request = serde_json::from_str(&line).expect("request");
+                assert_eq!(req.method, SUBSCRIBE);
+                let reply = Response::ok(req.id, json!({}));
+                let end = Notification::new(NOTIFY_SUBSCRIPTION_ENDED, json!({"agent_id": id}));
+                write
+                    .write_all(
+                        format!(
+                            "{}\n{}\n",
+                            serde_json::to_string(&reply).expect("JSON"),
+                            serde_json::to_string(&end).expect("JSON")
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("subscribe reply");
+                line.clear();
+                assert_eq!(reader.read_line(&mut line).await.expect("closed"), 0);
+            }
+        }
+    };
+    let (output, ()) = timeout(WAIT, async { tokio::join!(command.output(), server) })
+        .await
+        .expect("follow exits");
+    let output = output.expect("dgc runs");
+    assert_eq!(output.status.code(), Some(1), "purged follow should fail");
+    assert!(stderr(&output).contains(&format!("agent {id} was purged")));
+}

@@ -139,6 +139,9 @@ pub struct Agent {
     pub depth: u32,
     pub labels: BTreeMap<String, String>,
     pub created_at: String,
+    /// RFC 3339 timestamp of the archive transition.
+    #[serde(default)]
+    pub archived_at: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -152,6 +155,8 @@ pub struct Schedule {
     pub state: ScheduleState,
     pub end_reason: Option<String>,
     pub max_runs: Option<u32>,
+    #[serde(default)]
+    pub archive_when_done: bool,
     pub runs: u32,
     pub expires_at: Option<i64>,
     pub next_run_at: Option<i64>,
@@ -358,8 +363,10 @@ mod tests {
         json["stop_when_idle"] = serde_json::json!(false);
         assert!(!agent.mcp);
         assert_eq!(agent.depth, 0);
+        assert_eq!(agent.archived_at, None);
         json["mcp"] = serde_json::json!(false);
         json["depth"] = serde_json::json!(0);
+        json["archived_at"] = serde_json::Value::Null;
         assert_eq!(serde_json::to_value(&agent).unwrap(), json);
     }
 }

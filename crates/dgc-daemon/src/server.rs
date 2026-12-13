@@ -14,10 +14,10 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dgc_protocol::methods::{
-    DAEMON_SHUTDOWN, DaemonStatus, HELLO, HelloParams, ProviderStatus, RpcMethod,
+    AgentPurgeParams, DAEMON_SHUTDOWN, DaemonStatus, HELLO, HelloParams, ProviderStatus, RpcMethod,
 };
 use dgc_protocol::model::ProviderKind;
 use dgc_protocol::rpc::{
@@ -32,9 +32,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
-use crate::agent::AgentManager;
+use crate::agent::{AgentError, AgentManager};
 use crate::clip_error_detail;
 use crate::config::{ConfigError, DaemonConfig};
 use crate::handlers;
@@ -49,7 +49,7 @@ use crate::schedule::{ScheduleManager, localtime::SystemClock};
 use crate::script::{STOP_GRACE, ScriptManager};
 use crate::store::{Store, StoreError};
 use crate::subscription::Subscriptions;
-use crate::time::now_rfc3339;
+use crate::time::{now_rfc3339, rfc3339_before_at};
 use crate::workspace::WorkspaceManager;
 
 #[cfg(test)]
@@ -58,6 +58,8 @@ mod authorization;
 
 /// Capacity of each connection's outbound queue (responses and notifications).
 pub const OUTBOUND_CAPACITY: usize = 1024;
+
+const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// How long shutdown waits for in-flight responses to flush.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -69,7 +71,8 @@ pub const AGENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// connections, stopping scripts and agents, aborting stuck actors and
 /// stopping adopted orphans, plus a second of slack. `dgc daemon stop`
 /// waits this long. A scheduled run that is still starting its agent is
-/// awaited without this bound (provider start timeouts apply instead).
+/// awaited without this bound (provider start timeouts apply instead), as is
+/// an in-flight purge.
 pub const SHUTDOWN_BOUND: Duration = FLUSH_TIMEOUT
     .saturating_add(crate::script::STOP_GRACE)
     .saturating_add(crate::script::DRAIN_GRACE)
@@ -294,6 +297,7 @@ impl DaemonDispatcher {
             RpcMethod::AgentSend => handlers::agent_send(agents, params).await,
             RpcMethod::AgentInterrupt => handlers::agent_interrupt(agents, params).await,
             RpcMethod::AgentArchive => handlers::agent_archive(agents, params).await,
+            RpcMethod::AgentPurge => handlers::agent_purge(agents, params).await,
             RpcMethod::AgentResume => handlers::agent_resume(agents, params).await,
             RpcMethod::AgentEvents => handlers::agent_events(agents, params),
             RpcMethod::ScheduleCreate => handlers::schedule_create(schedules, params).await,
@@ -349,6 +353,7 @@ pub(crate) async fn run_daemon_with_cleanup(
     shutdown: watch::Sender<bool>,
     cleanup: impl Future<Output = io::Result<()>>,
 ) -> Result<(), DaemonError> {
+    let started_at = now_rfc3339();
     config.validate()?;
     ensure_private_dir(&paths.state_dir)?;
     let _lock = InstanceLock::acquire(&paths.state_dir)?;
@@ -386,10 +391,23 @@ pub(crate) async fn run_daemon_with_cleanup(
         config.clone(),
         adapters(&providers),
     ));
-    // No provider process survives a restart: agents left live are stopped
-    // before any connection is accepted.
-    if let Err(err) = agents.recover_on_startup() {
-        tracing::warn!(error = %err, "could not mark every interrupted agent stopped");
+    let startup_trash = agents.recover_purge_trash().unwrap_or_else(|err| {
+        tracing::warn!(
+            error_kind = err.kind(),
+            "could not recover interrupted agent purges"
+        );
+        Vec::new()
+    });
+    let trash_agents = Arc::clone(&agents);
+    let trash_task =
+        tokio::task::spawn_blocking(move || trash_agents.clean_purge_trash(startup_trash));
+    // Restore interrupted agents before accepting commands. Archive
+    // maintenance runs separately while the listener is accepting.
+    if let Err(err) = agents.recover_live_on_startup() {
+        tracing::warn!(
+            error_kind = err.code(),
+            "could not restore every agent record"
+        );
     }
     let schedules = match ScheduleManager::new(
         store,
@@ -403,12 +421,18 @@ pub(crate) async fn run_daemon_with_cleanup(
             return Err(err.into());
         }
     };
+    let maintenance = tokio::spawn(run_retention(
+        Arc::clone(&agents),
+        config.archived_retention_days,
+        started_at.clone(),
+        shutdown.subscribe(),
+    ));
     let schedule_loop = Arc::clone(&schedules).spawn_loop(shutdown.subscribe());
     tracing::info!(pid = std::process::id(), "daemon listening");
 
     let dispatcher = Arc::new(DaemonDispatcher {
         config,
-        started_at: now_rfc3339(),
+        started_at,
         shutdown: shutdown.clone(),
         workspaces,
         agents: Arc::clone(&agents),
@@ -417,8 +441,21 @@ pub(crate) async fn run_daemon_with_cleanup(
         providers,
     });
     accept_loop(listener, dispatcher, shutdown.subscribe()).await;
+    agents.begin_shutdown();
+    if trash_task.await.is_err() {
+        tracing::warn!(
+            error_kind = "task",
+            "agent trash cleanup stopped unexpectedly"
+        );
+    }
     if schedule_loop.await.is_err() {
         tracing::warn!(error_kind = "task", "scheduler stopped unexpectedly");
+    }
+    if maintenance.await.is_err() {
+        tracing::warn!(
+            error_kind = "task",
+            "archive retention stopped unexpectedly"
+        );
     }
     drop(schedules.exclude_runs().await);
     scripts.shutdown_all(STOP_GRACE).await;
@@ -433,6 +470,68 @@ pub(crate) async fn run_daemon_with_cleanup(
     }
     tracing::info!("daemon stopped");
     cleanup_result.map_err(DaemonError::from)
+}
+
+async fn run_retention(
+    agents: Arc<AgentManager>,
+    days: Option<u32>,
+    started_at: String,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut timer = interval(RETENTION_INTERVAL);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut first_start = Some(started_at);
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => return,
+            _ = timer.tick() => {}
+        }
+        let agents = Arc::clone(&agents);
+        let started_at = first_start.take();
+        let result = tokio::task::spawn_blocking(move || {
+            archive_maintenance_pass(&agents, days, started_at.as_deref(), SystemTime::now)
+        })
+        .await;
+        if *shutdown.borrow() {
+            return;
+        }
+        match result {
+            Ok(Ok(true)) if days.is_none() => return,
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!(error_kind = err.kind(), "archive maintenance failed"),
+            Err(_) => tracing::warn!(error_kind = "task", "archive maintenance failed"),
+        }
+    }
+}
+
+/// Return whether backfill completed. A clock-behind result retries both
+/// operations on the next tick, including when retention is disabled.
+fn archive_maintenance_pass(
+    agents: &AgentManager,
+    days: Option<u32>,
+    started_at: Option<&str>,
+    clock: impl FnOnce() -> SystemTime,
+) -> Result<bool, AgentError> {
+    let Some(now) = agents.archive_maintenance_time(started_at, clock)? else {
+        return Ok(false);
+    };
+    if let Some(days) = days {
+        let archived_before = rfc3339_before_at(now, Duration::from_secs(u64::from(days) * 86_400))
+            .ok_or_else(|| AgentError::InvalidState {
+                state: "clock_out_of_range".to_owned(),
+            })?;
+        let result = agents.purge(AgentPurgeParams {
+            archived_before: Some(archived_before),
+            ..AgentPurgeParams::default()
+        })?;
+        tracing::info!(
+            purged = result.purged_total,
+            skipped = result.skipped_total,
+            "archive retention finished"
+        );
+    }
+    Ok(true)
 }
 
 /// An adapter for every provider that was found.
@@ -747,6 +846,61 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_skips_entire_pass_when_clock_is_behind() {
+        use dgc_protocol::ids::{AgentId, WorkspaceId};
+
+        let dir = tempfile::tempdir().expect("root");
+        let paths = DaemonPaths::under(dir.path());
+        let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
+        let agents = AgentManager::new(
+            Arc::clone(&store),
+            paths,
+            DaemonConfig::default(),
+            HashMap::new(),
+        );
+        let write_agent = |created_at, archived_at: Option<&str>| {
+            let id = AgentId::generate();
+            let agent = serde_json::from_value(json!({
+                "id":id, "workspace_id":WorkspaceId::generate(), "title":"fixture",
+                "provider":"codex", "state":"archived", "created_at":created_at,
+                "archived_at":archived_at, "auto_approve":false, "labels":{},
+            }))
+            .expect("fixture");
+            store.put_agent(&agent).expect("record");
+            id
+        };
+        let old = write_agent("1980-01-01T00:00:00Z", Some("1980-01-02T00:00:00Z"));
+        let legacy = write_agent("2000-01-01T00:00:00Z", None);
+        let slow = std::time::UNIX_EPOCH + Duration::from_secs(631_152_000);
+        assert!(
+            !archive_maintenance_pass(&agents, Some(7), None, || slow).expect("check slow clock")
+        );
+        assert!(
+            agents.get(&old).is_ok(),
+            "retention must defer even for already dated records"
+        );
+        assert!(
+            agents
+                .get(&legacy)
+                .expect("legacy retained")
+                .archived_at
+                .is_none()
+        );
+
+        let corrected = std::time::UNIX_EPOCH + Duration::from_secs(946_771_200);
+        assert!(archive_maintenance_pass(&agents, Some(7), None, || corrected).expect("retry"));
+        assert!(matches!(agents.get(&old), Err(AgentError::NotFound(_))));
+        assert_eq!(
+            agents
+                .get(&legacy)
+                .expect("legacy retained")
+                .archived_at
+                .as_deref(),
+            Some("2000-01-02T00:00:00.000Z")
+        );
+    }
 
     #[test]
     fn notify_reports_false_when_the_queue_is_full() {

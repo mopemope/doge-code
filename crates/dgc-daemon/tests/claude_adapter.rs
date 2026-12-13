@@ -239,7 +239,10 @@ fn permission_mode_changed(mode: &str) -> ProviderEvent {
 
 fn usage_output_tokens(event: &ProviderEvent) -> u64 {
     match event {
-        ProviderEvent::TurnCompleted { usage: Some(usage) } => usage["output_tokens"]
+        ProviderEvent::TurnCompleted {
+            usage: Some(usage),
+            completed: true,
+        } => usage["output_tokens"]
             .as_u64()
             .expect("usage.output_tokens"),
         other => panic!("expected TurnCompleted with usage, got {other:?}"),
@@ -1176,14 +1179,20 @@ async fn claude_records_mode_from_second_turn_init() {
         if mode == Some("plan") {
             expected_first.push(permission_mode_changed("default"));
         }
-        expected_first.push(ProviderEvent::TurnCompleted { usage: None });
+        expected_first.push(ProviderEvent::TurnCompleted {
+            usage: None,
+            completed: true,
+        });
         assert_eq!(first, expected_first, "launch mode: {mode:?}");
         assert_eq!(
             second,
             [
                 session_started("session"),
                 permission_mode_changed("plan"),
-                ProviderEvent::TurnCompleted { usage: None },
+                ProviderEvent::TurnCompleted {
+                    usage: None,
+                    completed: true
+                },
             ],
             "launch mode: {mode:?}"
         );
@@ -1217,7 +1226,13 @@ async fn claude_invalid_model_reports_error_and_completes_turn() {
         message.contains("issue with the selected model"),
         "{message}"
     );
-    assert!(matches!(events[3], ProviderEvent::TurnCompleted { .. }));
+    assert!(matches!(
+        events[3],
+        ProviderEvent::TurnCompleted {
+            completed: false,
+            ..
+        }
+    ));
     shutdown_quietly(session).await;
 }
 
@@ -1794,7 +1809,10 @@ async fn claude_interrupt_content_order_when_first_turn_never_started() {
         [
             session_started("session"),
             text("next text"),
-            ProviderEvent::TurnCompleted { usage: None },
+            ProviderEvent::TurnCompleted {
+                usage: None,
+                completed: true
+            },
         ]
     );
 }
@@ -1822,7 +1840,10 @@ async fn claude_interrupt_content_order_when_empty_receipt_precedes_old_init() {
         [
             session_started("session"),
             text("next text"),
-            ProviderEvent::TurnCompleted { usage: None },
+            ProviderEvent::TurnCompleted {
+                usage: None,
+                completed: true
+            },
         ]
     );
 }
@@ -1849,7 +1870,10 @@ async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
             session_started("session"),
             session_started("session"),
             text("next text"),
-            ProviderEvent::TurnCompleted { usage: None },
+            ProviderEvent::TurnCompleted {
+                usage: None,
+                completed: true
+            },
         ]
     );
 }
@@ -1866,7 +1890,10 @@ async fn claude_interrupt_queued_prompt_after_grace_preserves_replacement() {
             session_started("session"),
             session_started("session"),
             text("next text"),
-            ProviderEvent::TurnCompleted { usage: None },
+            ProviderEvent::TurnCompleted {
+                usage: None,
+                completed: true
+            },
         ],
         "the old aborted result must not complete the replacement turn"
     );
@@ -1886,7 +1913,10 @@ async fn claude_interrupt_receipt_without_queue_does_not_skip_unstarted_prompt()
             session_started("session"),
             session_started("session"),
             text("next text"),
-            ProviderEvent::TurnCompleted { usage: None },
+            ProviderEvent::TurnCompleted {
+                usage: None,
+                completed: true
+            },
         ]
     );
 }

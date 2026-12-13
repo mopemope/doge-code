@@ -4,7 +4,7 @@
 //! Files hold `{"version":1,"data":{...}}`. Writes are atomic (temp file in the
 //! same directory, fsync, rename), created 0600, and never follow symlinks.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -16,7 +16,7 @@ use dgc_protocol::model::{Agent, Project, Schedule, Workspace};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::paths::ensure_private_dir;
+use crate::paths::{ensure_private_dir, open_owned_dir};
 use crate::script::trust::TrustHistory;
 
 /// Version written to, and the only one accepted from, entity files.
@@ -25,11 +25,14 @@ pub const STORE_VERSION: u32 = 1;
 const PROJECTS_DIR: &str = "projects";
 const WORKSPACES_DIR: &str = "workspaces";
 const AGENTS_DIR: &str = "agents";
+const PURGE_TRASH_PREFIX: &str = ".purging-";
 const SCHEDULES_DIR: &str = "schedules";
 const SCRIPT_TRUST_DIR: &str = "script-trust";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("cannot read agent record {} ({kind})", name.to_string_lossy())]
+    UnreadableAgent { name: OsString, kind: &'static str },
     #[error("store I/O error at {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error("refusing to write through symlink {}", path.display())]
@@ -47,6 +50,7 @@ impl StoreError {
     /// Short, content-free label for logs.
     pub(crate) fn kind(&self) -> &'static str {
         match self {
+            Self::UnreadableAgent { kind, .. } => kind,
             Self::Io { .. } => "io",
             Self::Symlink { .. } => "symlink",
             Self::Json { .. } => "json",
@@ -77,6 +81,10 @@ struct EnvelopeIn {
 #[derive(Debug, Clone)]
 pub struct Store {
     state_dir: PathBuf,
+    #[cfg(test)]
+    pub(crate) purge_syncs: std::sync::Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) fail_purge_sync_at: std::sync::Arc<AtomicU64>,
 }
 
 impl Store {
@@ -96,6 +104,10 @@ impl Store {
         }
         Ok(Self {
             state_dir: state_dir.to_owned(),
+            #[cfg(test)]
+            purge_syncs: Default::default(),
+            #[cfg(test)]
+            fail_purge_sync_at: Default::default(),
         })
     }
 
@@ -122,30 +134,17 @@ impl Store {
         read_entity(&self.file_path(sub, id))
     }
 
-    fn list<T: DeserializeOwned>(&self, sub: &str) -> Result<Vec<T>, StoreError> {
+    fn list<T: DeserializeOwned>(
+        &self,
+        sub: &str,
+        require_readable: bool,
+    ) -> Result<Vec<T>, StoreError> {
         let dir = self.state_dir.join(sub);
-        let mut files: Vec<OsString> = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(io_err(&dir))? {
-            let entry = entry.map_err(io_err(&dir))?;
-            let name = entry.file_name();
-            if Path::new(&name).extension().is_some_and(|e| e == "json") {
-                files.push(name);
-            }
-        }
-        // Ids embed a v7 uuid, so name order is creation order.
-        files.sort();
+        let files = entity_names(&dir, None)?;
         let mut out = Vec::with_capacity(files.len());
         for name in files {
-            // One bad file must not hide the others (daemon restore at startup).
-            // Log the entity file name and the error kind only, never contents.
-            match read_entity(&dir.join(&name)) {
-                Ok(Some(value)) => out.push(value),
-                Ok(None) => {}
-                Err(err) => tracing::warn!(
-                    file = %name.to_string_lossy(),
-                    error_kind = err.kind(),
-                    "skipping unreadable store entry"
-                ),
+            if let Some(value) = read_list_entry(&dir, &name, require_readable)? {
+                out.push(value);
             }
         }
         Ok(out)
@@ -167,7 +166,7 @@ impl Store {
         self.get(PROJECTS_DIR, id.as_str())
     }
     pub fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
-        self.list(PROJECTS_DIR)
+        self.list(PROJECTS_DIR, false)
     }
     /// Returns whether a file was removed.
     pub fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError> {
@@ -181,7 +180,7 @@ impl Store {
         self.get(WORKSPACES_DIR, id.as_str())
     }
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>, StoreError> {
-        self.list(WORKSPACES_DIR)
+        self.list(WORKSPACES_DIR, false)
     }
     /// Returns whether a file was removed.
     pub fn remove_workspace(&self, id: &WorkspaceId) -> Result<bool, StoreError> {
@@ -195,11 +194,167 @@ impl Store {
         self.get(AGENTS_DIR, id.as_str())
     }
     pub fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
-        self.list(AGENTS_DIR)
+        self.list(AGENTS_DIR, false)
     }
-    /// Returns whether a file was removed.
-    pub fn remove_agent(&self, id: &AgentId) -> Result<bool, StoreError> {
-        self.remove(AGENTS_DIR, id.as_str())
+
+    /// Read agent records lazily in ID order. The cursor also works when its
+    /// record has been deleted. The returned iterator owns only the names.
+    pub(crate) fn list_agents_after(
+        &self,
+        after: Option<&AgentId>,
+    ) -> Result<impl Iterator<Item = Agent> + use<>, StoreError> {
+        let dir = self.state_dir.join(AGENTS_DIR);
+        let cursor = after.map(|id| OsString::from(format!("{id}.json")));
+        let files = entity_names(&dir, cursor.as_deref())?;
+        Ok(files.into_iter().filter_map(move |name| {
+            let agent: Agent = read_list_entry(&dir, &name, false).ok().flatten()?;
+            // A mismatched filename cannot be used as a reliable cursor.
+            (Path::new(&name).file_stem() == Some(OsStr::new(agent.id.as_str()))).then_some(agent)
+        }))
+    }
+
+    pub(crate) fn list_agent_parent(&self, id: &AgentId) -> Option<AgentId> {
+        let dir = self.state_dir.join(AGENTS_DIR);
+        let name = format!("{id}.json");
+        let agent: Agent = read_list_entry(&dir, OsStr::new(&name), false)
+            .ok()
+            .flatten()?;
+        agent.parent_id
+    }
+
+    pub(crate) fn list_agents_for_purge(&self) -> Result<Vec<Agent>, StoreError> {
+        self.list(AGENTS_DIR, true)
+    }
+    fn owned_agents_dir(&self) -> Result<PathBuf, StoreError> {
+        let agents = self.state_dir.join(AGENTS_DIR);
+        open_owned_dir(&self.state_dir).map_err(io_err(&self.state_dir))?;
+        open_owned_dir(&agents).map_err(io_err(&agents))?;
+        Ok(agents)
+    }
+
+    /// Detach the agent's state directory to a trash path. The caller has
+    /// excluded writers and syncs the agents directory before any record is
+    /// unlinked.
+    pub(crate) fn detach_agent_state(&self, id: &AgentId) -> Result<Option<PathBuf>, StoreError> {
+        let agents = self.owned_agents_dir()?;
+        let dir = agents.join(id.as_str());
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {
+                let trash = agents.join(format!(
+                    "{PURGE_TRASH_PREFIX}{id}-{}",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                fs::rename(&dir, &trash).map_err(io_err(&dir))?;
+                Ok(Some(trash))
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::remove_file(&dir).map_err(io_err(&dir))?;
+                Ok(None)
+            }
+            Ok(_) => Err(io_err(&dir)(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "agent state is not a directory",
+            ))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_err(&dir)(err)),
+        }
+    }
+
+    /// Unlink the record after the detachment is durable. If the unlink fails,
+    /// move the state directory back while the caller still holds the log lock.
+    pub(crate) fn unlink_purged_agent(
+        &self,
+        id: &AgentId,
+        trash: Option<&Path>,
+    ) -> Result<(), StoreError> {
+        if let Err(err) = self.remove_purged_record(id) {
+            if let Some(trash) = trash
+                && let Err(restore) = Self::restore_purge_trash(trash, id)
+            {
+                tracing::warn!(agent_id = %id, error_kind = restore.kind(), "could not restore staged agent state");
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn purge_trash(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let dir = self.owned_agents_dir()?;
+        let mut trash = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(io_err(&dir))? {
+            let entry = entry.map_err(io_err(&dir))?;
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(PURGE_TRASH_PREFIX.as_bytes())
+            {
+                trash.push(entry.path());
+            }
+        }
+        Ok(trash)
+    }
+
+    /// A staged directory whose original location is still absent might have
+    /// been left by a crash before the record was unlinked.
+    pub(crate) fn staged_agent(trash: &Path) -> Result<Option<AgentId>, StoreError> {
+        let Some((id, nonce)) = trash
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(PURGE_TRASH_PREFIX))
+            .and_then(|name| name.split_once('-'))
+        else {
+            return Ok(None);
+        };
+        let Ok(id) = id.parse::<AgentId>() else {
+            return Ok(None);
+        };
+        if nonce.len() != 32
+            || uuid::Uuid::parse_str(nonce).is_err()
+            || !fs::symlink_metadata(trash).map_err(io_err(trash))?.is_dir()
+        {
+            return Ok(None);
+        }
+        let original = trash.with_file_name(id.as_str());
+        match fs::symlink_metadata(&original) {
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(id)),
+            Err(err) => Err(io_err(&original)(err)),
+        }
+    }
+
+    pub(crate) fn remove_purged_record(&self, id: &AgentId) -> Result<(), StoreError> {
+        self.remove(AGENTS_DIR, id.as_str()).map(drop)
+    }
+
+    pub(crate) fn sync_agents_dir(&self) -> Result<(), StoreError> {
+        let dir = self.state_dir.join(AGENTS_DIR);
+        #[cfg(test)]
+        if self.purge_syncs.fetch_add(1, Ordering::Relaxed) + 1
+            == self.fail_purge_sync_at.load(Ordering::Relaxed)
+        {
+            return Err(io_err(&dir)(io::Error::other(
+                "injected purge sync failure",
+            )));
+        }
+        sync_dir(&dir)
+    }
+
+    pub(crate) fn restore_purge_trash(trash: &Path, id: &AgentId) -> Result<(), StoreError> {
+        fs::rename(trash, trash.with_file_name(id.as_str())).map_err(io_err(trash))
+    }
+
+    pub(crate) fn delete_purge_trash(&self, trash: &Path) -> Result<(), StoreError> {
+        self.owned_agents_dir()?;
+        let removed = match fs::symlink_metadata(trash) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(trash),
+            Ok(_) => fs::remove_file(trash),
+            Err(err) => Err(err),
+        };
+        match removed {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(io_err(trash)(err)),
+        }
     }
 
     pub fn put_schedule(&self, schedule: &Schedule) -> Result<(), StoreError> {
@@ -209,7 +364,7 @@ impl Store {
         self.get(SCHEDULES_DIR, id.as_str())
     }
     pub fn list_schedules(&self) -> Result<Vec<Schedule>, StoreError> {
-        self.list(SCHEDULES_DIR)
+        self.list(SCHEDULES_DIR, false)
     }
     pub fn remove_schedule(&self, id: &ScheduleId) -> Result<bool, StoreError> {
         self.remove(SCHEDULES_DIR, id.as_str())
@@ -228,6 +383,47 @@ impl Store {
         let dir = self.state_dir.join(SCRIPT_TRUST_DIR);
         ensure_private_dir(&dir).map_err(io_err(&dir))?;
         self.put(SCRIPT_TRUST_DIR, id.as_str(), trust)
+    }
+}
+
+fn entity_names(dir: &Path, after: Option<&OsStr>) -> Result<Vec<OsString>, StoreError> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_err(dir))? {
+        let name = entry.map_err(io_err(dir))?.file_name();
+        if after.is_none_or(|cursor| name.as_os_str() > cursor)
+            && !name
+                .as_encoded_bytes()
+                .starts_with(PURGE_TRASH_PREFIX.as_bytes())
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "json")
+        {
+            files.push(name);
+        }
+    }
+    // IDs embed time-ordered UUIDs.
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn read_list_entry<T: DeserializeOwned>(
+    dir: &Path,
+    name: &OsStr,
+    require_readable: bool,
+) -> Result<Option<T>, StoreError> {
+    match read_entity(&dir.join(name)) {
+        Ok(value) => Ok(value),
+        Err(err) if require_readable => Err(StoreError::UnreadableAgent {
+            name: name.to_owned(),
+            kind: err.kind(),
+        }),
+        Err(err) => {
+            tracing::warn!(
+                file = %name.to_string_lossy(), error_kind = err.kind(),
+                "skipping unreadable store entry"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -331,9 +527,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     result?;
 
     // Persist the rename itself.
-    File::open(parent)
+    sync_dir(parent)
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    open_owned_dir(path)
         .and_then(|dir| dir.sync_all())
-        .map_err(io_err(parent))
+        .map_err(io_err(path))
 }
 
 fn write_and_rename(

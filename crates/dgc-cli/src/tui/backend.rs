@@ -26,18 +26,18 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use dgc_client::{Client, ClientError};
+use dgc_client::{Client, ClientError, list_agents};
 use dgc_daemon::paths::DaemonPaths;
 use dgc_protocol::event::AgentEvent;
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
-    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_HANDOFF, AGENT_INTERRUPT, AGENT_LIST,
-    AGENT_RESUME, AGENT_SEND, AgentEventsParams, AgentListParams, HANDOFF_CHANGED,
-    MAX_EVENTS_LIMIT, NOTIFY_EVENT, NOTIFY_LAGGED, PERMISSION_LIST, PERMISSION_RESPOND,
-    PROJECT_LIST, PermissionListParams, SubscribeParams, WORKSPACE_ARCHIVE, WORKSPACE_CREATE,
-    WORKSPACE_LIST, WorkspaceListParams,
+    AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_HANDOFF, AGENT_INTERRUPT, AGENT_RESUME,
+    AGENT_SEND, AgentEventsParams, AgentListParams, HANDOFF_CHANGED, MAX_EVENTS_LIMIT,
+    NOTIFY_EVENT, NOTIFY_LAGGED, PERMISSION_LIST, PERMISSION_RESPOND, PROJECT_LIST,
+    PermissionListParams, SubscribeParams, WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WORKSPACE_LIST,
+    WorkspaceListParams,
 };
-use dgc_protocol::model::{Agent, PendingPermission, Project, Workspace};
+use dgc_protocol::model::{PendingPermission, Project, Workspace};
 use dgc_protocol::rpc::{INVALID_STATE, Notification};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -555,10 +555,9 @@ impl Backend {
                 client.call(WORKSPACE_LIST, &WorkspaceListParams::default()),
             )
             .await?;
-        let list = AgentListParams {
-            include_archived: false,
-        };
-        let mut agents: Value = self.bounded(limit, client.call(AGENT_LIST, &list)).await?;
+        let agents = self
+            .bounded(limit, list_agents(client, AgentListParams::default()))
+            .await?;
         let mut permissions: Value = self
             .bounded(
                 limit,
@@ -567,7 +566,6 @@ impl Backend {
             .await?;
         let projects: Vec<Project> = serde_json::from_value(projects["projects"].take())?;
         let workspaces: Vec<Workspace> = serde_json::from_value(workspaces["workspaces"].take())?;
-        let agents: Vec<Agent> = serde_json::from_value(agents["agents"].take())?;
         let permissions: Vec<PendingPermission> =
             serde_json::from_value(permissions["permissions"].take())?;
         Ok(AppEvent::Snapshot {

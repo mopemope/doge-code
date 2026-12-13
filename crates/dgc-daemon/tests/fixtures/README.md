@@ -290,7 +290,7 @@ initialize → user を送る。`system/init` と `result` の `session_id` は*
 - `assistant`（合成）: `message.model:"<synthetic>"`, `message.content:[{"type":"text","text":"There's an issue with the selected model (no-such-model-dgc). ..."}]`,
   トップレベルに `"error":"model_not_found"`, `"is_api_error_message":true`, `"api_error_status":404`, `"api_error_type":"not_found_error"`。
 - `result`: **`subtype:"success"` かつ `is_error:true`**、`terminal_reason:"api_error"`, `api_error_status:404`,
-  `api_error_type:"not_found_error"`, `result:<上のエラー文>`。→ 成否は `subtype` ではなく `is_error` で判定すること。
+  `api_error_type:"not_found_error"`, `result:<上のエラー文>`。→ `subtype:"success"` でも、`is_error:true` は失敗として扱う。
 - stderr: `[claude-code:unrecognized_model] {"model":"no-such-model-dgc","query_source":"sdk"}`（1 行）。
 - stdin を閉じた後の終了コード 1。
 - 未ログイン時のエラーは記録していない（ユーザーのログアウトは行わない方針）。

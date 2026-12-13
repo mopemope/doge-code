@@ -26,6 +26,8 @@ pub enum ConfigError {
     InvalidProfile { name: String, reason: String },
     #[error("max_agent_depth must be in 1..=8, got {0}")]
     InvalidAgentDepth(u32),
+    #[error("archived_retention_days must be in 1..=3650, got {0}")]
+    InvalidArchivedRetentionDays(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -76,6 +78,8 @@ pub struct DaemonConfig {
     pub events_max_bytes: u64,
     /// Maximum nesting depth of a child agent.
     pub max_agent_depth: u32,
+    /// Automatically purge archived records older than this many days.
+    pub archived_retention_days: Option<u32>,
     /// Named launch settings, ordered by name.
     #[serde(deserialize_with = "deserialize_profiles")]
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -88,6 +92,7 @@ impl Default for DaemonConfig {
             codex_path: None,
             events_max_bytes: DEFAULT_EVENTS_MAX_BYTES,
             max_agent_depth: 3,
+            archived_retention_days: None,
             profiles: BTreeMap::new(),
         }
     }
@@ -118,6 +123,11 @@ impl DaemonConfig {
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         if !(1..=dgc_protocol::MAX_AGENT_DEPTH).contains(&self.max_agent_depth) {
             return Err(ConfigError::InvalidAgentDepth(self.max_agent_depth));
+        }
+        if let Some(days) = self.archived_retention_days
+            && !(1..=3650).contains(&days)
+        {
+            return Err(ConfigError::InvalidArchivedRetentionDays(days));
         }
         for (name, profile) in &self.profiles {
             if !(1..=32).contains(&name.len())
