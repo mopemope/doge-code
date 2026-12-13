@@ -756,18 +756,10 @@ mod cgroups {
             eprintln!("skipping cgroup operations: {reason}");
             return None;
         }
-        let journal = generation(env);
-        let header: Value =
-            serde_json::from_str(journal.lines().next().expect("header")).expect("header JSON");
-        let path = PathBuf::from(header["cgroup"].as_str().expect("generation cgroup"));
-        assert_eq!(path.parent(), cgroup_of("self").as_deref());
-        assert!(
-            path.file_name()
-                .expect("cgroup name")
-                .as_encoded_bytes()
-                .starts_with(b"dgc-")
-        );
-        Some(KnownCgroup(path))
+        let pid = u32::try_from(env.lock_pid().expect("daemon lock PID")).expect("positive PID");
+        let group = KnownCgroup::from_daemon(env, pid).expect("recorded generation cgroup");
+        assert_eq!(group.0.parent(), cgroup_of(pid).as_deref());
+        Some(group)
     }
 
     pub(super) struct KnownCgroup(PathBuf);
@@ -780,9 +772,17 @@ mod cgroups {
                 return None;
             }
             let path = PathBuf::from(header["cgroup"].as_str()?);
-            let parent = cgroup_of("self")?;
-            (path.parent() == Some(parent.as_path())
-                && path.file_name()?.as_encoded_bytes().starts_with(b"dgc-"))
+            let generation = header["generation"].as_str()?.as_bytes();
+            let name = path.file_name()?.as_encoded_bytes().strip_prefix(b"dgc-")?;
+            let relative = path.strip_prefix("/sys/fs/cgroup").ok()?;
+            (name == generation
+                && name.len() == 32
+                && name
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+                && relative
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_))))
             .then_some(Self(path))
         }
     }
@@ -812,6 +812,68 @@ mod cgroups {
     #[test]
     fn cgroup_successor_escapes_before_cleanup() {
         assert_setsid_cleanup(true);
+    }
+
+    fn place_daemon_in(command: &mut Command, group: &KnownCgroup) {
+        let procs = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(group.0.join("cgroup.procs"))
+            .expect("open the test's cgroup");
+        // SAFETY: the child performs one async-signal-safe write using the owned descriptor.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::write(procs.as_raw_fd(), c"0".as_ptr().cast(), 1) != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn cgroup_foreign_parent_contains_daemon_and_children() {
+        let Some(parent) = cgroup_of("self") else {
+            eprintln!("skipping foreign cgroup test: cgroup v2 unavailable");
+            return;
+        };
+        let id = fs::read_to_string("/proc/sys/kernel/random/uuid").expect("random UUID");
+        let path = parent.join(format!("dgc-{}", id.trim().replace('-', "")));
+        if let Err(error) = fs::create_dir(&path) {
+            eprintln!("skipping foreign cgroup test: {error}");
+            return;
+        }
+        let outer = KnownCgroup(path);
+        let env = TestEnv::new();
+        let project = env.dir.path().join("project");
+        fs::create_dir(&project).expect("project directory");
+        write_provider(&env, "", &common::scenario("claude_turn"));
+        let mut launch = command(&env, &["daemon", "run"]);
+        place_daemon_in(&mut launch, &outer);
+        let mut daemon = spawn_foreground(&env, launch);
+        wait_for_daemon(&env, &mut daemon);
+        assert_eq!(
+            cgroup_of(daemon.0.id()),
+            Some(outer.0.clone()),
+            "daemon left its foreign parent"
+        );
+        let Some(inner) = try_cgroup(&env) else {
+            return;
+        };
+        assert_eq!(inner.0.parent(), Some(outer.0.as_path()));
+        let workspace = workspace(&env, &project);
+        start_script(
+            &env,
+            &project,
+            &workspace,
+            "printf '%s\\n' \"$$\" > child.pid; exec /bin/sleep 60",
+        );
+        let child = ObservedProcess::from_file(&project.join("child.pid"));
+        assert_eq!(cgroup_of(child.pid), Some(inner.0.clone()));
+        fs::write(outer.0.join("cgroup.kill"), b"1").expect("stop the owned fixture cgroup");
+        until("foreign group did not stop its nested daemon", || {
+            daemon.0.try_wait().expect("poll daemon").is_some() && !child.alive()
+        });
     }
 
     fn assert_setsid_cleanup(nested_start: bool) {
@@ -845,21 +907,7 @@ mod cgroups {
         assert!(child.alive(), "test requires a survivor");
         let mut launch = command(&env, &["daemon", "run"]);
         if nested_start {
-            let procs = fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(cgroup.0.join("cgroup.procs"))
-                .expect("open the test's own prior cgroup");
-            // SAFETY: the descriptor is owned by this closure. The child
-            // only calls write to enter the test's cgroup before exec.
-            unsafe {
-                launch.pre_exec(move || {
-                    if libc::write(procs.as_raw_fd(), c"0".as_ptr().cast(), 1) != 1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            place_daemon_in(&mut launch, &cgroup);
         }
         let mut restarted = spawn_foreground(&env, launch);
         wait_for_daemon(&env, &mut restarted);
@@ -973,7 +1021,7 @@ mod cgroups {
     #[test]
     fn cgroup_path_validation_rejects_foreign_paths() {
         let env = TestEnv::new();
-        let outside = env.dir.path().join("dgc-outside");
+        let outside = env.dir.path().join("dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         fs::create_dir(&outside).expect("outside directory");
         let kill = outside.join("cgroup.kill");
         let procs = outside.join("cgroup.procs");

@@ -83,7 +83,6 @@ fn setup_reason(error: io::Error) -> ContainmentReason {
 pub(crate) struct Containment {
     pub(crate) current: Option<Cgroup>,
     previous: BTreeSet<PathBuf>,
-    protected: Vec<Cgroup>,
     reason: Option<ContainmentReason>,
 }
 
@@ -92,7 +91,6 @@ impl Containment {
         let mut containment = Self {
             current: None,
             previous: recovery.remaining,
-            protected: recovery.protected,
             reason: None,
         };
         match current {
@@ -122,25 +120,27 @@ impl Containment {
         }
     }
 
-    pub(crate) fn migration_file(&mut self) -> Option<File> {
+    pub(crate) fn migration_file(&mut self) -> io::Result<Option<File>> {
         if self.reason.is_some() {
-            return None;
+            return Ok(None);
         }
-        let current = self.current.as_ref()?;
+        let Some(current) = &self.current else {
+            return Ok(None);
+        };
         match open_at(&current.dir, c"cgroup.procs", libc::O_WRONLY) {
-            Ok(procs) => Some(procs),
+            Ok(procs) => Ok(Some(procs)),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                Err(error)
+            }
             Err(_) => {
                 self.fall_back(ContainmentReason::MoveFailed);
-                None
+                Ok(None)
             }
         }
     }
 
     pub(crate) fn supervised(&self, path: &Path) -> bool {
-        self.current
-            .iter()
-            .chain(&self.protected)
-            .any(|group| group.contains(path))
+        self.current.iter().any(|group| group.contains(path))
             || self
                 .previous
                 .iter()
@@ -148,7 +148,7 @@ impl Containment {
     }
 
     pub(crate) fn tracks_cgroups(&self) -> bool {
-        self.current.is_some() || !self.previous.is_empty() || !self.protected.is_empty()
+        self.current.is_some() || !self.previous.is_empty()
     }
 
     pub(crate) fn remove_empty_previous(&mut self, deadline: Instant) -> bool {
@@ -170,45 +170,41 @@ pub(crate) struct Cgroup {
 #[derive(Default)]
 pub(crate) struct Recovery {
     pub(crate) remaining: BTreeSet<PathBuf>,
-    protected: Vec<Cgroup>,
     pub(crate) nested: bool,
 }
 
 pub(crate) fn recover(recorded: &[PathBuf], live_owner: bool, deadline: Instant) -> Recovery {
     let pid = std::process::id() as libc::pid_t;
-    let mut own = process_membership(pid).ok();
-    let mut groups = BTreeMap::new();
-    if let Some(own) = &own {
-        for ancestor in own.ancestors().filter(|path| named_group(path)) {
-            let path = Path::new(ROOT).join(ancestor);
-            if let Ok(group) = Cgroup::open(&path) {
-                groups.insert(ancestor.to_owned(), group);
-            }
-        }
-    }
-    let nested = escape_to_parent(groups.keys().map(PathBuf::as_path), |target| {
-        let dir = open_directory(target)?;
-        open_at(&dir, c"cgroup.procs", libc::O_WRONLY)?.write_all(pid.to_string().as_bytes())?;
-        own = process_membership(pid).ok();
-        if own.as_deref() != Some(target) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(())
-    })
-    .is_err();
+    recover_from(
+        recorded,
+        live_owner,
+        deadline,
+        process_membership(pid).ok(),
+        Cgroup::open,
+        |target| {
+            let dir = open_directory(target)?;
+            open_at(&dir, c"cgroup.procs", libc::O_WRONLY)?
+                .write_all(pid.to_string().as_bytes())?;
+            process_membership(pid)
+        },
+    )
+}
+
+fn recover_from(
+    recorded: &[PathBuf],
+    live_owner: bool,
+    deadline: Instant,
+    mut own: Option<PathBuf>,
+    open: impl Fn(&Path) -> io::Result<Cgroup>,
+    migrate: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> Recovery {
     if live_owner {
-        return Recovery {
-            protected: groups.into_values().collect(),
-            nested,
-            ..Recovery::default()
-        };
+        return Recovery::default();
     }
-    let mut recovery = Recovery {
-        nested,
-        ..Recovery::default()
-    };
+    let mut groups = BTreeMap::new();
+    let mut recovery = Recovery::default();
     for path in recorded {
-        match Cgroup::open(path) {
+        match open(path) {
             Ok(group) => {
                 if let Some(relative) = relative_group_path(path) {
                     groups.entry(relative.to_owned()).or_insert(group);
@@ -229,17 +225,31 @@ pub(crate) fn recover(recorded: &[PathBuf], live_owner: bool, deadline: Instant)
             }
         }
     }
-    let recorded: BTreeSet<_> = recorded
-        .iter()
-        .filter_map(|path| relative_group_path(path))
-        .collect();
+    if let Some(start) = own.clone() {
+        let unavailable = recovery
+            .remaining
+            .iter()
+            .any(|path| relative_group_path(path).is_some_and(|path| is_member(path, &start)));
+        recovery.nested = unavailable
+            || escape_to_parent(
+                &start,
+                groups
+                    .keys()
+                    .map(PathBuf::as_path)
+                    .filter(|path| is_member(path, &start)),
+                |target| {
+                    let actual = migrate(target)?;
+                    let reached_target = actual == target;
+                    own = Some(actual);
+                    if !reached_target {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    Ok(())
+                },
+            )
+            .is_err();
+    }
     for (path, group) in groups {
-        if !recorded.contains(path.as_path()) {
-            // A different state root can be started by a supervised
-            // process. Its enclosing cgroup belongs to that original daemon.
-            recovery.protected.push(group);
-            continue;
-        }
         // Never signal an enclosing cgroup, even if migration was denied.
         if own.as_ref().is_none_or(|own| is_member(&path, own)) {
             recovery.remaining.insert(group.path);
@@ -252,23 +262,40 @@ pub(crate) fn recover(recorded: &[PathBuf], live_owner: bool, deadline: Instant)
 }
 
 fn escape_to_parent<'a>(
+    own: &Path,
     enclosing: impl Iterator<Item = &'a Path>,
     migrate: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), ContainmentReason> {
-    let Some(outer) = enclosing.min_by_key(|path| path.components().count()) else {
+    let enclosing: BTreeSet<_> = enclosing.collect();
+    let Some(outer) = enclosing
+        .iter()
+        .min_by_key(|path| path.components().count())
+    else {
         return Ok(());
     };
-    let target = outer
+    let target = outer.parent().ok_or(ContainmentReason::Nested)?;
+    // The destination can be foreign, but the move must stop inside it.
+    if own
         .ancestors()
-        .skip(1)
-        .find(|path| !named_group(path))
-        .ok_or(ContainmentReason::Nested)?;
+        .take_while(|path| *path != target)
+        .any(|path| named_group(path) && !enclosing.contains(path))
+    {
+        return Err(ContainmentReason::Nested);
+    }
     migrate(target).map_err(|_| ContainmentReason::Nested)
 }
 
 fn named_group(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"dgc-"))
+    path.file_name().is_some_and(|name| {
+        name.as_encoded_bytes()
+            .strip_prefix(b"dgc-")
+            .is_some_and(|id| {
+                id.len() == 32
+                    && id
+                        .iter()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+            })
+    })
 }
 
 fn process_membership(pid: libc::pid_t) -> io::Result<PathBuf> {
@@ -333,32 +360,30 @@ impl Cgroup {
                 .get(&pid)
                 .map(|&identity| self.may_signal(identity))
         };
-        let (allowed, skipped) = match_processes(pids, eligible);
-        if frozen.is_some() && skipped == 0 {
-            open_at(&self.dir, c"cgroup.kill", libc::O_WRONLY)?.write_all(b"1")?;
-            drop(frozen);
-        } else {
-            drop(frozen);
-            if skipped != 0 {
-                tracing::warn!(
-                    count = skipped,
-                    "preserved processes with different or unverified credentials"
-                );
-            }
-            let allowed: Vec<_> = allowed.into_iter().map(|pid| identities[&pid]).collect();
-            let now = Instant::now();
-            let term = (deadline - deadline.saturating_duration_since(now).min(POLL * 3))
-                .min(now + TERM_WAIT);
-            self.signal_members(&allowed, libc::SIGTERM, term);
-            while Instant::now() < term && allowed.iter().any(|&identity| self.may_signal(identity))
-            {
-                sleep_until(term);
-            }
-            self.signal_members(&allowed, libc::SIGKILL, deadline);
-            if skipped != 0 {
-                return Err(io::ErrorKind::ResourceBusy.into());
-            }
-        }
+        stop_members_with(
+            frozen,
+            pids,
+            eligible,
+            || open_at(&self.dir, c"cgroup.kill", libc::O_WRONLY)?.write_all(b"1"),
+            |allowed, frozen| {
+                let allowed: Vec<_> = allowed.into_iter().map(|pid| identities[&pid]).collect();
+                if frozen {
+                    // The confirmed freeze covers the final identity check and signal.
+                    self.signal_members(&allowed, libc::SIGKILL, deadline);
+                    return;
+                }
+                let now = Instant::now();
+                let term = (deadline - deadline.saturating_duration_since(now).min(POLL * 3))
+                    .min(now + TERM_WAIT);
+                self.signal_members(&allowed, libc::SIGTERM, term);
+                while Instant::now() < term
+                    && allowed.iter().any(|&identity| self.may_signal(identity))
+                {
+                    sleep_until(term);
+                }
+                self.signal_members(&allowed, libc::SIGKILL, deadline);
+            },
+        )?;
 
         while self.populated()? {
             if Instant::now() >= deadline {
@@ -391,12 +416,7 @@ impl Cgroup {
         let deadline = deadline.min(Instant::now() + FREEZE_WAIT);
         let thaw = Thaw(open_at(&self.dir, c"cgroup.freeze", libc::O_WRONLY)?);
         open_at(&self.dir, c"cgroup.freeze", libc::O_WRONLY)?.write_all(b"1")?;
-        while !self.event("frozen ")? {
-            if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            sleep_until(deadline);
-        }
+        wait_for_freeze(deadline, || self.event("frozen "), sleep_until)?;
         Ok(thaw)
     }
 
@@ -450,6 +470,44 @@ impl Drop for Thaw {
 
 fn sleep_until(deadline: Instant) {
     std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+}
+
+fn wait_for_freeze(
+    deadline: Instant,
+    mut observed: impl FnMut() -> io::Result<bool>,
+    mut wait: impl FnMut(Instant),
+) -> io::Result<()> {
+    while !observed()? {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        wait(deadline);
+    }
+    Ok(())
+}
+
+fn stop_members_with(
+    frozen: Option<impl Sized>,
+    pids: impl IntoIterator<Item = libc::pid_t>,
+    check: impl Fn(libc::pid_t) -> Option<bool>,
+    kill_cgroup: impl FnOnce() -> io::Result<()>,
+    signal: impl FnOnce(Vec<libc::pid_t>, bool),
+) -> io::Result<()> {
+    let (allowed, skipped) = match_processes(pids, check);
+    if frozen.is_some() && skipped == 0 {
+        return kill_cgroup();
+    }
+    if frozen.is_some() || skipped == 0 {
+        signal(allowed, frozen.is_some());
+    }
+    if skipped != 0 {
+        tracing::warn!(
+            count = skipped,
+            "preserved processes with different or unverified credentials"
+        );
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
+    Ok(())
 }
 
 fn match_processes(
@@ -619,11 +677,69 @@ mod tests {
     use tracing::{Event, Level, Metadata, Subscriber, span};
 
     #[test]
+    fn foreign_enclosing_cgroup_is_not_opened_or_supervised() {
+        let foreign = PathBuf::from("delegation/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let recovery = recover_from(
+            &[],
+            false,
+            Instant::now() + RECOVERY_WAIT,
+            Some(foreign.clone()),
+            |_| panic!("opened an unrecorded cgroup"),
+            |_| panic!("attempted to migrate out of an unrecorded cgroup"),
+        );
+        assert!(!recovery.nested);
+        assert!(recovery.remaining.is_empty());
+        let containment = Containment::new(Err(ContainmentReason::Unsupported), recovery);
+        assert!(!containment.supervised(&foreign.join("peer")));
+        assert!(!containment.tracks_cgroups());
+    }
+
+    #[test]
+    fn generation_cgroup_name_requires_exact_lowercase_hex() {
+        assert!(named_group(Path::new(
+            "dgc-0123456789abcdef0123456789abcdef"
+        )));
+        for name in [
+            "dgc-reviewtest-123.scope",
+            "dgc-0123456789abcdef0123456789abcde",
+            "dgc-0123456789abcdef0123456789abcdef0",
+            "dgc-0123456789abcdef0123456789ABCDEf",
+        ] {
+            assert!(!named_group(Path::new(name)), "accepted {name}");
+        }
+    }
+
+    #[test]
+    fn recorded_group_cannot_escape_across_foreign_group() {
+        let outer = Path::new("scope/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let own = outer.join("dgc-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(
+            escape_to_parent(&own, [outer].into_iter(), |_| panic!(
+                "crossed a foreign cgroup"
+            )),
+            Err(ContainmentReason::Nested),
+        );
+    }
+
+    #[test]
+    fn recorded_child_escapes_to_foreign_parent() {
+        let parent = Path::new("scope/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let own = parent.join("dgc-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        escape_to_parent(&own, [&own as &Path].into_iter(), |target| {
+            assert_eq!(target, parent);
+            Ok(())
+        })
+        .expect("escape to the immediate foreign parent");
+    }
+
+    #[test]
     fn enclosing_cgroups_escape_to_outer_parent() {
-        let outer = Path::new("delegation/dgc-old");
-        let inner = Path::new("delegation/dgc-old/sub/dgc-new");
+        let outer = Path::new("delegation/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let inner = Path::new(
+            "delegation/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sub/dgc-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        );
         let mut target = None;
-        escape_to_parent([inner, outer].into_iter(), |path| {
+        escape_to_parent(inner, [inner, outer].into_iter(), |path| {
             target = Some(path.to_owned());
             Ok(())
         })
@@ -633,22 +749,23 @@ mod tests {
 
     #[test]
     fn enclosing_cgroup_with_denied_escape_stays_supervised() {
-        let group = Path::new("delegation/dgc-old");
-        let result = escape_to_parent([group].into_iter(), |_| {
+        let group = Path::new("delegation/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let result = escape_to_parent(group, [group].into_iter(), |_| {
             Err(io::ErrorKind::PermissionDenied.into())
         });
         assert_eq!(result, Err(ContainmentReason::Nested));
         let containment = Containment {
             current: None,
             previous: BTreeSet::from([Path::new(ROOT).join(group)]),
-            protected: Vec::new(),
             reason: result.err(),
         };
         assert_eq!(
             containment.status_snapshot().reason,
             Some(ContainmentReason::Nested)
         );
-        assert!(containment.supervised(Path::new("delegation/dgc-old/worker")));
+        assert!(containment.supervised(Path::new(
+            "delegation/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/worker"
+        )));
         assert!(!containment.supervised(Path::new("delegation/other")));
     }
 
@@ -665,6 +782,65 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_stop_mixed_members_keeps_the_freeze_until_signal() {
+        use std::cell::Cell;
+        struct ThawTest<'a>(&'a Cell<bool>);
+        impl Drop for ThawTest<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        let frozen = Cell::new(true);
+        let result = stop_members_with(
+            Some(ThawTest(&frozen)),
+            [10, 11],
+            |pid| Some(pid == 10),
+            || panic!("bulk kill with an unverified member"),
+            |pids, confirmed_frozen| {
+                assert_eq!(pids, [10]);
+                assert!(confirmed_frozen && frozen.get(), "group was already thawed");
+            },
+        );
+        assert_eq!(
+            result.expect_err("member remains").kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        assert!(!frozen.get(), "freeze guard not released");
+    }
+
+    #[test]
+    fn cgroup_stop_waits_for_the_kernel_freeze_confirmation() {
+        use std::cell::Cell;
+        let waits = Cell::new(0);
+        wait_for_freeze(
+            Instant::now() + Duration::from_secs(1),
+            || Ok(waits.get() >= 2),
+            |_| waits.set(waits.get() + 1),
+        )
+        .expect("kernel confirmed freeze");
+        assert_eq!(waits.get(), 2);
+        let pending = wait_for_freeze(Instant::now(), || Ok(false), |_| panic!("wait past budget"));
+        assert_eq!(
+            pending.expect_err("confirmation missing").kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn cgroup_thaw_guard_clears_freeze_request() {
+        let dir = tempfile::tempdir().expect("control file fixture");
+        let fixture = dir.path().join("cgroup.freeze");
+        fs::write(&fixture, b"1").expect("freeze fixture");
+        let writer = OpenOptions::new()
+            .write(true)
+            .open(&fixture)
+            .expect("thaw descriptor");
+        drop(Thaw(writer));
+        assert_eq!(fs::read(&fixture).expect("thaw fixture"), b"0");
+    }
+
+    #[test]
     fn cgroup_uid_requires_real_and_effective_match() {
         assert!(uids_match("Name:\tfixture\nUid:\t1000\t1000\t0\t0\n", 1000));
         assert!(!uids_match("Uid:\t1000\t0\t0\t0\n", 1000));
@@ -675,11 +851,20 @@ mod tests {
     #[test]
     fn cgroup_path_validation_rejects_foreign_paths() {
         for (path, owner) in [
-            ("/tmp/dgc-ours", 1000),
-            ("/sys/fs/cgroup/test/../dgc-ours", 1000),
+            ("/tmp/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1000),
+            (
+                "/sys/fs/cgroup/test/../dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                1000,
+            ),
             ("/sys/fs/cgroup/test/unrelated", 1000),
-            ("/sys/fs/cgroup/test/dgc-ours", 1001),
-            ("/sys/fs/cgroup-other/test/dgc-ours", 1000),
+            (
+                "/sys/fs/cgroup/test/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                1001,
+            ),
+            (
+                "/sys/fs/cgroup-other/test/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                1000,
+            ),
         ] {
             assert!(
                 !valid_path(Path::new(path), owner, 1000),
@@ -687,7 +872,7 @@ mod tests {
             );
         }
         assert!(valid_path(
-            Path::new("/sys/fs/cgroup/test/dgc-ours"),
+            Path::new("/sys/fs/cgroup/test/dgc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             1000,
             1000
         ));

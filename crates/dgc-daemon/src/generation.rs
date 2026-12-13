@@ -251,6 +251,8 @@ impl Generation {
             self.remove_record(identity)?;
         }
         if self.appended >= COMPACT_AFTER.max(self.records.len()) {
+            // Back off even if the replacement cannot be written.
+            self.appended = 0;
             let records: Vec<_> = self
                 .records
                 .values()
@@ -264,7 +266,6 @@ impl Generation {
                 .collect();
             self.retired
                 .retain(|identity| self.records.contains_key(identity));
-            self.appended = 0;
         }
         Ok(())
     }
@@ -350,8 +351,7 @@ impl Previous {
                     .flatten()
                 {
                     Some(record) => {
-                        if matches!((boot, record.boot_id.as_deref()), (Some(current), Some(old)) if current != old)
-                        {
+                        if boot_changed(boot, record.boot_id.as_deref()) {
                             return Ok(Self::default());
                         }
                         if (Identity {
@@ -425,14 +425,15 @@ impl Previous {
                 unverified.insert(pgid);
             }
         }
+        #[cfg(target_os = "macos")]
         collect_witnesses(&mut groups, deadline);
         let term_deadline = deadline.min(Instant::now() + TERM_TIMEOUT);
-        signal_groups(&groups, libc::SIGTERM, term_deadline);
+        signal_groups(&mut groups, libc::SIGTERM, term_deadline);
         wait_for_groups(&groups, term_deadline);
+        signal_groups(&mut groups, libc::SIGKILL, deadline);
+        wait_for_groups(&groups, deadline.min(Instant::now() + KILL_WAIT));
         #[cfg(target_os = "linux")]
         collect_witnesses(&mut groups, deadline);
-        signal_groups(&groups, libc::SIGKILL, deadline);
-        wait_for_groups(&groups, deadline.min(Instant::now() + KILL_WAIT));
 
         let mut survivors = self.records;
         for group in groups.into_values() {
@@ -440,7 +441,7 @@ impl Previous {
                 .get(&group.leader)
                 .and_then(|record| record.agent_id.clone());
             for identity in group.witnesses {
-                if identity.alive() {
+                if identity.possibly_alive() {
                     survivors.entry(identity).or_insert_with(|| Record {
                         identity,
                         pgid: group.leader.pid,
@@ -492,50 +493,118 @@ impl Group {
     }
 }
 
-fn collect_witnesses(groups: &mut BTreeMap<Pid, Group>, deadline: Instant) {
+fn collect_witnesses(groups: &mut BTreeMap<Pid, Group>, deadline: Instant) -> bool {
     if groups.is_empty() {
-        return;
+        return true;
     }
-    for pid in process_ids() {
+    let Ok(pids) = process_ids() else {
+        return false;
+    };
+    let mut complete = true;
+    for pid in pids {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let Ok(pid) = pid else {
+            complete = false;
+            continue;
+        };
+        let pgid = group_of(pid);
+        if pid == pgid {
+            continue;
+        }
+        let Some(group) = groups.get_mut(&pgid) else {
+            continue;
+        };
+        if !(group.leader.in_group(pgid) || group.live()) {
+            continue;
+        }
+        match Identity::read(pid) {
+            Ok(identity) if identity.started >= group.leader.started && identity.in_group(pgid) => {
+                if !group.witnesses.contains(&identity) {
+                    group.witnesses.push(identity);
+                }
+            }
+            _ if group_of(pid) == pgid => complete = false,
+            _ => {}
+        }
+    }
+    complete
+}
+
+#[cfg(target_os = "macos")]
+fn signal_groups(groups: &mut BTreeMap<Pid, Group>, signal: libc::c_int, deadline: Instant) {
+    for (&pgid, group) in groups.iter() {
         if Instant::now() >= deadline {
             break;
         }
-        let pgid = group_of(pid);
-        if pid != pgid
-            && let Some(group) = groups.get_mut(&pgid)
-            && let Ok(identity) = Identity::read(pid)
-            && identity.started >= group.leader.started
-            && identity.in_group(pgid)
-            && (group.leader.in_group(pgid) || group.live())
-            && !group.witnesses.contains(&identity)
-        {
-            group.witnesses.push(identity);
+        if group.live() {
+            signal_whole_group(pgid, signal);
         }
     }
 }
 
-fn signal_groups(groups: &BTreeMap<Pid, Group>, signal: libc::c_int, deadline: Instant) {
-    for (&pgid, group) in groups {
-        if Instant::now() >= deadline {
+#[cfg(target_os = "linux")]
+fn signal_groups(groups: &mut BTreeMap<Pid, Group>, signal: libc::c_int, deadline: Instant) {
+    let mut whole_groups = BTreeSet::new();
+    let mut individuals = BTreeSet::new();
+    while Instant::now() < deadline && whole_groups.len() != groups.len() {
+        let complete = collect_witnesses(groups, deadline);
+        let mut sent_to_new_member = false;
+        for (&pgid, group) in groups.iter() {
+            if Instant::now() >= deadline {
+                return;
+            }
+            if whole_groups.contains(&pgid) {
+                continue;
+            }
+            let verified_leader =
+                group.leader.in_group(pgid) && cgroup::is_our_process(group.leader);
+            let all_ours = group.witnesses.iter().all(|&member| {
+                !member.in_group(pgid) || !member.possibly_alive() || cgroup::is_our_process(member)
+            });
+            if may_signal_whole_group(complete, verified_leader, all_ours)
+                && group.leader.in_group(pgid)
+            {
+                signal_whole_group(pgid, signal);
+                whole_groups.insert(pgid);
+                continue;
+            }
+
+            // Rescan after signalling individual members so forks observed
+            // on the next pass are considered before giving up on the group.
+            for identity in std::iter::once(group.leader).chain(group.witnesses.iter().copied()) {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                if !individuals.contains(&identity)
+                    && identity.in_group(pgid)
+                    && cgroup::is_our_process(identity)
+                    && individuals.insert(identity)
+                {
+                    // SAFETY: identity, group and credentials were just verified.
+                    unsafe { libc::kill(identity.pid, signal) };
+                    sent_to_new_member = true;
+                }
+            }
+        }
+        if !sent_to_new_member {
             break;
         }
-        #[cfg(target_os = "linux")]
-        for identity in std::iter::once(group.leader).chain(group.witnesses.iter().copied()) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            if identity.in_group(pgid) && cgroup::is_our_process(identity) {
-                // SAFETY: identity, group and credentials were just verified.
-                unsafe { libc::kill(identity.pid, signal) };
-            }
-        }
-        // SAFETY: a live identity confirms this group immediately before signalling.
-        #[cfg(target_os = "macos")]
-        if group.live() && unsafe { libc::killpg(pgid, signal) } == -1 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                tracing::warn!(pgid, signal, error_kind = ?error.kind(), "previous process group signal failed");
-            }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn may_signal_whole_group(complete: bool, leader_verified: bool, all_ours: bool) -> bool {
+    complete && leader_verified && all_ours
+}
+
+fn signal_whole_group(pgid: Pid, signal: libc::c_int) {
+    // SAFETY: callers verify the identity of the group before sending a signal.
+    if unsafe { libc::killpg(pgid, signal) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            tracing::warn!(pgid, signal, error_kind = ?error.kind(), "previous process group signal failed");
         }
     }
 }
@@ -544,6 +613,15 @@ fn wait_for_groups(groups: &BTreeMap<Pid, Group>, deadline: Instant) {
     while Instant::now() < deadline && groups.values().any(Group::live) {
         std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn linux_group_signal_requires_verified_leader_and_members() {
+    assert!(may_signal_whole_group(true, true, true));
+    assert!(!may_signal_whole_group(false, true, true));
+    assert!(!may_signal_whole_group(true, false, true));
+    assert!(!may_signal_whole_group(true, true, false));
 }
 
 fn group_of(pid: Pid) -> Pid {
@@ -562,15 +640,15 @@ fn group_exists(pgid: Pid) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn process_ids() -> impl Iterator<Item = Pid> {
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+fn process_ids() -> io::Result<impl Iterator<Item = io::Result<Pid>>> {
+    Ok(std::fs::read_dir("/proc")?.filter_map(|entry| match entry {
+        Ok(entry) => entry.file_name().to_str()?.parse().ok().map(Ok),
+        Err(error) => Some(Err(error)),
+    }))
 }
 
 #[cfg(target_os = "macos")]
-fn process_ids() -> impl Iterator<Item = Pid> {
+fn process_ids() -> io::Result<impl Iterator<Item = io::Result<Pid>>> {
     // SAFETY: a null buffer asks libproc for the required process count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }.max(0) as usize;
     let mut pids = vec![0; count + 128];
@@ -578,7 +656,7 @@ fn process_ids() -> impl Iterator<Item = Pid> {
     // SAFETY: pids supplies a writable buffer of the specified size.
     let read = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) }.max(0) as usize;
     pids.truncate(read);
-    pids.into_iter().filter(|&pid| pid > 0)
+    Ok(pids.into_iter().filter(|&pid| pid > 0).map(Ok))
 }
 
 /// Read through a single record, even if it exceeds the buffer limit.
@@ -607,6 +685,13 @@ fn read_line(
     }
 }
 
+fn boot_changed(current: Option<&str>, old: Option<&str>) -> bool {
+    current
+        .and_then(|current| uuid::Uuid::parse_str(current).ok())
+        .zip(old.and_then(|old| uuid::Uuid::parse_str(old).ok()))
+        .is_some_and(|(current, old)| current != old)
+}
+
 #[cfg(target_os = "linux")]
 fn boot_id() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -617,24 +702,26 @@ fn boot_id() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn boot_id() -> Option<String> {
-    let mut value = std::mem::MaybeUninit::<libc::timeval>::uninit();
-    let mut len = std::mem::size_of::<libc::timeval>();
+    let mut value = [0u8; 37];
+    let mut len = value.len();
     // SAFETY: sysctlbyname receives a NUL-terminated name and a writable buffer.
     let status = unsafe {
         libc::sysctlbyname(
-            c"kern.boottime".as_ptr(),
+            c"kern.bootsessionuuid".as_ptr(),
             value.as_mut_ptr().cast(),
             &mut len,
             std::ptr::null_mut(),
             0,
         )
     };
-    if status != 0 || len != std::mem::size_of::<libc::timeval>() {
+    if status != 0 {
         return None;
     }
-    // SAFETY: a successful sysctl wrote a complete timeval.
-    let value = unsafe { value.assume_init() };
-    Some(format!("{}:{}", value.tv_sec, value.tv_usec))
+    let id = CStr::from_bytes_with_nul(value.get(..len)?)
+        .ok()?
+        .to_str()
+        .ok()?;
+    uuid::Uuid::parse_str(id).ok().map(|id| id.to_string())
 }
 
 fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
@@ -691,6 +778,29 @@ fn write_line(file: &mut File, record: &impl Serialize) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn generation_compaction_failure_waits_for_another_threshold() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let mut generation = Generation::begin(dir.path()).expect("generation");
+        let blocker = dir.path().join("run/.generation.next");
+        std::fs::create_dir(&blocker).expect("prevent replacing generation file");
+        generation.appended = COMPACT_AFTER;
+        assert!(generation.maintain().is_err());
+        generation.maintain().expect("defer the next compaction");
+        std::fs::remove_dir(blocker).expect("remove test blocker");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_legacy_boot_timestamp_does_not_discard_records() {
+        assert_eq!(
+            read_synthetic_header(0, 0, Some("1700000000:42"))
+                .records
+                .len(),
+            1
+        );
+    }
 
     fn recorded_child() -> Record {
         let identity = Identity::read(std::process::id() as Pid).expect("own process identity");
@@ -757,10 +867,8 @@ mod tests {
     #[test]
     fn generation_timeout_preserves_live_records() {
         let record = recorded_child();
-        let previous = Previous {
-            records: BTreeMap::from([(record.identity, record.clone())]),
-            ..Previous::default()
-        };
+        let mut previous = Previous::default();
+        previous.records.insert(record.identity, record.clone());
         let survivors = previous.stop(Instant::now());
         assert_eq!(survivors.len(), 1);
         assert_eq!(survivors[0].identity, record.identity);

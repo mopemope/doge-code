@@ -121,14 +121,25 @@ fn record_spawn(pid: Pid, agent_id: Option<AgentId>) -> io::Result<Option<Identi
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_migration(command: &mut tokio::process::Command) -> Option<PipeReader> {
+fn prepare_migration(command: &mut tokio::process::Command) -> io::Result<Option<PipeReader>> {
     let mut generation = active_generation();
-    let containment = &mut generation.as_mut()?.containment;
-    let procs = containment.migration_file()?;
-    let Ok((reader, writer)) = pipe() else {
-        containment.fall_back(ContainmentReason::MoveFailed);
-        return None;
+    let Some(generation) = generation.as_mut() else {
+        return Ok(None);
     };
+    generation
+        .containment
+        .migration_file()?
+        .map(|procs| configure_migration(command, procs, pipe))
+        .transpose()
+}
+
+#[cfg(target_os = "linux")]
+fn configure_migration(
+    command: &mut tokio::process::Command,
+    procs: std::fs::File,
+    make_pipe: impl FnOnce() -> io::Result<(PipeReader, std::io::PipeWriter)>,
+) -> io::Result<PipeReader> {
+    let (reader, writer) = make_pipe()?;
     // SAFETY: the closure owns both descriptors. In the child it only calls
     // async-signal-safe write to migrate itself or report a failed move.
     unsafe {
@@ -139,7 +150,7 @@ fn prepare_migration(command: &mut tokio::process::Command) -> Option<PipeReader
             Ok(())
         });
     }
-    Some(reader)
+    Ok(reader)
 }
 
 #[cfg(target_os = "linux")]
@@ -166,6 +177,20 @@ fn migration_feedback_retries_interrupted_read() {
     }
     assert!(!migration_failed(&mut InterruptedOnce(true)));
     assert!(migration_failed(&mut b"1".as_slice()));
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn migration_pipe_exhaustion_aborts_the_spawn() {
+    let mut command = tokio::process::Command::new("/bin/false");
+    let fixture = std::fs::File::open("/dev/null").expect("test migration descriptor");
+    let result = configure_migration(&mut command, fixture, || {
+        Err(io::Error::from_raw_os_error(libc::EMFILE))
+    });
+    assert_eq!(
+        result.expect_err("one spawn must fail").raw_os_error(),
+        Some(libc::EMFILE)
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -241,7 +266,7 @@ impl Command {
         let mut children = children();
         self.0.process_group(0);
         #[cfg(target_os = "linux")]
-        let migration = prepare_migration(&mut self.0);
+        let migration = prepare_migration(&mut self.0)?;
         let raw = self.0.spawn();
         // Closing the parent's pipe writer makes EOF mean the child moved.
         drop(self.0);
