@@ -232,8 +232,9 @@ impl Store {
         Ok(agents)
     }
 
-    /// 呼び出し元が書き込みを排他して状態を退避する。記録を削除する前に
-    /// agents ディレクトリを同期する。
+    /// Detach the agent's state directory to a trash path. The caller has
+    /// excluded writers and syncs the agents directory before any record is
+    /// unlinked.
     pub(crate) fn detach_agent_state(&self, id: &AgentId) -> Result<Option<PathBuf>, StoreError> {
         let agents = self.owned_agents_dir()?;
         let dir = agents.join(id.as_str());
@@ -259,8 +260,8 @@ impl Store {
         }
     }
 
-    /// 退避の永続化後に記録を削除する。削除に失敗した場合は、呼び出し元の
-    /// ログ排他内で状態ディレクトリを元に戻す。
+    /// Unlink the record after the detachment is durable. If the unlink fails,
+    /// move the state directory back while the caller still holds the log lock.
     pub(crate) fn unlink_purged_agent(
         &self,
         id: &AgentId,

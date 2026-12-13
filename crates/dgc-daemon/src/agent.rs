@@ -713,8 +713,9 @@ impl PurgeSnapshot {
     }
 }
 
-/// 退避から組の処理終了まで対象を予約する。ログのスロットは二段階の間に
-/// 破棄されうるため、元から状態ディレクトリがない対象も ID で予約する。
+/// Reserves a target from detachment until its chunk finishes. The log slot
+/// can be dropped between the two phases, so the reservation is by ID, and it
+/// also covers targets that never had a state directory.
 struct DetachedPurge<'a> {
     id: &'a AgentId,
     trash: Option<PathBuf>,
@@ -788,7 +789,7 @@ type PurgeStageHook = Box<dyn FnMut(PurgeStage) + Send>;
 pub struct AgentManager {
     shared: Arc<Shared>,
     workspace_starts: Arc<WorkspaceStartGates>,
-    // live の排他内で予約し、同期の前に両方の排他を解放する。
+    // Reserved under `live`; both locks are released before the directory sync.
     pending_purges: Mutex<HashSet<AgentId>>,
     #[cfg(test)]
     handoff_prepared: Mutex<Option<oneshot::Sender<()>>>,
@@ -1554,7 +1555,7 @@ impl AgentManager {
             // A blocking RPC worker can outlive its connection. Once shutdown
             // starts, it cannot detach any additional state or records.
             self.check_purge_running()?;
-            // archive がスロットを破棄するため、待機後も live の排他内で取得する。
+            // Archive drops the slot, so take it again under `live` after waiting.
             let slot = self.shared.log_slot(id);
             let mut log = match slot.try_lock() {
                 Ok(log) => log,
@@ -1610,7 +1611,7 @@ impl AgentManager {
                 PurgeSkipReason::Error
             })?;
             lock(&self.pending_purges).insert(id.clone());
-            // 参照がキャッシュとこの処理だけなら、空のスロットを残さない。
+            // Drop the cached slot when only the cache and this purge hold it.
             let mut logs = lock(&self.shared.logs);
             if logs
                 .logs
@@ -1631,7 +1632,8 @@ impl AgentManager {
         if !targets.iter().any(|target| matches!(target, Ok(Some(_)))) {
             return Ok(());
         }
-        // 組の全退避を永続化してから記録を削除する。どちらの同期も排他の外で行う。
+        // Make every detachment in the chunk durable before unlinking records.
+        // Both syncs run outside the locks.
         if !self.sync_purge_chunk(targets, "detach") {
             return Ok(());
         }
@@ -1645,7 +1647,7 @@ impl AgentManager {
         for target in targets.iter_mut() {
             let Ok(Some(staged)) = target else { continue };
             let id = staged.id;
-            // archived は終端状態。予約により他の purge からも保護される。
+            // Archived is terminal, and the reservation keeps other purges out.
             let result = self.with_purge_locks(id, |_, _| {
                 self.shared
                     .store
@@ -1659,7 +1661,8 @@ impl AgentManager {
                 *target = Err(PurgeSkipReason::Error);
             }
         }
-        // 記録の削除を永続化できなければ、退避先は起動時の回復に残す。
+        // If the unlinks cannot be made durable, leave the trash for startup
+        // recovery.
         if self.sync_purge_chunk(targets, "unlink") {
             for target in targets {
                 if let Ok(Some(staged)) = target
@@ -1725,7 +1728,7 @@ impl AgentManager {
             }
             ready.push(trash);
         }
-        // 回復時の削除と復元もまとめて同期してから退避先を片付ける。
+        // Sync recovery's unlinks and restores once before removing trash.
         if changed {
             store.sync_agents_dir().map_err(storage)?;
         }
