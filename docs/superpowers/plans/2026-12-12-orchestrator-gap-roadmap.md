@@ -55,7 +55,7 @@
 |---|---|---|---|---|---|
 | 1 | WP1 | P0 | Claude `plan` モードの分類器承認を止め、モードの遷移を追跡する | 方式 | はい |
 | 2 | WP5 | P2 | タイトル長の上限、記録の削除、一覧のページング（improvements 高 1、実装済み） | 決定済み（保持期間は既定無効） | いいえ |
-| 3 | WP2 | P0 | 異常終了後の生存プロセス（improvements 高 3 と今回の新しい知見） | 収容方式 | はい |
+| 3 | WP2 | P0 | 異常終了後の生存プロセス（improvements 高 3 と今回の新しい知見） | cgroup＋記録で段階的（実装済み） | はい |
 | 4 | WP3 | P1 | `AskUserQuestion` と `ExitPlanMode` の正しい中継 | TUI の権限ダイアログ | はい |
 | 5 | WP4 | P1 | 権限表示の正確さ（ネットワーク承認、解消済みの要求、セッション許可の実効性） | なし | はい |
 | 6 | WP6 | P2 | 権限待ち・完了の通知と未読表示（improvements 高 4） | 通知方式 | いいえ |
@@ -153,7 +153,9 @@ dgc 側の状況は次のとおり。
 
 タスク単位の計画: [WP2 の計画](2026-12-13-wp2-survivor-containment.md)。収容方式はユーザーが 2026-12-13 に「cgroup＋記録で段階的」を選んだ。
 
-**問題（実測）**
+**状態** 2026-12-13 実装済み。Linux の委譲済み cgroup v2 で実地確認を行った。生存ループからの自動起動は 0 件。端末から起動した後継デーモンが、ソケットの bind 前にループを止めた。運用上の限界は [README](../../../README.md#security-properties-and-limits)、検証は [PROGRESS](../../orchestrator/PROGRESS.md#検証記録) を参照。
+
+**問題（対策前の実測）**
 - SIGKILL の後、スクリプトの `sleep`、監視ループ、ターン中のプロバイダは systemd --user に引き取られて生き続けた。
 - 約 2 秒後、監視ループ内の `dgc script ls` が新しいデーモンを自動起動した。それ以後、同じループの呼び出しは FORBIDDEN から成功に変わった。
 - 新しいデーモンの cwd は、そのワークスペースだった。環境変数も、監督下プロセスのもの（PATH、NODE_OPTIONS など）を引き継いでおり、以後のすべてのプロバイダに渡る。
@@ -162,20 +164,16 @@ dgc 側の状況は次のとおり。
 
 **設計**
 1. **自動起動の制限（Linux と macOS）:** 監督下の環境では自動起動を拒否する。
-   - スクリプトにはすでに `DGC_WORKSPACE_ID` が渡っている（`script/mod.rs:313`）。プロバイダにも目印の環境変数を渡す。
-   - 目印は消せるので、これは多層防御の一つにすぎない。主な対策は 2。
-   - `spawn_daemon`（`dgc-client/src/lib.rs:283-316`）では `/` に chdir する。継承する環境変数から `GIT_DIR`、`GIT_WORK_TREE`、`CLAUDECODE` などを外す（improvements 中）。
-2. **世代の収容（Linux）:** デーモンとその子を cgroup v2 の専用サブツリー、または `systemd-run --user --scope` に収容する。起動時に前世代の cgroup が残っていれば `cgroup.kill` で止める。
-3. **世代の記録:** ロックに pid と世代 ID を記録する。resume の前に、旧世代のプロバイダが生きていないことを確かめる。
+   - 子に `DGC_SUPERVISED=1` を渡す。自動起動されるデーモンの cwd は `/`。Git の文脈や監督下の目印を継承から外す。
+2. **世代の収容（Linux）:** 利用可能なら子をデーモン自身の cgroup 配下の世代別 cgroup に移す。起動時は `cgroup.kill` で前世代を止める。現世代と止められなかった前世代の cgroup を接続分類に使う。
+3. **世代の記録（Linux と macOS）:** 0600 の世代ファイルに pid、開始時刻、pgid、エージェント ID を記録する。cgroup を利用できないときは同一性を確認したグループを止める。resume で旧プロバイダの生存を再確認する。
 
 **受け入れ条件**
 - 監督下のプロセスから自動起動できない（統合テスト）。
 - Linux では、SIGKILL の後に起動したデーモンが旧世代のプロセスを止める。止められない環境（cgroup v2 の委譲がないなど）では、起動時に警告を出し、README に記載する。
 - 生存プロセスがあるときの resume は二重起動しない。
 
-**要決定:** 収容方式（cgroup の委譲を前提にするか、systemd がない環境では警告にとどめるか）。macOS では 1 だけを行う。
-
-**影響範囲:** `spawn_registry/linux.rs`、`lib.rs`、`lock.rs`、`dgc-client/src/lib.rs`、`commands/mod.rs`、`agent.rs`（resume）、README の「Security properties and limits」。
+**影響範囲:** `generation.rs`、`cgroup.rs`、`spawn_registry.rs`、`peer/linux.rs`、`server.rs`、`dgc-client/src/lib.rs`、`commands/daemon.rs`、`agent.rs`、README の「Security properties and limits」。
 
 ---
 

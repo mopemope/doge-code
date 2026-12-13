@@ -99,8 +99,8 @@ with status 1 without recording trust.
 - `start` starts it in the background unless it is already running; `stop` asks
   it to shut down and waits until it has released its socket and lock.
 - `status` (starting the daemon if needed) shows its pid, protocol version,
-  start time, the `PATH` it runs with, and each provider's path and version
-  (`tested` / `untested`, or `not found`).
+  start time, containment mode, the `PATH` it runs with, and each provider's
+  path and version (`tested` / `untested`, or `not found`).
 
 A daemon started in the background (by `start`, `--detach`, or any other
 command) logs to `<state>/daemon.log`. `DGC_LOG=error|warn|info|debug|trace`
@@ -858,10 +858,30 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   adopted descendants within a bounded cleanup period. A provider that does not
   answer the shutdown is killed first, so its detached descendants are adopted
   and stopped too. Processes that were already children of `dgc daemon run`
-  when it started are left alone. Descendants whose credentials changed (for
-  example through `sudo`) cannot be killed and are only logged. After SIGKILL,
-  OOM or a crash, surviving descendants may be reparented outside the daemon
-  and classified as user connections by the next daemon.
+  when it started are left alone. The warning count includes descendants the
+  daemon lacks permission to stop.
+- Managed children inherit `DGC_SUPERVISED=1`. In an environment with a nonempty
+  marker, commands can connect to an existing daemon. Autostart, `dgc daemon
+  start`, and `dgc daemon run` cannot launch one. A process can clear the marker,
+  so startup also checks the previous generation.
+- The daemon records its managed children in a private, 0600 generation file.
+  On restart it takes the instance lock and attempts to stop the previous
+  generation before binding the socket. `resume` reports the PID of a verified
+  surviving provider and can be retried after that provider exits.
+- On Linux with usable cgroup v2 delegation, the daemon moves its managed
+  children into a generation cgroup before exec. At the next start it uses
+  `cgroup.kill` on that cgroup, which also covers descendants that used
+  `setsid`. Connections from the current cgroup and a surviving previous
+  cgroup are restricted unless ancestry identifies a registered agent, in which
+  case that agent's existing permissions apply.
+- On macOS or when Linux cgroup containment is unavailable, the daemon warns
+  and uses recorded process groups. Descendants that leave a group, for
+  example with `setsid`, can survive a crash. A group whose original leader
+  was already reaped can also survive when the daemon cannot verify its
+  identity. These survivors may connect as user processes after a restart.
+  `dgc daemon status` shows `containment: cgroup` or
+  `containment: process groups (REASON)`. JSON status exposes `containment.mode`
+  and `containment.reason`.
 - Unverified peers get read-only access. This includes an ancestor hidden by
   `hidepid`, an ancestry walk over 64 hops, a PID namespace mismatch, or an
   unavailable pidfd when the accept-time fallback cannot verify the peer.

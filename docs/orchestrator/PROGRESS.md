@@ -31,7 +31,7 @@
     - 2026-12-13 の再レビュー対応を完了。中断したスケジュール実行は調査用に残す。purge の退避と記録削除の順序をディレクトリ同期で永続化し、起動時の復元をテストした。`dgc purge --dry-run` の人間向け出力を `would purge ID` と `N would be purged, M skipped (dry run)` に変え、削除したと読めないようにした。
     - WP5 の macOS CI で 28,000 件の purge が応答待ちの 10 秒を超えた。ディレクトリ同期を最大 256 件にまとめ、負荷テストの 2 つの purge 呼び出しには 120 秒の待ち時間を設定した。
     - WP5 は [PR #200](https://github.com/mopemope/doge-code/pull/200) で 2026-12-13 に develop へマージされた（`22d5b70`、macOS を含む CI 7 ジョブ成功）。
-  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。 Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。Task 2 完了。ソケットの bind 前に世代記録を照合して前世代を止め、確認済みの生存プロバイダがいれば resume を拒否する。Task 3 完了。Linux の委譲済み cgroup で子の移動、前世代の停止、残存 cgroup の接続制限を確認した。次は文書と実地確認。
+  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。 Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。Task 2 完了。ソケットの bind 前に世代記録を照合して前世代を止め、確認済みの生存プロバイダがいれば resume を拒否する。Task 3 完了。Linux の委譲済み cgroup で子の移動、前世代の停止、残存 cgroup の接続制限を確認した。Task 4 完了。README・開発ガイドを更新し、実地確認でループの自動起動を防ぎ、後継デーモンの受付前に停止することを確認した。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -47,7 +47,7 @@
 - Part 2 の受け入れで、信頼済みの `dgc.json` を変更した場合の起動拒否を `script_file_changed` に揃えた。初回の未信頼は `script_untrusted`。両方に信頼コマンドの案内を表示する。
 - Part 2 で Claude 2.1.334 と Codex 0.173.0 の dgc 経由の受け入れ A〜H を確認した。不正モデル、Claude の UUID 付き入力と開始前中断、MCP の親子承認、TUI の承認制限を確認済み。未観測の中断順序は下表に記録した。
 - 次はフェーズ A の保留項目を扱う。Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文と、idle 送信時の `user (queue)` 表示を確認する。その後、フェーズ B の方式を決める。
-- 2026-12-02 に読み取りのみの監査を 3 本行い、保留台帳に無い改善候補を優先度付きで記録した。高 2 のソケット認可は対応済み。高の残件はエージェントレコード削除と一覧の応答上限、デーモン異常終了時の孤児プロセス、権限待ちの通知、ログ前方ページの全走査。[改善候補](improvements.md)
+- 2026-12-02 に読み取りのみの監査を 3 本行い、保留台帳に無い改善候補を優先度付きで記録した。高 2 のソケット認可は対応済み。高の残件は権限待ちの通知とログ前方ページの全走査。エージェントレコード削除と一覧の応答上限は WP5、デーモン異常終了時の生存プロセスは WP2 で対応した。[改善候補](improvements.md)
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
 
@@ -165,6 +165,9 @@
 ## 決定事項
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-13（WP2、実装）: 「cgroup＋記録で段階的」を適用した。ソケットプロトコル 6 は継続し、`daemon.status` への応答項目を追加した。回収済みのリーダーと PGID の同一性を証明できない場合は終了させない。確認済みの生存プロバイダの記録は再起動をまたいで保持する。世代ヘッダが保持する cgroup は 1 件のため、停止に失敗した cgroup のパスによる分類は直後の後継デーモンで行う。リンクは拒否し、起動の 8 秒予算を使い切った場合はソケットを bind せず終了する。
+
 
 - 2026-12-13（WP2、ユーザーの選択）: 異常終了後の生存プロセスは段階的に収容する。Linux で子 cgroup を作れる場合は、監督下の子を世代ごとの cgroup に入れ、起動時に前世代を `cgroup.kill` で止め、その cgroup からの接続を監督下として扱う。作れない環境と macOS では、0600 の世代記録（pid、開始時刻、pgid）で前世代のプロセスグループを止め、警告を出す。systemd には依存しない。どの方式でも、監督下の環境からの自動起動を拒否し、自動起動するデーモンは `/` に移ってリポジトリ固有の環境変数を引き継がない。旧世代のプロバイダが生存中のエージェントは resume しない。
 - 2026-12-12（WP5 レビュー、起動と一覧）: 時計が最新の作成時刻より遅い場合は補完と保持処理を次回へ送る。接続を受け付けながら補完と初回保持処理を実行する。一覧はカーソルより後のファイル名を並べ、ページに必要な記録だけを開く。子孫判定は保存済みの親 ID を使う。クライアントは同値・降順カーソルを拒否する。
@@ -855,6 +858,15 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-13 WP2 Task 4 実地確認（Linux 7.3.8、実プロバイダなし）。
+  - `cargo build --locked -p dgc-cli`、`python3 .superpowers/sdd/wp2-survivor/evidence/field-check.py target/debug/dgc`。cwd は `/tmp/claude-1000/s/591299224842/scratchpad/wp2-field/repo`。同じ親の `root` を `DGC_STATE_ROOT`、`home` を HOME、Git だけを置いた `bin` を PATH に指定した。
+  - `/usr/bin/git init -q -b main`、ビルド済み `dgc daemon run`、`dgc --json daemon status`、`dgc --json project add /tmp/claude-1000/s/591299224842/scratchpad/wp2-field/repo`、`dgc --json workspace create --project prj_01a26fc59a437452baa4ccf8a2774b4f`、`dgc script trust --yes --workspace ws_01a26fc59a4875cfa4c8f15d75c86cc6`、`dgc script start loop --workspace ws_01a26fc59a4875cfa4c8f15d75c86cc6`。最初の収容方式は `cgroup`。ループの `dgc script ls --workspace "$DGC_WORKSPACE_ID"`（0.5 秒間隔）は `FORBIDDEN` を 2 回記録。
+  - `kill -KILL 1009700` 後もループは生存した。自動起動拒否を 5 回記録し、ロックの PID は変わらず、ソケットに接続できなかった。端末からの `dgc ls` は 0.058 秒で成功。その時点でループとプロセスグループは消滅し、旧 cgroup も削除済み。続く `dgc --json daemon status` は PID 1010144、方式 `cgroup`。ループの成功は 0 回。
+  - `dgc daemon stop` 後、両デーモンとループの生存プロセス、旧新の cgroup は 0 件。実地ディレクトリは削除済み。
+  - 最終検証は `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt・Clippy・Rust 942 件成功、失敗 0、ignored 3）、`bash scripts/verify.sh guidance`（ガイド、ログ検査、Python 40 件成功）、`bash scripts/verify.sh tui-deps`、`bash scripts/verify.sh msrv`（Rust 1.94.0 の locked check）、`git diff --check` が成功。実プロバイダと macOS は未実行。
+  - スイート後の `pgrep -af 'dgc daemon run|dgc-fake-provider|sleep 3'` は出力なし（終了 1）。`find /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup) -maxdepth 2 -name 'dgc-*'` は出力なし（終了 0）。
+
 
 - 2026-12-13 WP2 Task 3（Linux、Rust 1.99.0、cgroup v2 委譲あり）。
   - `bash scripts/verify.sh test cgroup_contains_setsid_escapes` は修正前に cgroup 未対応で 1 件失敗、修正後は `setsid` の子も再起動時に停止して 1 件成功。

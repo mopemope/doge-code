@@ -32,16 +32,18 @@ Dependencies are deliberately few; adding one needs a reason in PROGRESS
 
 ## Daemon
 
-Startup order (`server.rs`, `run_daemon`): instance lock → store → bind the
-socket and set modes → resolve providers (`provider/resolve.rs`: configured
+Dedicated startup order (`server.rs`, `run_daemon_with_cleanup`): instance
+lock → stop the previous generation and replace its journal → store →
+bind the socket and set modes → resolve providers (`provider/resolve.rs`: configured
 absolute path or the daemon's own `PATH`, `--version` with a timeout) →
 `AgentManager::recover_purge_trash` (reconcile staged purge records) →
 `AgentManager::recover_live_on_startup` (agents that were live become
 `stopped`) → accept. Archive timestamp backfill and the first retention pass
 run in a background worker while the listener serves clients. Shutdown stops
 accepting, flushes connections, joins maintenance, shuts every agent down
-(provider process groups included), then removes the socket and releases the
-lock.
+(provider process groups included), stops adopted Linux orphans, removes the
+current cgroup and marks the generation clean, then removes the socket and
+releases the lock.
 
 - **Paths** (`paths.rs`): XDG locations or `DGC_STATE_ROOT`; directories are
   created 0700.
@@ -86,8 +88,13 @@ lock.
   terminate is SIGTERM then SIGKILL to the group, and dropping a child kills
   it. Stdout is read line by line with a size cap; only a stderr tail is kept
   for error messages. Every child process in dgc-daemon goes through
-  `spawn_registry`, which associates provider PIDs with agents. On Linux, the
-  dedicated daemon is a subreaper. It reaps unregistered children by PID under
+  `spawn_registry`, which sets `DGC_SUPERVISED=1`, records PID, start time,
+  group and agent in `<state>/run/generation.jsonl`, and associates provider PIDs
+  with agents. The dedicated daemon uses the 0600 journal during startup
+  recovery, with an 8-second budget. Linux uses `cgroup.kill` when a validated
+  generation cgroup is available and verifies recorded process groups before
+  signaling them. A verified survivor blocks resume of its agent until it exits.
+  On Linux, the dedicated daemon is a subreaper. It reaps unregistered children by PID under
   the spawn lock and terminates the remaining orphan tree during graceful
   shutdown, before releasing the instance lock.
 - **Handlers** (`handlers.rs`): parse params and map `WorkspaceError` /
@@ -198,10 +205,13 @@ The permission-safety rules the TUI must keep are listed in
 The trust boundary is the user's UID (design §9). The daemon uses a 0700 socket
 directory and 0600 socket, checks the peer UID on every connection, and opens
 no network listener. Within that UID, the socket authorization layer restricts
-supervised processes on Linux and macOS. Eligibility depends on the peer
-process at accept, so relays outside the daemon's ancestry use their own
-identity. Other Unix platforms use the UID check. dgc never reads provider
-credentials. Providers inherit the daemon's environment. `tracing` (and so
+supervised processes on Linux and macOS. Linux also checks cgroup membership at
+accept. A peer in the current or surviving previous cgroup keeps its registered
+agent context when ancestry proves it and otherwise receives restricted access.
+An unreadable cgroup record leaves the existing ancestry result in force.
+Relays use their own process identity. Other Unix platforms use the UID check.
+dgc never reads provider credentials. Providers inherit the daemon's
+environment. `tracing` (and so
 `daemon.log`) carries IDs and states only;
 prompt and agent text is stored only in each agent's 0600 state files
 (`events.jsonl`, `queue.json`, the agent record's title), and

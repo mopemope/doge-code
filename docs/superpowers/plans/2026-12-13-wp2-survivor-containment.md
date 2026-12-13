@@ -160,19 +160,19 @@
 
 ### Task 4: 文書と実地確認
 
-- [ ] README の「Security properties and limits」に次を書く。
+- [x] README の「Security properties and limits」に次を書く。
   - 自動起動の制限
   - 前世代の停止
   - cgroup と記録の違い
   - 記録だけの方式では setsid で抜けたプロセスが残りうること
   - `daemon status` の表示
-- [ ] AGENTS.md の Security invariants（`spawn_registry` の行）に、起動時の前世代の停止と自動起動の制限を加える。`check-agent-guidance.py` を通す。
-- [ ] `docs/ai/architecture.md` に、起動順序と分類の変更を書く。
-- [ ] 実地確認（実際のプロバイダは使わない）: 一時的な状態ルートとリポジトリを使い、元の実測を再現する。
+- [x] AGENTS.md の Security invariants（`spawn_registry` の行）に、起動時の前世代の停止と自動起動の制限を加える。`check-agent-guidance.py` を通す。
+- [x] `docs/ai/architecture.md` に、起動順序と分類の変更を書く。
+- [x] 実地確認（実際のプロバイダは使わない）: 一時的な状態ルートとリポジトリを使い、元の実測を再現する。
   - `dgc.json` に、0.5 秒ごとに `dgc script ls` を呼んで結果をファイルに書くスクリプトを置く。
   - デーモンを SIGKILL した後、ループの呼び出しが自動起動しないことを確かめる。
   - 端末から `dgc ls` を実行すると、新しいデーモンがループを止めることを確かめる。
   - FORBIDDEN から成功への遷移が起きないことを確かめる。
   - 確認の後、プロセスと cgroup が残っていないことを確かめる。
-- [ ] PROGRESS の「現在の作業」「決定事項」（2026-12-13 のユーザーの選択）「検証記録」、improvements.md の高 3、ロードマップの WP2 の状態を更新する。
-- [ ] Commit: `docs: document survivor containment`
+- [x] PROGRESS の「現在の作業」「決定事項」（2026-12-13 のユーザーの選択）「検証記録」、improvements.md の高 3、ロードマップの WP2 の状態を更新する。
+- [x] Commit: `docs: document survivor containment`
