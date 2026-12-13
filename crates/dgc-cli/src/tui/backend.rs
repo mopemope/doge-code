@@ -26,7 +26,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use dgc_client::{Client, ClientError, list_agents};
+use dgc_client::{AutostartPolicy, Client, ClientError, list_agents};
 use dgc_daemon::paths::DaemonPaths;
 use dgc_protocol::event::AgentEvent;
 use dgc_protocol::ids::AgentId;
@@ -105,6 +105,7 @@ pub struct Backend {
     events: mpsc::Sender<AppEvent>,
     /// The next connection attempt may start the daemon (the first only).
     may_spawn: bool,
+    autostart: AutostartPolicy,
     timeouts: CallTimeouts,
 }
 
@@ -181,14 +182,24 @@ impl Backend {
         paths: DaemonPaths,
         exe: PathBuf,
     ) -> (mpsc::UnboundedSender<Effect>, mpsc::Receiver<AppEvent>) {
-        Self::start_with_timeouts(paths, exe, CALL_TIMEOUTS)
+        Self::start_with_policy(paths, exe, AutostartPolicy::from_environment())
     }
 
-    /// [`Backend::start`] with other limits than [`CALL_TIMEOUTS`].
+    /// [`Backend::start`] with an explicit daemon launch policy.
+    pub fn start_with_policy(
+        paths: DaemonPaths,
+        exe: PathBuf,
+        autostart: AutostartPolicy,
+    ) -> (mpsc::UnboundedSender<Effect>, mpsc::Receiver<AppEvent>) {
+        Self::start_with_timeouts(paths, exe, CALL_TIMEOUTS, autostart)
+    }
+
+    /// Start with explicit RPC limits and a daemon launch policy.
     pub fn start_with_timeouts(
         paths: DaemonPaths,
         exe: PathBuf,
         timeouts: CallTimeouts,
+        autostart: AutostartPolicy,
     ) -> (mpsc::UnboundedSender<Effect>, mpsc::Receiver<AppEvent>) {
         let (effects_tx, effects) = mpsc::unbounded_channel();
         let (events, events_rx) = mpsc::channel(EVENT_CAPACITY);
@@ -199,6 +210,7 @@ impl Backend {
             queued_effects: VecDeque::new(),
             events,
             may_spawn: true,
+            autostart,
             timeouts,
         };
         tokio::spawn(backend.run());
@@ -249,7 +261,7 @@ impl Backend {
 
     async fn try_connect(&mut self) -> Result<Connection, CallError> {
         let rpc = if std::mem::take(&mut self.may_spawn) {
-            Client::connect_or_spawn(&self.paths, &self.exe).await?
+            Client::connect_or_spawn_with_policy(&self.paths, &self.exe, self.autostart).await?
         } else {
             Client::connect(&self.paths).await?
         };

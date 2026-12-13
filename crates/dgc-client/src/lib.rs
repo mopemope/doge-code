@@ -161,12 +161,22 @@ impl Client {
     /// for: if it loses the single-instance race it exits and the retry
     /// connects to the winner.
     pub async fn connect_or_spawn(paths: &DaemonPaths, exe: &Path) -> Result<Self, ClientError> {
+        Self::connect_or_spawn_with_policy(paths, exe, AutostartPolicy::from_environment()).await
+    }
+
+    /// Connect to the daemon, using the caller's explicit launch policy if absent.
+    pub async fn connect_or_spawn_with_policy(
+        paths: &DaemonPaths,
+        exe: &Path,
+        policy: AutostartPolicy,
+    ) -> Result<Self, ClientError> {
         match Self::connect(paths).await {
             Ok(client) => return Ok(client),
             Err(err) if err.is_not_running() => {}
             Err(err) => return Err(err),
         }
-        spawn_daemon(paths, exe)?;
+        policy.check()?;
+        launch_daemon(paths, exe)?;
 
         let deadline = Instant::now() + SPAWN_WAIT;
         loop {
@@ -318,10 +328,31 @@ fn daemon_log_path(paths: &DaemonPaths) -> PathBuf {
 
 /// Check the marker inherited from a daemon-managed process.
 pub fn check_daemon_start_allowed() -> Result<(), ClientError> {
-    if std::env::var_os("DGC_SUPERVISED").is_some_and(|value| !value.is_empty()) {
-        return Err(ClientError::SupervisedAutostart);
+    AutostartPolicy::from_environment().check()
+}
+
+/// Whether the calling process is permitted to launch a local daemon.
+#[derive(Clone, Copy)]
+pub enum AutostartPolicy {
+    Allowed,
+    Supervised,
+}
+
+impl AutostartPolicy {
+    pub fn from_environment() -> Self {
+        if std::env::var_os("DGC_SUPERVISED").is_some_and(|value| !value.is_empty()) {
+            Self::Supervised
+        } else {
+            Self::Allowed
+        }
     }
-    Ok(())
+
+    fn check(self) -> Result<(), ClientError> {
+        match self {
+            Self::Allowed => Ok(()),
+            Self::Supervised => Err(ClientError::SupervisedAutostart),
+        }
+    }
 }
 
 /// Start `exe daemon run` in a new session with stdin from `/dev/null` and
@@ -330,6 +361,10 @@ pub fn check_daemon_start_allowed() -> Result<(), ClientError> {
 /// The child is not waited for.
 pub fn spawn_daemon(paths: &DaemonPaths, exe: &Path) -> Result<(), ClientError> {
     check_daemon_start_allowed()?;
+    launch_daemon(paths, exe)
+}
+
+fn launch_daemon(paths: &DaemonPaths, exe: &Path) -> Result<(), ClientError> {
     ensure_private_dir(&paths.state_dir)?;
     let log = OpenOptions::new()
         .create(true)
