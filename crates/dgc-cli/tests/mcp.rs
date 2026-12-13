@@ -1846,7 +1846,7 @@ fn assert_provider_descendant_stopped(stuck_actor: bool) {
 fn assert_inherited_child_survives() {
     let env = TestEnv::new();
     let child_pid = env.dir.path().join("inherited-pid");
-    let mut foreground = Command::new("/bin/sh")
+    let mut foreground = common::unsupervised_command("/bin/sh")
         .args([
             "-c",
             r#"

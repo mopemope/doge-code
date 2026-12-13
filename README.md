@@ -99,8 +99,8 @@ with status 1 without recording trust.
 - `start` starts it in the background unless it is already running; `stop` asks
   it to shut down and waits until it has released its socket and lock.
 - `status` (starting the daemon if needed) shows its pid, protocol version,
-  start time, the `PATH` it runs with, and each provider's path and version
-  (`tested` / `untested`, or `not found`).
+  start time, containment mode, the `PATH` it runs with, and each provider's
+  path and version (`tested` / `untested`, or `not found`).
 
 A daemon started in the background (by `start`, `--detach`, or any other
 command) logs to `<state>/daemon.log`. `DGC_LOG=error|warn|info|debug|trace`
@@ -109,8 +109,12 @@ sets the level (default `info`). Only one daemon runs per state directory.
 Providers: at start the daemon uses `claude_path` / `codex_path` from
 `<config>/config.toml` (absolute paths), or else finds `claude` / `codex` on its
 own `PATH`, and runs `--version` once. A provider that is not found cannot run
-agents. Providers inherit the daemon's environment, and a daemon started on
-demand inherits the environment of the command that started it; to change the
+agents. Providers inherit the daemon's environment. A daemon started on demand
+starts in `/` and inherits its caller's environment after removing Git's
+repository-local variables, including its indexed configuration pairs, Claude
+nesting markers, and dgc's workspace and supervision markers. The daemon also
+removes the same Git variables when it runs Git commands. Provider configuration
+and credential variables stay in the inherited environment. To change the
 environment, restart the daemon.
 
 If Claude exceeds the control-wait event backlog limit during initialization
@@ -856,10 +860,58 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   adopted descendants within a bounded cleanup period. A provider that does not
   answer the shutdown is killed first, so its detached descendants are adopted
   and stopped too. Processes that were already children of `dgc daemon run`
-  when it started are left alone. Descendants whose credentials changed (for
-  example through `sudo`) cannot be killed and are only logged. After SIGKILL,
-  OOM or a crash, surviving descendants may be reparented outside the daemon
-  and classified as user connections by the next daemon.
+  when it started are left alone. The warning count includes descendants the
+  daemon lacks permission to stop.
+- Managed children inherit `DGC_SUPERVISED=1`. In an environment with a nonempty
+  marker, commands can connect to an existing daemon. Autostart, `dgc daemon
+  start`, and `dgc daemon run` cannot launch one. A process can clear the marker,
+  so startup also checks the previous generation. Containment addresses
+  accidental survivors. The trust boundary remains the UID. A process with
+  your UID can leave a cgroup when it has permission to migrate or append
+  `{"clean":true}` to the generation journal. Deleting or corrupting the
+  journal has the same effect: the next daemon no longer recognizes the old
+  generation cgroup, so processes inside it are not stopped or restricted and
+  the cgroup is left in place.
+- The daemon records its managed children in a private, 0600 generation file.
+  On restart it takes the instance lock and attempts to stop the previous
+  generation before binding the socket. Recovery ignores records from a
+  different boot or a live daemon. If the stop budget expires, the daemon warns
+  and starts serving while keeping surviving processes on record. `resume`
+  reports the PID of a surviving process for that agent and can be retried
+  after the process exits. An error naming `generation.jsonl` indicates a
+  journal that dgc could not safely open or update, for example a symlink.
+- On Linux with usable cgroup v2 delegation, the daemon moves its managed
+  children into a generation cgroup before exec. This covers descendants that
+  used `setsid`. Before cleanup, startup moves the daemon out of enclosing
+  cgroups recorded for its state root. Its destination is the parent of the
+  outermost recorded group. An enclosing group belonging to another state
+  root still contains the daemon and any new generation cgroup it creates.
+  If migration fails, status reports `process groups (nested)` and the
+  recorded cgroups get supervised access.
+- Linux recovery uses `cgroup.kill` when it can freeze the cgroup and verify
+  that each process's real and effective UIDs both match the daemon UID. When credentials
+  differ, including descendants that changed UID through `sudo`, recovery
+  signals only verified same-UID processes and warns with a count of the
+  processes it leaves running. When frozen, those individual SIGKILL signals
+  are sent before thawing. If such a mixed cgroup cannot be frozen, recovery
+  signals none of its processes and carries the cgroup over. Surviving
+  cgroups carry over across restarts.
+  Each new daemon checks them again and removes those that have emptied.
+  The current and tracked previous cgroups get supervised access. Ancestry
+  can identify a registered agent and apply its existing permissions.
+  When the daemon is tracking cgroups and cannot read a peer's membership,
+  the peer gets restricted access.
+- On macOS or when Linux cgroup containment is unavailable, the daemon warns
+  and uses recorded process groups. Linux sends a group signal when the leader
+  and observed members all have the daemon's UID, and otherwise checks and
+  signals individual members. macOS retains group signaling, and `sudo` may
+  relay the signal to root-owned children on macOS. Descendants that leave a group, for
+  example with `setsid`, can survive a crash. A group whose original leader
+  was already reaped can also survive when the daemon cannot verify its
+  identity. These survivors may connect as user processes after a restart.
+  `dgc daemon status` shows `containment: cgroup` or
+  `containment: process groups (REASON)`. JSON status exposes `containment.mode`
+  and `containment.reason`.
 - Unverified peers get read-only access. This includes an ancestor hidden by
   `hidepid`, an ancestry walk over 64 hops, a PID namespace mismatch, or an
   unavailable pidfd when the accept-time fallback cannot verify the peer.

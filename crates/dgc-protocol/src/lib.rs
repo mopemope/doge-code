@@ -9,6 +9,30 @@ pub mod methods;
 pub mod model;
 pub mod rpc;
 
+/// Repository-local environment variables reported by Git 2.56.1
+/// 'git rev-parse --local-env-vars', including indexed configuration pairs.
+pub fn is_git_repository_env(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | b"GIT_CONFIG"
+            | b"GIT_CONFIG_PARAMETERS"
+            | b"GIT_CONFIG_COUNT"
+            | b"GIT_OBJECT_DIRECTORY"
+            | b"GIT_DIR"
+            | b"GIT_WORK_TREE"
+            | b"GIT_IMPLICIT_WORK_TREE"
+            | b"GIT_GRAFT_FILE"
+            | b"GIT_INDEX_FILE"
+            | b"GIT_NO_REPLACE_OBJECTS"
+            | b"GIT_REPLACE_REF_BASE"
+            | b"GIT_PREFIX"
+            | b"GIT_SHALLOW_FILE"
+            | b"GIT_COMMON_DIR"
+    ) || key.starts_with(b"GIT_CONFIG_KEY_")
+        || key.starts_with(b"GIT_CONFIG_VALUE_")
+}
+
 /// Maximum stored agent ancestry supported by the daemon and MCP tools.
 pub const MAX_AGENT_DEPTH: u32 = 8;
 

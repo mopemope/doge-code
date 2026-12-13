@@ -2,8 +2,12 @@
 //! private Unix socket. Implemented in milestone M1.
 
 pub mod agent;
+#[cfg(target_os = "linux")]
+mod cgroup;
 pub mod config;
 pub mod events_log;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod generation;
 pub mod handlers;
 mod handoff;
 pub mod lock;
@@ -34,14 +38,21 @@ pub async fn run_daemon_process(
         spawn_registry::linux::enable_subreaper()?;
         let mut reaper = tokio::task::JoinSet::new();
         reaper.spawn(spawn_registry::linux::reap_orphans());
-        server::run_daemon_with_cleanup(paths, config, shutdown, async {
+        server::run_daemon_with_cleanup(paths, config, shutdown, true, async {
             reaper.shutdown().await;
             spawn_registry::linux::stop_orphans().await
         })
         .await
     }
-    #[cfg(not(target_os = "linux"))]
-    run_daemon(paths, config, shutdown).await
+    #[cfg(target_os = "macos")]
+    {
+        server::run_daemon_with_cleanup(paths, config, shutdown, true, std::future::ready(Ok(())))
+            .await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        run_daemon(paths, config, shutdown).await
+    }
 }
 
 /// Whether SIGHUP is currently ignored (an inherited `SIG_IGN`, as under

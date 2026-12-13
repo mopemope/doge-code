@@ -70,9 +70,18 @@ Do not weaken these.
 - All child processes in dgc-daemon go through `spawn_registry`. Linux's
   dedicated daemon reaps only unregistered children; graceful shutdown aborts
   stuck actors, then kills adopted orphans (never inherited children).
+  Managed children inherit `DGC_SUPERVISED=1`, which blocks daemon autostart and
+  explicit daemon launch from that environment. The dedicated daemon attempts
+  to stop the previous generation's processes after taking the instance lock
+  and before binding the socket. On Linux, migration and cgroup recovery use
+  only validated generation cgroups recorded for this state root. A daemon
+  stays within any enclosing generation cgroup that belongs to a different
+  state root. Linux and macOS also use recorded process identities for
+  process-group cleanup.
 - dgc never reads, stores or forwards provider credentials. Providers inherit
-  the daemon's environment (an on-demand daemon inherits the environment of the
-  command that started it); client environments are never sent over the socket.
+  the daemon's environment. An on-demand daemon starts in `/` and inherits its
+  caller's environment with repository variables and child markers removed.
+  Client environments are never sent over the socket.
 - `tracing` (and so `daemon.log`) never carries prompts, agent or permission
   text, `dgc.json` contents, script commands or script output. Use IDs, script
   names, states and error kinds. Agent and permission text is stored in the

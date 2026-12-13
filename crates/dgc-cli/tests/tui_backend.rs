@@ -25,7 +25,7 @@ use common::{
     CLAUDE_VERSION, CODEX_VERSION, TestEnv, assert_success, scenario, stdout, write_script,
     write_wrapper,
 };
-use dgc_client::Client;
+use dgc_client::{AutostartPolicy, Client};
 use dgc_daemon::paths::DaemonPaths;
 use dgc_protocol::PROTOCOL_VERSION;
 use dgc_protocol::event::{AgentEvent, EventKind};
@@ -88,7 +88,7 @@ impl Harness {
         write_script(
             &exe,
             &format!(
-                "#!/bin/sh\nunset DGC_LOG\nDGC_STATE_ROOT='{}' exec '{}' \"$@\"\n",
+                "#!/bin/sh\nunset DGC_LOG DGC_SUPERVISED DGC_WORKSPACE_ID DGC_WORKSPACE_PATH DGC_SCRIPT_NAME\nDGC_STATE_ROOT='{}' exec '{}' \"$@\"\n",
                 env.dir.path().display(),
                 env!("CARGO_BIN_EXE_dgc")
             ),
@@ -172,7 +172,11 @@ impl Harness {
     }
 
     fn start_backend(&self) -> (mpsc::UnboundedSender<Effect>, mpsc::Receiver<AppEvent>) {
-        Backend::start(self.env.paths.clone(), self.exe.clone())
+        Backend::start_with_policy(
+            self.env.paths.clone(),
+            self.exe.clone(),
+            AutostartPolicy::Allowed,
+        )
     }
 }
 
@@ -768,7 +772,7 @@ async fn backend_coalesces_queued_snapshot_requests() {
             }
         },
     );
-    let (fx, mut rx) = Backend::start(paths, no_exe());
+    let (fx, mut rx) = Backend::start_with_policy(paths, no_exe(), AutostartPolicy::Allowed);
     assert_eq!(
         next_event(&mut rx).await,
         AppEvent::Connection(ConnectionState::Connected)
@@ -819,7 +823,7 @@ async fn backend_reports_a_snapshot_it_cannot_load() {
         ))),
         _ => Some(Ok(json!({}))),
     });
-    let (fx, mut rx) = Backend::start(paths, no_exe());
+    let (fx, mut rx) = Backend::start_with_policy(paths, no_exe(), AutostartPolicy::Allowed);
     let mut state = AppState::default();
     let connected = next_event(&mut rx).await;
     assert_eq!(connected, AppEvent::Connection(ConnectionState::Connected));
@@ -855,7 +859,7 @@ async fn backend_waits_a_second_before_reconnecting_after_a_lost_snapshot() {
         PROJECT_LIST => Some(Err(RpcError::new(METHOD_NOT_FOUND, "no projects today"))),
         _ => Some(Ok(json!({}))),
     });
-    let (fx, mut rx) = Backend::start(paths, no_exe());
+    let (fx, mut rx) = Backend::start_with_policy(paths, no_exe(), AutostartPolicy::Allowed);
     let mut state = AppState::default();
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut connected = 0;
@@ -893,7 +897,8 @@ async fn backend_gives_up_on_a_daemon_that_does_not_answer() {
         read: limit,
         mutating: limit,
     };
-    let (fx, mut rx) = Backend::start_with_timeouts(paths, no_exe(), timeouts);
+    let (fx, mut rx) =
+        Backend::start_with_timeouts(paths, no_exe(), timeouts, AutostartPolicy::Allowed);
     assert_eq!(
         next_event(&mut rx).await,
         AppEvent::Connection(ConnectionState::Connected)
@@ -950,7 +955,8 @@ async fn backend_gives_mutating_calls_longer_than_reads() {
         read: Duration::from_millis(300),
         mutating: Duration::from_secs(5),
     };
-    let (fx, mut rx) = Backend::start_with_timeouts(paths, no_exe(), timeouts);
+    let (fx, mut rx) =
+        Backend::start_with_timeouts(paths, no_exe(), timeouts, AutostartPolicy::Allowed);
     assert_eq!(
         next_event(&mut rx).await,
         AppEvent::Connection(ConnectionState::Connected)

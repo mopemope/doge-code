@@ -9,6 +9,7 @@
   / [M6](../superpowers/plans/2026-11-27-orchestrator-m6-mcp-subagents.md)
   / [不足機能の実装計画（2026-12-12）](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)
   / [WP5](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)
+  / [WP2](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)
   （M2 以降の計画は、前のマイルストーン完了時に作成する）
 
 ## 運用ルール
@@ -28,7 +29,11 @@
   - WP1 の残る決定は、`--mode` 省略時に dgc が明示的な `--permission-mode` を渡すか。現行の起動ではリポジトリの `permissions.defaultMode: acceptEdits` が適用されうる。dgc は観測したモードを警告する。
   - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜4 完了。タイトル・ラベル上限、一覧ページング、ユーザー専用の明示 purge、保持期間を実装した。プロトコル 6 の適用にはデーモンの再起動が必要。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。独立レビュー対応を完了した。purge を対象ごとの排他と応答予算に変更し、成功したスケジュール実行の任意アーカイブ、一覧の遅延読み込み、起動時のバックグラウンド処理、購読終了を実装した。
     - 2026-12-13 の再レビュー対応を完了。中断したスケジュール実行は調査用に残す。purge の退避と記録削除の順序をディレクトリ同期で永続化し、起動時の復元をテストした。`dgc purge --dry-run` の人間向け出力を `would purge ID` と `N would be purged, M skipped (dry run)` に変え、削除したと読めないようにした。
-    - WP5 の macOS CI で 28,000 件の purge が応答待ちの 10 秒を超えた。ディレクトリ同期を最大 256 件にまとめ、負荷テストの 2 つの purge 呼び出しには 120 秒の待ち時間を設定した。次は WP5 の PR で CI（macOS を含む）を再確認する。
+    - WP5 の macOS CI で 28,000 件の purge が応答待ちの 10 秒を超えた。ディレクトリ同期を最大 256 件にまとめ、負荷テストの 2 つの purge 呼び出しには 120 秒の待ち時間を設定した。
+    - WP5 は [PR #200](https://github.com/mopemope/doge-code/pull/200) で 2026-12-13 に develop へマージされた（`22d5b70`、macOS を含む CI 7 ジョブ成功）。
+  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。Task 2 完了。ソケットの bind 前に世代記録を照合して前世代を止め、確認済みの生存プロバイダがいれば resume を拒否する。Task 3 完了。Linux の委譲済み cgroup で子の移動、前世代の停止、残存 cgroup の接続制限を確認した。Task 4 完了。README・開発ガイドを更新し、実地確認でループの自動起動を防ぎ、後継デーモンの受付前に停止することを確認した。
+    - 2026-12-14 の独立レビュー対応。Linux では後継デーモンを旧 cgroup の外へ移してから回収する。回収できない cgroup の接続制限と記録を次の起動へ引き継ぐ。稼働中の元デーモンと別ブートの記録を守り、世代ファイルを圧縮する。macOS と FreeBSD のビルド条件を修正した。
+    - 2026-12-14 の再レビュー対応。現状態ルートの記録にある cgroup だけを移動・回収・接続分類の対象にした。Linux のプロセスグループ停止を修正し、凍結中の個別停止を実機で確認した。TUI のテストに明示的な起動ポリシーを渡す。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -44,7 +49,7 @@
 - Part 2 の受け入れで、信頼済みの `dgc.json` を変更した場合の起動拒否を `script_file_changed` に揃えた。初回の未信頼は `script_untrusted`。両方に信頼コマンドの案内を表示する。
 - Part 2 で Claude 2.1.334 と Codex 0.173.0 の dgc 経由の受け入れ A〜H を確認した。不正モデル、Claude の UUID 付き入力と開始前中断、MCP の親子承認、TUI の承認制限を確認済み。未観測の中断順序は下表に記録した。
 - 次はフェーズ A の保留項目を扱う。Codex の `rpc_failed` がクライアントと 0600 の `events.jsonl` に残すエラー文と、idle 送信時の `user (queue)` 表示を確認する。その後、フェーズ B の方式を決める。
-- 2026-12-02 に読み取りのみの監査を 3 本行い、保留台帳に無い改善候補を優先度付きで記録した。高 2 のソケット認可は対応済み。高の残件はエージェントレコード削除と一覧の応答上限、デーモン異常終了時の孤児プロセス、権限待ちの通知、ログ前方ページの全走査。[改善候補](improvements.md)
+- 2026-12-02 に読み取りのみの監査を 3 本行い、保留台帳に無い改善候補を優先度付きで記録した。高 2 のソケット認可は対応済み。高の残件は権限待ちの通知とログ前方ページの全走査。エージェントレコード削除と一覧の応答上限は WP5、デーモン異常終了時の生存プロセスは WP2 で対応した。[改善候補](improvements.md)
 
 ### フェーズ A の保留指摘の整理（2026-11-28）
 
@@ -163,6 +168,15 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
+- 2026-12-14（WP2、再レビューの R1）: 状態ルートの現在・繰越記録にある cgroup だけを、移動・回収・接続分類の対象にする。移動先は最も外側にある記録済み cgroup の直接の親。未記録の世代 cgroup は越えず、デーモンと新しい世代 cgroup をその配下に置く。名前は `dgc-` と小文字16進32桁が一致するときだけ世代 cgroup として扱う。
+- 2026-12-14（WP2、再レビューの R5・N9）: macOS のブート照合は `kern.bootsessionuuid` を使い、取得できない場合や旧時刻形式では PID と開始時刻で照合する。macOS 実機では未検証。Linux で凍結された混在グループは確認済み同一 UID の PID に凍結中の SIGKILL を送ってから解除する。凍結確認に失敗した混在グループは引き継ぐ。
+
+- 2026-12-14（WP2、独立レビュー）: Linux の一括停止は、cgroup を凍結して全 PID の実 UID・実効 UID がデーモンと一致した場合に限る。異なる資格情報または未確認のプロセスは保持し、件数を警告する。個別停止の対象は同じ UID と開始時刻を確認したプロセスに限る。
+- 2026-12-14（WP2、独立レビュー）: 起動時の停止予算を使い切っても起動を中止しない。警告し、確認済みの生存プロセスは再開ガードに残す。回収できない cgroup はリストで次世代へ引き継ぎ、空になったときに削除する。自身を囲む cgroup からの移動に失敗した場合は `process groups (nested)` とし、接続を監督下として扱う。包囲 cgroup の扱いは再レビューの R1 で更新した。
+
+- 2026-12-13（WP2、実装）: 「cgroup＋記録で段階的」を適用した。ソケットプロトコル 6 は継続し、`daemon.status` への応答項目を追加した。回収済みのリーダーと PGID の同一性を証明できない場合は終了させない。確認済みの生存プロバイダの記録は再起動をまたいで保持する。リンクは拒否する。cgroup の引き継ぎと停止予算の扱いは独立レビューで更新した。
+
+- 2026-12-13（WP2、ユーザーの選択）: 異常終了後の生存プロセスは段階的に収容する。Linux で子 cgroup を作れる場合は、監督下の子を世代ごとの cgroup に入れ、起動時に前世代を `cgroup.kill` で止め、その cgroup からの接続を監督下として扱う。作れない環境と macOS では、0600 の世代記録（pid、開始時刻、pgid）で前世代のプロセスグループを止め、警告を出す。systemd には依存しない。どの方式でも、監督下の環境からの自動起動を拒否し、自動起動するデーモンは `/` に移ってリポジトリ固有の環境変数を引き継がない。旧世代のプロバイダが生存中のエージェントは resume しない。
 - 2026-12-12（WP5 レビュー、起動と一覧）: 時計が最新の作成時刻より遅い場合は補完と保持処理を次回へ送る。接続を受け付けながら補完と初回保持処理を実行する。一覧はカーソルより後のファイル名を並べ、ページに必要な記録だけを開く。子孫判定は保存済みの親 ID を使う。クライアントは同値・降順カーソルを拒否する。
 
 - 2026-12-12（WP5 レビュー、スケジュール）: 新規エージェント用スケジュールに `archive_when_done`（既定 false）を保存する。成功して idle から停止したときだけ、同じ排他内で通常のアーカイブ処理を行う。失敗・中断は調査用に残す。
@@ -851,6 +865,67 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-14 WP2 最終確認（Linux、Rust 1.99.0）。独立レビュー 3 回目で重要な指摘なし。レビュアーの `foreign2.sh` を修正済みのデバッグ版で再実行し、別状態ルートのデーモン B が A の世代 cgroup に残り、A の SIGKILL と再起動の後に終了した（`alive=no`）。`bypass.sh` では後継が記録済みの旧 cgroup の外へ移り、脱出したプロセスが終了した。実行後にプロセスと `dgc-*` cgroup は残らなかった。`bash scripts/verify.sh rust`（fmt・Clippy・969 件）、`guidance`、`tui-deps`、`msrv` が成功。軽微な指摘のうち、世代ファイルの削除・破損時の扱いと、凍結できない混在 cgroup の扱いを README に記載し、配線テストの不足を improvements の低に記録した。macOS と実プロバイダでの実行は未実施。
+
+- 2026-12-14 WP2 再レビューの Linux 実地確認。
+  - 端末の cgroup 配下に一時的な世代名の cgroup を作り、そこへ移したシェルで `cargo test --locked -p dgc-cli --test daemon_cli`。32 件成功、失敗 0、残存する世代 cgroup 0。シェルを戻して試験用 cgroup を削除した。
+  - `forkrace.sh` の隔離コピーを修正版で 3 回実行。各回とも停止後のリーダーとグループメンバーは 0、残留記録も 0。`unitname.sh` の隔離コピーは `dgc-reviewtest-…scope` 内で `containment: cgroup`、停止後に試験用 scope は残らなかった。
+  - Linux 7.3.8-1-cachyos-bore の一時 cgroup を凍結し、専用の `sleep` に SIGKILL。凍結を解除する前に終了コード -9、`frozen 1`、`populated 0` を確認。試験コードと cgroup を削除した。
+  - `foreign2.sh` と `bypass.sh` は未実行。専用の統合テストで、未記録の包囲 cgroup に後継デーモンと子が残り、包囲 cgroup の停止で双方が終了すること、記録済みの旧 cgroup からは移動して回収することを確認した。
+  - `bash scripts/verify.sh test cgroup` は 22 件成功、`bash scripts/verify.sh test generation::tests` は 8 件成功。旧方針での外側 cgroup の参照、名前判定、旧ブート時刻、圧縮失敗時の即時再試行、グループシグナル判定、凍結解除順、パイプの EMFILE は修正前に各 1 件失敗し、修正後に通過した。
+  - 隔離したソースに `runmut2.sh` の対応する変異を適用した。凍結確認の省略、未確認 PID がいても一括停止、凍結解除の省略、実 UID のみの比較、世代からの移動無し、未記録 cgroup の誤分類の再導入、Linux グループのシグナル無し、常に clean、繰越無し、ブート照合無し、稼働中デーモンの照合無しの 11 件をすべて検出した。
+  - 通常の `bash scripts/verify.sh rust` と `DGC_SUPERVISED=1 cargo test --locked --workspace` はともに 969 件成功、失敗 0、ignored 3。`cargo fmt --all`、`bash scripts/verify.sh guidance`（ガイド・ログ検査と Python 40 件）、`bash scripts/verify.sh tui-deps`、`bash scripts/verify.sh msrv`（Rust 1.94.0）、`git diff --check` も成功。
+  - stable 1.100.1 と `RUSTC_BOOTSTRAP=1 cargo check --locked -Zbuild-std --workspace --all-targets --target <ターゲット>` で `aarch64-apple-darwin` と `x86_64-unknown-freebsd` が警告なしで成功。macOS は同条件の `cargo clippy … -- -D warnings` も成功。両 OS での実行は未検証。
+  - `pgrep -af 'dgc daemon run|dgc-fake-provider|sleep 3'` と cgroup の `find` は出力なし。`systemctl --user list-units 'dgc-*'` は 0 件。
+
+- 2026-12-14 WP2 独立レビューの Linux 収容対応。
+  - `bash scripts/verify.sh test cgroup` が 14 件成功。移動先の選択、移動拒否、実 UID・実効 UID、資格情報の混在、ピアの cgroup を読めない場合の判定は修正前の方針で各 1 件失敗した。専用デーモンを旧 cgroup 内で起動した統合テストで、移動後に `setsid` の子と旧 cgroup が消えることを確認した。
+  - 変更を一時的に外したテストでは、`generation_cleanup_failure_does_not_write_clean`、`startup_stops_previous_generation_process_groups`、`cgroup_remains_classified_across_restarts`、`migration_feedback_retries_interrupted_read` が各 1 件失敗。復元後はすべて成功。`bash scripts/verify.sh test generation_prunes_only_retired_records_that_are_gone` は修正前 1 件失敗、修正後 1 件成功。
+  - `bash scripts/verify.sh test startup_preserves_live_generation_owner` は 1 件成功。再ビルド後に一時ディレクトリへ隔離した `copy.sh` でも、2 台目の起動後に元のスクリプトが生存し、元デーモンの記録を無視した警告が出た。両デーモンを停止して一時ディレクトリを削除した。
+  - 元の `bypass.sh` は未実行。旧 cgroup 内から後継デーモンを起動する防御側の統合テストと、権限を変更しない移動拒否の注入で確認した。
+  - 最終検証は `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt・Clippy・Rust 957 件成功、失敗 0、ignored 3）、`bash scripts/verify.sh guidance`（ガイド、ログ検査、Python 40 件成功）、`bash scripts/verify.sh tui-deps`、`bash scripts/verify.sh msrv`（Rust 1.94.0 の locked check）、`git diff --check` が成功。`DGC_SUPERVISED=1 cargo test -p dgc-cli --test daemon_cli` は 31 件成功。
+  - stable 1.100.1 と `RUSTC_BOOTSTRAP=1 cargo check --locked -Zbuild-std --workspace --all-targets --target <ターゲット>` で `aarch64-apple-darwin` と `x86_64-unknown-freebsd` が成功。FreeBSD は UID 限定経路の未使用分岐で警告 1 件。両 OS の実行テストは未実施。
+  - 全体スイート後の `pgrep -af 'dgc daemon run|dgc-fake-provider|sleep 3'` は出力なし（終了 1）。`find /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup) -maxdepth 2 -name 'dgc-*'` は出力なし（終了 0）。
+
+
+- 2026-12-13 WP2 独立レビュー対応。別ブートや稼働中の所有デーモンの記録を除外し、起動の停止予算を超えても生存記録を保持して起動する。可変引数の ABI と対象 OS の条件、Git 環境の除去リスト、テスト呼び出しの目印を修正した。
+  - 修正前は `bash scripts/verify.sh test <名前>` の `generation_ignores_live_owner_records`、`generation_ignores_previous_boot_records`、`generation_timeout_preserves_live_records`、`generation_compacts_stale_group_records`、`spawned_daemon_runs_from_root_without_repo_env`、`generation_file_is_private_and_never_follows_symlinks`、`resume_refuses_while_previous_provider_survives` が各 1 件失敗した。
+  - 修正後は `bash scripts/verify.sh test generation::tests` が 5 件成功。クライアント環境、世代ファイル、プロセスグループ停止、再開拒否の各フィルターは各 1 件成功。`DGC_SUPERVISED=1 cargo test -p dgc-cli --test daemon_cli` は修正前 18 件成功・10 件失敗、修正後 28 件成功。
+
+- 2026-12-13 WP2 Task 4 実地確認（Linux 7.3.8、実プロバイダなし）。
+  - `cargo build --locked -p dgc-cli` でデバッグ版を作成した。一時 Git リポジトリに `dgc.json` を書き、0.5 秒ごとに一覧 RPC を呼ぶスクリプトを起動した。cwd は `/tmp/claude-1000/s/591299224842/scratchpad/wp2-field/repo`。同じ親の `root` を `DGC_STATE_ROOT`、`home` を HOME、Git だけを置いた `bin` を PATH に指定した。
+  - `/usr/bin/git init -q -b main`、ビルド済み `dgc daemon run`、`dgc --json daemon status`、`dgc --json project add /tmp/claude-1000/s/591299224842/scratchpad/wp2-field/repo`、`dgc --json workspace create --project prj_01a26fc59a437452baa4ccf8a2774b4f`、`dgc script trust --yes --workspace ws_01a26fc59a4875cfa4c8f15d75c86cc6`、`dgc script start loop --workspace ws_01a26fc59a4875cfa4c8f15d75c86cc6`。最初の収容方式は `cgroup`。ループの `dgc script ls --workspace "$DGC_WORKSPACE_ID"`（0.5 秒間隔）は `FORBIDDEN` を 2 回記録。
+  - `kill -KILL 1009700` 後もループは生存した。自動起動拒否を 5 回記録し、ロックの PID は変わらず、ソケットに接続できなかった。端末からの `dgc ls` は 0.058 秒で成功。その時点でループとプロセスグループは消滅し、旧 cgroup も削除済み。続く `dgc --json daemon status` は PID 1010144、方式 `cgroup`。ループの成功は 0 回。
+  - `dgc daemon stop` 後、両デーモンとループの生存プロセス、旧新の cgroup は 0 件。実地ディレクトリは削除済み。
+  - 最終検証は `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt・Clippy・Rust 942 件成功、失敗 0、ignored 3）、`bash scripts/verify.sh guidance`（ガイド、ログ検査、Python 40 件成功）、`bash scripts/verify.sh tui-deps`、`bash scripts/verify.sh msrv`（Rust 1.94.0 の locked check）、`git diff --check` が成功。実プロバイダと macOS は未実行。
+  - スイート後の `pgrep -af 'dgc daemon run|dgc-fake-provider|sleep 3'` は出力なし（終了 1）。`find /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup) -maxdepth 2 -name 'dgc-*'` は出力なし（終了 0）。
+
+- 2026-12-13 WP2 Task 3（Linux、Rust 1.99.0、cgroup v2 委譲あり）。
+  - `bash scripts/verify.sh test cgroup_contains_setsid_escapes` は修正前に cgroup 未対応で 1 件失敗、修正後は `setsid` の子も再起動時に停止して 1 件成功。
+  - `bash scripts/verify.sh test cgroup_peer_is_supervised` は修正前に cgroup 未対応で CLI 1 件失敗。`bash scripts/verify.sh test cgroup::tests::cgroup_peer_is_supervised` は修正前に同一パスの照合で 1 件失敗。分類の変更だけ無効化すると `bash scripts/verify.sh test cgroups::cgroup_peer_is_supervised` で旧 cgroup の接続が成功して 1 件失敗。復元後は `bash scripts/verify.sh test cgroup_peer_is_supervised` が 2 件成功。
+  - `bash scripts/verify.sh test cgroup_path_validation_rejects_foreign_paths` は修正前に拒否の警告がなく CLI 1 件失敗。`bash scripts/verify.sh test cgroup::tests::cgroup_path_validation_rejects_foreign_paths` は修正前に範囲外のパスが受理されて 1 件失敗。修正後は CLI と単体の計 2 件成功。
+  - `bash scripts/verify.sh test cgroup_is_removed_on_clean_shutdown` は修正前に cgroup 未対応で 1 件失敗、修正後は cgroup を削除して 1 件成功。
+  - `bash scripts/verify.sh test falls_back_to_process_groups_when_cgroup_unavailable` は書き込み拒否の注入で修正前に理由が `unsupported` になり 1 件失敗、修正後は `permission_denied` と警告 1 回を確認して 1 件成功。
+  - 全体テストの spawn 検査が収容状態の `.status()` と cgroup モジュールのコマンド型を検出した。名前を変え、`pre_exec` の設定を `spawn_registry` に移した。`bash scripts/verify.sh test socket_auth_daemon_uses_managed_spawn_only` は 1 件成功、上記の Task 3 の 5 フィルターは再実行で計 7 件成功。
+  - `cargo test --locked -p dgc-cli --test daemon_cli survivor::cgroups -- --nocapture` は 4 件成功（環境による早期終了なし）。`cargo fmt --all`、`bash scripts/verify.sh guidance`（ガイド、ログ検査、Python 40 件）、`git diff --check` は成功。
+
+- 2026-12-13 WP2 Task 2（Linux、Rust 1.99.0、偽 CLI のみ）。
+  - `bash scripts/verify.sh test startup_stops_previous_generation_process_groups` は修正前に SIGKILL 後のスクリプトが再起動後も生存して 1 件失敗、修正後はスクリプトとターン中の偽プロバイダが停止して 1 件成功。
+  - `bash scripts/verify.sh test startup_ignores_reused_pids` は修正前に旧記録が置き換わらず 1 件失敗、修正後は開始時刻が異なる `sleep` が生存して 1 件成功。
+  - `bash scripts/verify.sh test clean_shutdown_leaves_nothing_to_stop` は修正前に世代ファイルがなく 1 件失敗、修正後は clean で終わる記録の PID が生存して 1 件成功。
+  - `bash scripts/verify.sh test resume_refuses_while_previous_provider_survives` は修正前に生存中に再開して 1 件失敗、修正後は `INVALID_STATE` と PID を返し、終了後に再開して 1 件成功。
+  - `bash scripts/verify.sh test generation_file_is_private_and_never_follows_symlinks` は修正前にリンクがあっても bind して 1 件失敗、修正後は bind 前に拒否し通常時は 0600 で 1 件成功。
+  - `bash scripts/verify.sh test daemon_status_reports_containment` は修正前に方式がなく 1 件失敗、修正後は JSON と人間向け表示を確認して 1 件成功。
+  - `cargo fmt --all` と `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` は成功。
+  - 起動時点ですでに回収されたリーダーは、PGID が使用中でも元のグループの同一性を証明できない。件数を警告し、その PGID にシグナルは送らない。現行の `agent.send` は停止中に起動せず `INVALID_STATE` を返すため変更しない。
+
+- 2026-12-13 WP2 Task 1（Linux、Rust 1.99.0、偽 CLI のみ）。
+  - `bash scripts/verify.sh test supervised_environment_does_not_autostart` は修正前に `ls` が成功して 1 件失敗、修正後は 1 件成功。
+  - `bash scripts/verify.sh test daemon_start_refuses_supervised_environment` は修正前にソケットを bind して 1 件失敗、修正後は 1 件成功（`start`、`run`、`run --detach`）。
+  - `bash scripts/verify.sh test spawned_daemon_runs_from_root_without_repo_env` は修正前に cwd が呼び出し元で 1 件失敗、修正後は 1 件成功（相対指定の状態ルートでも確認）。
+  - `bash scripts/verify.sh test supervised_children_receive_marker` は修正前にプロバイダの目印が空で 1 件失敗、修正後は 1 件成功（偽プロバイダ、スクリプト、バージョンプローブ）。
+  - `cargo fmt --all` と `bash scripts/verify.sh guidance`（ガイド、ログ検査、Python 40 件）成功。
 
 - 2026-12-13 PR #200 の macOS CI。`b26000d` 以降、`purge_bounds_large_dry_run_and_real_batches` は通ったが、`accepts_connections_while_backfilling_archive_times` が補完完了の 10 秒待ちで失敗した（run 49116839353）。3,000 件の書き直しは、各書き込みでファイルとディレクトリを `F_FULLFSYNC` するため遅い。大量の記録を書くテストだけ `BULK_WAIT`（120 秒）にした。Linux では両テストとも成功。
 

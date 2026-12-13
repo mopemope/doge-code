@@ -2,6 +2,9 @@
 //! test its own `DGC_STATE_ROOT` and stops the daemon it started.
 
 mod common;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "daemon_cli/survivor.rs"]
+mod survivor;
 
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};

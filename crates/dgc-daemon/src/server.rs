@@ -37,6 +37,8 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use crate::agent::{AgentError, AgentManager};
 use crate::clip_error_detail;
 use crate::config::{ConfigError, DaemonConfig};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::generation::Generation;
 use crate::handlers;
 use crate::lock::{InstanceLock, LockError};
 use crate::paths::{DaemonPaths, PathsError, ensure_private_dir};
@@ -47,6 +49,9 @@ use crate::provider::codex::CodexAdapter;
 use crate::provider::resolve::resolve_providers;
 use crate::schedule::{ScheduleManager, localtime::SystemClock};
 use crate::script::{STOP_GRACE, ScriptManager};
+use crate::spawn_registry;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::spawn_registry::GenerationGuard;
 use crate::store::{Store, StoreError};
 use crate::subscription::Subscriptions;
 use crate::time::{now_rfc3339, rfc3339_before_at};
@@ -94,6 +99,9 @@ pub enum DaemonError {
     Store(#[from] StoreError),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[error("generation.jsonl: {0}")]
+    Generation(#[source] io::Error),
     #[error("{} exists and is not a socket; refusing to replace it", .0.display())]
     SocketPathOccupied(PathBuf),
 }
@@ -331,6 +339,7 @@ impl DaemonDispatcher {
             path_env: std::env::var_os("PATH")
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            containment: Some(spawn_registry::containment()),
         };
         serde_json::to_value(status)
             .map_err(|err| RpcError::new(INTERNAL, format!("cannot encode status: {err}")))
@@ -344,19 +353,33 @@ pub async fn run_daemon(
     config: DaemonConfig,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), DaemonError> {
-    run_daemon_with_cleanup(paths, config, shutdown, std::future::ready(Ok(()))).await
+    run_daemon_with_cleanup(paths, config, shutdown, false, std::future::ready(Ok(()))).await
 }
 
 pub(crate) async fn run_daemon_with_cleanup(
     paths: DaemonPaths,
     config: DaemonConfig,
     shutdown: watch::Sender<bool>,
+    dedicated: bool,
     cleanup: impl Future<Output = io::Result<()>>,
 ) -> Result<(), DaemonError> {
     let started_at = now_rfc3339();
     config.validate()?;
     ensure_private_dir(&paths.state_dir)?;
     let _lock = InstanceLock::acquire(&paths.state_dir)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = dedicated;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let generation = if dedicated {
+        let state_dir = paths.state_dir.clone();
+        let started = tokio::task::spawn_blocking(move || Generation::begin(&state_dir))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(DaemonError::Generation)?;
+        Some(GenerationGuard::install(started))
+    } else {
+        None
+    };
     let store = Arc::new(Store::open(&paths.state_dir)?);
     let workspaces = Arc::new(WorkspaceManager::new(
         Arc::clone(&store),
@@ -385,12 +408,19 @@ pub(crate) async fn run_daemon_with_cleanup(
     }
 
     let providers = resolve_providers(&config, std::env::var_os("PATH").as_deref()).await;
-    let agents = Arc::new(AgentManager::new(
+    let agents = AgentManager::new(
         Arc::clone(&store),
         paths.clone(),
         config.clone(),
         adapters(&providers),
-    ));
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let agents = if dedicated {
+        agents.with_previous_providers(spawn_registry::previous_providers())
+    } else {
+        agents
+    };
+    let agents = Arc::new(agents);
     let startup_trash = agents.recover_purge_trash().unwrap_or_else(|err| {
         tracing::warn!(
             error_kind = err.kind(),
@@ -440,6 +470,10 @@ pub(crate) async fn run_daemon_with_cleanup(
         scripts: Arc::clone(&scripts),
         providers,
     });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let journal_task = generation
+        .as_ref()
+        .map(|_| tokio::spawn(maintain_generation(shutdown.subscribe())));
     accept_loop(listener, dispatcher, shutdown.subscribe()).await;
     agents.begin_shutdown();
     if trash_task.await.is_err() {
@@ -462,6 +496,20 @@ pub(crate) async fn run_daemon_with_cleanup(
     agents.shutdown_all(AGENT_SHUTDOWN_GRACE).await;
     // Retain the instance lock until the dedicated daemon finishes cleanup.
     let cleanup_result = cleanup.await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(task) = journal_task {
+        let _ = task.await;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let generation_result = match &generation {
+        Some(generation) => generation.finish(cleanup_result.is_ok()),
+        None => Ok(()),
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let generation_result: io::Result<()> = Ok(());
+    if let Err(error) = &generation_result {
+        tracing::warn!(error_kind = ?error.kind(), "could not finish process generation cleanup");
+    }
 
     match fs::remove_file(&paths.socket) {
         Ok(()) => {}
@@ -469,7 +517,26 @@ pub(crate) async fn run_daemon_with_cleanup(
         Err(err) => tracing::warn!(%err, "could not remove the socket file"),
     }
     tracing::info!("daemon stopped");
-    cleanup_result.map_err(DaemonError::from)
+    cleanup_result
+        .and(generation_result)
+        .map_err(DaemonError::from)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn maintain_generation(mut shutdown: watch::Receiver<bool>) {
+    let mut ticks = interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            _ = ticks.tick() => {
+                if tokio::task::spawn_blocking(spawn_registry::maintain_generation).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 async fn run_retention(

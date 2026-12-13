@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::peer::Pid;
 use crate::peer::linux::{process_info, registered_info};
 
-use super::{Registration, children};
+use super::{Registration, children, remove_registration};
 
 const SCAN_BATCH: usize = 256;
 const CLEANUP_BATCH: usize = 64;
@@ -150,7 +150,7 @@ fn stop_orphan(daemon: Pid, pid: Pid, refused: &mut HashSet<(Pid, u64)>) -> bool
             // Never signal or reap a registered child; its owner does.
             return process_info(pid).is_ok_and(|info| !info.exited);
         }
-        registered.remove(&pid);
+        remove_registration(&mut registered, pid);
     }
     // Recheck under the spawn/reap lock. An unowned direct child keeps its
     // PID until reaped, even if it exits while the signals are being sent.
@@ -230,7 +230,7 @@ impl Scanner {
         }
         self.last_registration = last;
         for pid in remove {
-            registered.remove(&pid);
+            remove_registration(&mut registered, pid);
         }
     }
 }
@@ -251,7 +251,7 @@ fn reap_one(pid: Pid) {
         if !original_gone(child) {
             return;
         }
-        registered.remove(&pid);
+        remove_registration(&mut registered, pid);
     }
     // SAFETY: this exact PID is unowned under the spawn lock. waitpid
     // cannot wait on a process outside the daemon's own children.

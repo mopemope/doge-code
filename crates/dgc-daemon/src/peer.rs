@@ -7,7 +7,15 @@ use std::io;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConnectionContext {
     User,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     Agent(AgentId),
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     Restricted,
 }
 

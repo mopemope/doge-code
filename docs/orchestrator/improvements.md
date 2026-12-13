@@ -7,7 +7,7 @@
 ## 高
 1. **対応済み（WP5）。** タイトルとラベルに上限を設け、CLI・TUI・MCP の一覧をページングした。アーカイブ済みの記録と状態ファイルはユーザー専用の `dgc purge` または任意の保持期間で削除できる。新規エージェント用スケジュールは `--archive-when-done` で成功した実行だけを自動アーカイブできる。未指定の実行と失敗は記録が残る。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)
 2. **対応済み。** Codex の `workspace-write` から AF_UNIX でデーモンに接続できることを確認した。監督下の接続はサーバーで読み取りと許可された子孫操作に制限し、Linux では孤児も subreaper で引き取る。観測・判断・検証は [PROGRESS](PROGRESS.md#監督プロセスからのソケット認可) を参照。
-3. <a id="daemon-abnormal-exit"></a> デーモンの異常終了（SIGKILL、OOM、クラッシュ）でプロバイダーやスクリプトが生存すると、再開時の二重起動や、次のデーモンでのユーザー扱いにつながる。Linux の正常停止（SIGTERM、SIGINT、SIGHUP、`daemon stop`）では、応答しないプロバイダーを止めてから孤児を回収する。異常終了に備えてデーモンごとの cgroup または systemd scope にプロセスを収容し、`cgroup.kill` を使った終了と起動時の残存回収を検討する。[決定事項](PROGRESS.md#決定事項) [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+3. <a id="daemon-abnormal-exit"></a> **対応済み（WP2）。** 監督下の子からの自動起動を拒否し、後継デーモンは接続受付前に前世代を止める。Linux では利用可能なら世代別 cgroup を使い、それ以外では開始時刻を照合したプロセスグループを使う。確認済みの旧プロバイダが生きている間は再開を拒否する。記録だけの方式では別グループに移った子や同一性を確認できないグループが残りうる。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md) [適用範囲](../../README.md#security-properties-and-limits)
 4. 権限待ち・完了の通知なし（`render.rs:427-450` は件数表示のみ）。方針: TUI のベル/OSC 9/777、明示設定時のみの `notify_command`（ID と種別だけ渡す）。
 5. 前方ページ読み出しが毎回ログ全体を JSON 解析し、std Mutex を保持（`events_log.rs:143-150,312-335`、`agent.rs:1223-1232`、`handlers.rs:268-281` は spawn_blocking なし）。`dgc logs` は O(n²)。方針: `since_seq >= last_seq` で即空、rotated の最終 seq で読み飛ばし、seq だけの軽量解析、spawn_blocking。
 
@@ -17,7 +17,7 @@
 - `resume --all`、stopped への send に案内（`agent.rs:1067-1083`）。
 - `workspace diff` と TUI の diff ビュー。archive の安全確認で「HEAD/統合先から到達可能」を許可（マージ済みでも `--force` が要る問題）。既存ブランチ/PR からの worktree 作成。
 - 複数行プロンプト（CLI `-`/`--file`、TUI `$EDITOR`）。`send --follow`、`dgc wait`。
-- 自動起動デーモンが起動シェルの env/cwd を継承（`dgc-client/src/lib.rs:283-314`）: `GIT_DIR`/`GIT_WORK_TREE`/`CLAUDECODE` がプロバイダへ。方針: `/` へ chdir、少数の denylist。
+- **対応済み（WP2）。** 自動起動デーモンの cwd は `/`。Git のリポジトリ文脈、Claude の入れ子目印、dgc の監督下の目印を継承対象から外した。
 - ソケット（XDG_RUNTIME_DIR）とロック（state dir）の食い違いで 15 秒後に原因不明の SpawnTimeout（`lib.rs:157-185`）。ロックに pid とソケットパスを記録して表示。
 - `git worktree add` 30 秒タイムアウト後にブランチ・ディレクトリ・`.git/worktrees` が残る（`workspace.rs:31,257-287,525-538`）。archive の削除タイムアウト後は非 force で拒否される（`workspace.rs:846-870`）。
 - `live` std Mutex を保持したまま fsync を伴う保存（`agent.rs:534-538,866-888,1033-1046,1151-1160`）。
@@ -27,6 +27,8 @@
 - 既存保留で優先度を上げるもの: `Client::call` 全体タイムアウトなし（M1 Task 6、`dgc mcp` に影響）、git タイムアウトが子孫を kill しない（Task 7）、lag 後のアイドル購読（Task 13）、biased select（Task 8）、systemd の cgroup 停止の注記（Task 14）。
 
 ## 低
+- WP2 の配線を守るテストが足りない（2026-12-14 の最終レビュー）。次の変異は全テストを通過した: TUI の `Backend::start` を自動起動許可に固定する、`stop()` の凍結中 SIGKILL 経路を無視する、`killpg` の判定結果を無視する（常に使う、使わない）、プロセスの再走査を外す、凍結できない混在グループにも個別シグナルを送る。いずれも現行の実装は正しいことを実機で確認済み。
+- 凍結できない混在 cgroup の警告は、資格情報の異なるプロセス数だけを数え、停止しなかった同 UID のプロセスを数えない。
 - Purge はスナップショット取得が 4 回競合すると、フォールバックで全件を `live` ロック内で読み取る。
 - 停止で中断された purge は `daemon_shutting_down` を返し、削除済み ID の一覧を返せない。RPC の purge ワーカーは停止時に明示的に join していない。
 - フィルタ付きの `agent.list` は、該当件数が少ないと残りの全記録を非同期ワーカー上で同期的に走査する。従来からある制約。

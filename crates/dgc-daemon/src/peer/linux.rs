@@ -6,7 +6,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::net::UnixStream;
 
 use super::{ConnectionContext, Pid, ProcessInfo, classify};
-use crate::spawn_registry::provider_for;
+use crate::cgroup::membership_path;
+use crate::spawn_registry::{cgroup_policy, provider_for};
 
 pub(crate) struct Peer {
     pid: Option<Pid>,
@@ -53,7 +54,12 @@ impl Peer {
         if proc_pid != Some(daemon) {
             return ConnectionContext::Restricted;
         }
-        match self.proof {
+        // Collect membership before the ancestry walk's final identity check.
+        let membership = self
+            .pid
+            .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
+        let (confined, active) = cgroup_policy(membership.as_deref().and_then(membership_path));
+        let context = match self.proof {
             PeerProof::PidFd(fd) => {
                 classify(self.pid, daemon, None, process_info, provider_for, || {
                     pidfd_alive(&fd)
@@ -69,8 +75,36 @@ impl Peer {
                 || true,
             ),
             PeerProof::Unavailable => ConnectionContext::Restricted,
-        }
+        };
+        apply_cgroup_policy(context, confined, active)
     }
+}
+
+fn apply_cgroup_policy(
+    context: ConnectionContext,
+    confined: Option<bool>,
+    active: bool,
+) -> ConnectionContext {
+    if (active && confined.is_none())
+        || (confined == Some(true) && context == ConnectionContext::User)
+    {
+        ConnectionContext::Restricted
+    } else {
+        context
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cgroup_membership_unavailable_is_restricted() {
+    assert_eq!(
+        apply_cgroup_policy(ConnectionContext::User, None, true),
+        ConnectionContext::Restricted
+    );
+    assert_eq!(
+        apply_cgroup_policy(ConnectionContext::User, None, false),
+        ConnectionContext::User
+    );
 }
 
 fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {

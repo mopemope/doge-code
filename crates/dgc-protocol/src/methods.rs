@@ -456,6 +456,54 @@ pub struct DaemonStatus {
     pub started_at: String,
     pub providers: Vec<ProviderStatus>,
     pub path_env: String,
+    /// Absent when talking to an older daemon with the same protocol version.
+    pub containment: Option<ContainmentStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainmentStatus {
+    pub mode: ContainmentMode,
+    pub reason: Option<ContainmentReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainmentMode {
+    Cgroup,
+    ProcessGroups,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainmentReason {
+    Unsupported,
+    PermissionDenied,
+    KillUnavailable,
+    CreateFailed,
+    MoveFailed,
+    Nested,
+}
+
+impl ContainmentReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::PermissionDenied => "permission_denied",
+            Self::KillUnavailable => "kill_unavailable",
+            Self::CreateFailed => "create_failed",
+            Self::MoveFailed => "move_failed",
+            Self::Nested => "nested",
+        }
+    }
+}
+
+impl ContainmentStatus {
+    pub const fn process_groups(reason: ContainmentReason) -> Self {
+        Self {
+            mode: ContainmentMode::ProcessGroups,
+            reason: Some(reason),
+        }
+    }
 }
 
 /// Default and maximum number of raw log bytes per response.
