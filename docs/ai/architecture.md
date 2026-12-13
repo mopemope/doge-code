@@ -33,7 +33,7 @@ Dependencies are deliberately few; adding one needs a reason in PROGRESS
 ## Daemon
 
 Dedicated startup order (`server.rs`, `run_daemon_with_cleanup`): instance
-lock → leave enclosing generation cgroups on Linux → attempt recovery of the
+lock → leave enclosing cgroups recorded for this state root on Linux → attempt recovery of the
 previous generation and replace its journal → store →
 bind the socket and set modes → resolve providers (`provider/resolve.rs`: configured
 absolute path or the daemon's own `PATH`, `--version` with a timeout) →
@@ -95,7 +95,10 @@ releases the lock.
   recovery, with an 8-second stop budget. Expiration preserves the records
   and allows startup. Linux uses `cgroup.kill` for a validated, frozen
   generation cgroup when every process has matching real and effective UIDs.
-  Individual Linux recovery signals verify both UIDs and process identity.
+  Individual signals in frozen groups are sent before thawing. Linux can
+  signal a recorded process group when its leader and observed members have
+  verified credentials. The fallback rescans and checks each identity and UID
+  before signaling it.
   Surviving cgroups are written to the next journal. A surviving process blocks
   resume of its agent until it exits.
   On Linux, the dedicated daemon is a subreaper. It reaps unregistered children by PID under
@@ -210,7 +213,10 @@ The trust boundary is the user's UID (design §9). The daemon uses a 0700 socket
 directory and 0600 socket, checks the peer UID on every connection, and opens
 no network listener. Within that UID, the socket authorization layer restricts
 supervised processes on Linux and macOS. Linux also checks cgroup membership at
-accept. A peer in the current or surviving previous cgroup keeps its registered
+accept. Only generation cgroups recorded for this state root are eligible
+for migration, stopping, and membership-based classification. Daemons and
+their new generation cgroups remain within enclosing foreign cgroups.
+A peer in the current or surviving previous cgroup keeps its registered
 agent context when ancestry proves it and otherwise receives restricted access.
 When the daemon is tracking cgroups, unreadable peer membership restricts access.
 Relays use their own process identity. Other Unix platforms use the UID check.

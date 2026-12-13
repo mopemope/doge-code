@@ -870,6 +870,12 @@
   - 端末の cgroup 配下に一時的な世代名の cgroup を作り、そこへ移したシェルで `cargo test --locked -p dgc-cli --test daemon_cli`。32 件成功、失敗 0、残存する世代 cgroup 0。シェルを戻して試験用 cgroup を削除した。
   - `forkrace.sh` の隔離コピーを修正版で 3 回実行。各回とも停止後のリーダーとグループメンバーは 0、残留記録も 0。`unitname.sh` の隔離コピーは `dgc-reviewtest-…scope` 内で `containment: cgroup`、停止後に試験用 scope は残らなかった。
   - Linux 7.3.8-1-cachyos-bore の一時 cgroup を凍結し、専用の `sleep` に SIGKILL。凍結を解除する前に終了コード -9、`frozen 1`、`populated 0` を確認。試験コードと cgroup を削除した。
+  - `foreign2.sh` と `bypass.sh` は未実行。専用の統合テストで、未記録の包囲 cgroup に後継デーモンと子が残り、包囲 cgroup の停止で双方が終了すること、記録済みの旧 cgroup からは移動して回収することを確認した。
+  - `bash scripts/verify.sh test cgroup` は 22 件成功、`bash scripts/verify.sh test generation::tests` は 8 件成功。旧方針での外側 cgroup の参照、名前判定、旧ブート時刻、圧縮失敗時の即時再試行、グループシグナル判定、凍結解除順、パイプの EMFILE は修正前に各 1 件失敗し、修正後に通過した。
+  - 隔離したソースに `runmut2.sh` の対応する変異を適用した。凍結確認の省略、未確認 PID がいても一括停止、凍結解除の省略、実 UID のみの比較、世代からの移動無し、未記録 cgroup の誤分類の再導入、Linux グループのシグナル無し、常に clean、繰越無し、ブート照合無し、稼働中デーモンの照合無しの 11 件をすべて検出した。
+  - 通常の `bash scripts/verify.sh rust` と `DGC_SUPERVISED=1 cargo test --locked --workspace` はともに 969 件成功、失敗 0、ignored 3。`cargo fmt --all`、`bash scripts/verify.sh guidance`（ガイド・ログ検査と Python 40 件）、`bash scripts/verify.sh tui-deps`、`bash scripts/verify.sh msrv`（Rust 1.94.0）、`git diff --check` も成功。
+  - stable 1.100.1 と `RUSTC_BOOTSTRAP=1 cargo check --locked -Zbuild-std --workspace --all-targets --target <ターゲット>` で `aarch64-apple-darwin` と `x86_64-unknown-freebsd` が警告なしで成功。macOS は同条件の `cargo clippy … -- -D warnings` も成功。両 OS での実行は未検証。
+  - `pgrep -af 'dgc daemon run|dgc-fake-provider|sleep 3'` と cgroup の `find` は出力なし。`systemctl --user list-units 'dgc-*'` は 0 件。
 
 - 2026-12-14 WP2 独立レビューの Linux 収容対応。
   - `bash scripts/verify.sh test cgroup` が 14 件成功。移動先の選択、移動拒否、実 UID・実効 UID、資格情報の混在、ピアの cgroup を読めない場合の判定は修正前の方針で各 1 件失敗した。専用デーモンを旧 cgroup 内で起動した統合テストで、移動後に `setsid` の子と旧 cgroup が消えることを確認した。

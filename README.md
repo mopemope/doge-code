@@ -879,21 +879,28 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   journal that dgc could not safely open or update, for example a symlink.
 - On Linux with usable cgroup v2 delegation, the daemon moves its managed
   children into a generation cgroup before exec. This covers descendants that
-  used `setsid`. Startup moves the daemon itself out of any enclosing
-  generation cgroups before cleanup. If migration fails, status reports
-  `process groups (nested)` and the enclosing cgroups get supervised access.
+  used `setsid`. Before cleanup, startup moves the daemon out of enclosing
+  cgroups recorded for its state root. Its destination is the parent of the
+  outermost recorded group. An enclosing group belonging to another state
+  root still contains the daemon and any new generation cgroup it creates.
+  If migration fails, status reports `process groups (nested)` and the
+  recorded cgroups get supervised access.
 - Linux recovery uses `cgroup.kill` when it can freeze the cgroup and verify
   that each process's real and effective UIDs both match the daemon UID. When credentials
   differ, including descendants that changed UID through `sudo`, recovery
   signals only verified same-UID processes and warns with a count of the
-  processes it leaves running. Surviving cgroups carry over across restarts.
+  processes it leaves running. When frozen, those individual SIGKILL signals
+  are sent before thawing. Surviving cgroups carry over across restarts.
   Each new daemon checks them again and removes those that have emptied.
   The current and tracked previous cgroups get supervised access. Ancestry
   can identify a registered agent and apply its existing permissions.
   When the daemon is tracking cgroups and cannot read a peer's membership,
   the peer gets restricted access.
 - On macOS or when Linux cgroup containment is unavailable, the daemon warns
-  and uses recorded process groups. Descendants that leave a group, for
+  and uses recorded process groups. Linux sends a group signal when the leader
+  and observed members all have the daemon's UID, and otherwise checks and
+  signals individual members. macOS retains group signaling, and `sudo` may
+  relay the signal to root-owned children on macOS. Descendants that leave a group, for
   example with `setsid`, can survive a crash. A group whose original leader
   was already reaped can also survive when the daemon cannot verify its
   identity. These survivors may connect as user processes after a restart.

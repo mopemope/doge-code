@@ -73,8 +73,11 @@ Do not weaken these.
   Managed children inherit `DGC_SUPERVISED=1`, which blocks daemon autostart and
   explicit daemon launch from that environment. The dedicated daemon attempts
   to stop the previous generation's processes after taking the instance lock
-  and before binding the socket. Linux uses a validated generation cgroup when
-  available, with recorded process identities for process-group cleanup on Linux and macOS.
+  and before binding the socket. On Linux, migration and cgroup recovery use
+  only validated generation cgroups recorded for this state root. A daemon
+  stays within any enclosing generation cgroup that belongs to a different
+  state root. Linux and macOS also use recorded process identities for
+  process-group cleanup.
 - dgc never reads, stores or forwards provider credentials. Providers inherit
   the daemon's environment. An on-demand daemon starts in `/` and inherits its
   caller's environment with repository variables and child markers removed.
