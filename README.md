@@ -217,14 +217,16 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   stored event history and queues. Use `dgc purge --archived-before DURATION`
   to select agents archived more than that long ago (for example `30m`,
   `12h`, or `7d`). Add `--dry-run` to either form to preview the selection.
-  `purged ID` lists each selected agent (the agents that would be deleted
-  in a dry run). `skipped ID (REASON)` explains why an agent was skipped.
+  `purged ID` lists each deleted agent; a dry run prints `would purge ID`
+  instead and deletes nothing. `skipped ID (REASON)` explains why an agent
+  was skipped.
   The `error` reason means a filesystem step failed for that agent. Purge
   continues with the remaining targets.
   Archived agents with an unarchived descendant are kept. Purge requires a
   user connection. Large results list as many IDs as fit within the socket
   budget. Omitted results are reported as `... and N more purged` or
-  `... and N more skipped`. The final line is `N purged, M skipped`.
+  `... and N more skipped`. The final line is `N purged, M skipped`
+  (`N would be purged, M skipped (dry run)` for a dry run).
   The daemon detaches an agent's state before unlinking its record and
   cleans up staged directories left behind by an interruption on restart.
 - `dgc send ID [--behavior queue|steer|interrupt] TEXT` prints the outcome:

@@ -267,20 +267,26 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
                 let more_skipped = result
                     .skipped_total
                     .saturating_sub(result.skipped.len() as u64);
+                // A preview must not read as if it deleted anything.
+                let (verb, outcome, suffix) = if dry_run {
+                    ("would purge", "would be purged", " (dry run)")
+                } else {
+                    ("purged", "purged", "")
+                };
                 for id in result.purged {
-                    write_line!("purged {id}")?;
+                    write_line!("{verb} {id}")?;
                 }
                 for skipped in result.skipped {
                     write_line!("skipped {} ({})", skipped.id, skipped.reason)?;
                 }
                 if more_purged > 0 {
-                    write_line!("... and {more_purged} more purged")?;
+                    write_line!("... and {more_purged} more {outcome}")?;
                 }
                 if more_skipped > 0 {
                     write_line!("... and {more_skipped} more skipped")?;
                 }
                 write_line!(
-                    "{} purged, {} skipped",
+                    "{} {outcome}, {} skipped{suffix}",
                     result.purged_total,
                     result.skipped_total
                 )?;

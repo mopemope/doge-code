@@ -1271,7 +1271,9 @@ fn purge_cli_reports_ids_dry_run_and_age_cutoff() {
     assert_success(&dry);
     assert_eq!(
         stdout(&dry),
-        format!("purged {recent}\nskipped {missing} (not_found)\n1 purged, 1 skipped\n")
+        format!(
+            "would purge {recent}\nskipped {missing} (not_found)\n1 would be purged, 1 skipped (dry run)\n"
+        )
     );
     assert!(store.get_agent(&recent).expect("load recent").is_some());
     let by_age = env.run(&["purge", "--archived-before", "7d"]);

@@ -70,7 +70,7 @@
   - `dgc purge ID...`
   - `dgc purge --archived-before DURATION`。DURATION は `30m`、`12h`、`7d` の形式で、現在時刻から引く。
   - `--dry-run` で対象だけを表示する。
-  - 人間向けの出力は `purged ID`、`skipped ID (REASON)`、省略件数、最後に全件数を表示する。
+  - 人間向けの出力は `purged ID`、`skipped ID (REASON)`、省略件数、最後に全件数を表示する。`--dry-run` では `would purge ID` と `N would be purged, M skipped (dry run)` にして、削除したと読めないようにする（2026-12-13 に変更）。
 - **保持期間:**
   - `config.toml` のトップレベルに `archived_retention_days = N`（1〜3650）。未設定なら無効。
   - 設定されていれば、デーモンの起動時と 1 時間ごとに `archived_before = now - N 日` で purge する。

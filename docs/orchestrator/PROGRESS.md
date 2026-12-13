@@ -27,7 +27,7 @@
   - WP1 は Task 1〜4 と独立レビューへの対応まで完了。すべての Claude 起動で plan 中の分類器承認を無効にする。明示した plan と `EnterPlanMode` 経由の plan を dgc 経由の実機で確認し、検証済みの Claude バージョンを 2.1.346 に更新した。権限モードの履歴は、設定で決まった初回モード、再開時のモード、未知のモードも表示する。計画書と WP1 は [PR #199](https://github.com/mopemope/doge-code/pull/199) で 2026-12-12 に develop へマージされた（`377be1a`、CI 7 ジョブ成功）。
   - WP1 の残る決定は、`--mode` 省略時に dgc が明示的な `--permission-mode` を渡すか。現行の起動ではリポジトリの `permissions.defaultMode: acceptEdits` が適用されうる。dgc は観測したモードを警告する。
   - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜4 完了。タイトル・ラベル上限、一覧ページング、ユーザー専用の明示 purge、保持期間を実装した。プロトコル 6 の適用にはデーモンの再起動が必要。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。独立レビュー対応を完了した。purge を対象ごとの排他と応答予算に変更し、成功したスケジュール実行の任意アーカイブ、一覧の遅延読み込み、起動時のバックグラウンド処理、購読終了を実装した。
-    - 2026-12-13 の再レビュー対応を完了。中断したスケジュール実行は調査用に残す。purge の退避と記録削除の順序をディレクトリ同期で永続化し、起動時の復元をテストした。次は WP5 の PR と CI（macOS を含む）。
+    - 2026-12-13 の再レビュー対応を完了。中断したスケジュール実行は調査用に残す。purge の退避と記録削除の順序をディレクトリ同期で永続化し、起動時の復元をテストした。`dgc purge --dry-run` の人間向け出力を `would purge ID` と `N would be purged, M skipped (dry run)` に変え、削除したと読めないようにした。次は WP5 の PR と CI（macOS を含む）。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -848,6 +848,11 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-13 WP5 PR 前の確認（Linux、Rust 1.99.0、実 CLI のない `PATH`）。
+  - `bash scripts/verify.sh test purge_cli_reports_ids_dry_run_and_age_cutoff` は dry-run の表示変更前に 1 件失敗、変更後に成功。
+  - デバッグビルドの `dgc` で、合成した 600 件（うち 2 日前にアーカイブ 24 件）の一時 `DGC_STATE_ROOT` を使用。`dgc purge --archived-before 1d --dry-run` は 24 件をプレビューして記録を残し、実行で 24 件を削除。`dgc ls` は 576 件、TUI のステータス行も `576 agents`（既定のページ 500 件を超えて取得）。デーモンは停止を確認。
+  - `bash scripts/verify.sh rust`（fmt・Clippy・921 件）、`bash scripts/verify.sh guidance`（Python 40 件）。
 
 - 2026-12-13 WP5 再レビュー検証（Linux、Rust 1.99.0、実 CLI のない `PATH`）。
   - `bash scripts/verify.sh test <名前>` で、明示中断・中断付き送信・provider 停止失敗のアーカイブ抑止、退避の起動時復元 2 ケース、heartbeat の登録拒否を個別に検証。保護を外すと各 1 件失敗、復元後は各 1 件成功。Codex の中断結果、Claude の非成功結果、schedule show の表示は修正前に各 1 件失敗し、修正後に各 1 件成功。
