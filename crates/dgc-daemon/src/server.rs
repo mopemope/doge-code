@@ -506,7 +506,7 @@ pub(crate) async fn run_daemon_with_cleanup(
         None => Ok(()),
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let generation_result = Ok(());
+    let generation_result: io::Result<()> = Ok(());
     if let Err(error) = &generation_result {
         tracing::warn!(error_kind = ?error.kind(), "could not finish process generation cleanup");
     }

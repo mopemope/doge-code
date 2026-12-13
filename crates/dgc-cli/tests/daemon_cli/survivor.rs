@@ -265,12 +265,20 @@ impl Drop for Foreground<'_> {
         let _ = run(self.1, &["daemon", "stop"]);
         let _ = self.0.kill();
         let _ = self.0.wait();
+        #[cfg(target_os = "linux")]
+        if self.2.is_none() {
+            self.2 = cgroups::KnownCgroup::from_daemon(self.1, self.0.id());
+        }
     }
 }
 
 fn foreground(env: &TestEnv) -> Foreground<'_> {
+    spawn_foreground(env, command(env, &["daemon", "run"]))
+}
+
+fn spawn_foreground(env: &TestEnv, mut command: Command) -> Foreground<'_> {
     Foreground(
-        command(env, &["daemon", "run"])
+        command
             .stdout(Stdio::null())
             .stderr(fs::File::create(env.dir.path().join("foreground.log")).expect("daemon log"))
             .spawn()
@@ -555,6 +563,38 @@ fn clean_shutdown_leaves_nothing_to_stop() {
 }
 
 #[test]
+fn startup_preserves_live_generation_owner() {
+    let original = TestEnv::new();
+    let project = original.dir.path().join("project");
+    fs::create_dir(&project).expect("project directory");
+    let mut owner = foreground(&original);
+    wait_for_daemon(&original, &mut owner);
+    let workspace = workspace(&original, &project);
+    start_script(
+        &original,
+        &project,
+        &workspace,
+        "printf '%s\\n' \"$$\" > child.pid; exec /bin/sleep 60",
+    );
+    let script = ObservedProcess::from_file(&project.join("child.pid"));
+
+    let second = TestEnv::new();
+    let journal = generation_path(&second);
+    fs::create_dir_all(journal.parent().expect("journal directory")).expect("create state dir");
+    fs::copy(generation_path(&original), &journal).expect("copy generation metadata");
+    let mut successor = foreground(&second);
+    wait_for_daemon(&second, &mut successor);
+    assert!(script.alive(), "live daemon's child was disturbed");
+    assert!(
+        fs::read_to_string(second.dir.path().join("foreground.log"))
+            .expect("startup log")
+            .contains("generation records belong to a live daemon")
+    );
+    stop_daemon(&second, &mut successor);
+    stop_daemon(&original, &mut owner);
+}
+
+#[test]
 fn resume_refuses_while_previous_provider_survives() {
     let env = TestEnv::new();
     let project = env.dir.path().join("project");
@@ -682,7 +722,10 @@ fn daemon_status_reports_containment() {
 mod cgroups {
     use super::*;
     use std::ffi::CString;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
 
     fn cgroup_of(pid: impl std::fmt::Display) -> Option<PathBuf> {
@@ -746,19 +789,32 @@ mod cgroups {
 
     impl Drop for KnownCgroup {
         fn drop(&mut self) {
-            if let Err(error) = fs::remove_dir(&self.0)
-                && !matches!(error.kind(), std::io::ErrorKind::NotFound)
-            {
-                eprintln!(
-                    "cgroup cleanup will finish with daemon shutdown: {}",
-                    error.kind()
-                );
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match fs::remove_dir(&self.0) {
+                    Ok(()) => return,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(error) if Instant::now() >= deadline => {
+                        eprintln!("test cgroup cleanup: {}", error.kind());
+                        return;
+                    }
+                    Err(_) => sleep(Duration::from_millis(20)),
+                }
             }
         }
     }
 
     #[test]
     fn cgroup_contains_setsid_escapes() {
+        assert_setsid_cleanup(false);
+    }
+
+    #[test]
+    fn cgroup_successor_escapes_before_cleanup() {
+        assert_setsid_cleanup(true);
+    }
+
+    fn assert_setsid_cleanup(nested_start: bool) {
         let env = TestEnv::new();
         let project = env.dir.path().join("project");
         fs::create_dir(&project).expect("project directory");
@@ -787,8 +843,27 @@ mod cgroups {
         daemon.0.kill().expect("SIGKILL daemon");
         daemon.0.wait().expect("reap daemon");
         assert!(child.alive(), "test requires a survivor");
-        let mut restarted = foreground(&env);
+        let mut launch = command(&env, &["daemon", "run"]);
+        if nested_start {
+            let procs = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(cgroup.0.join("cgroup.procs"))
+                .expect("open the test's own prior cgroup");
+            // SAFETY: the descriptor is owned by this closure. The child
+            // only calls write to enter the test's cgroup before exec.
+            unsafe {
+                launch.pre_exec(move || {
+                    if libc::write(procs.as_raw_fd(), c"0".as_ptr().cast(), 1) != 1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut restarted = spawn_foreground(&env, launch);
         wait_for_daemon(&env, &mut restarted);
+        assert_eq!(cgroup_of(restarted.0.id()), cgroup_of("self"));
         assert!(!child.alive(), "detached child survived daemon restart");
         assert!(!cgroup.0.exists(), "previous cgroup remained");
         stop_daemon(&env, &mut restarted);
@@ -796,6 +871,15 @@ mod cgroups {
 
     #[test]
     fn cgroup_peer_is_supervised() {
+        assert_cgroup_peer_stays_restricted(false);
+    }
+
+    #[test]
+    fn cgroup_remains_classified_across_restarts() {
+        assert_cgroup_peer_stays_restricted(true);
+    }
+
+    fn assert_cgroup_peer_stays_restricted(restart_twice: bool) {
         let env = TestEnv::new();
         let project = env.dir.path().join("project");
         fs::create_dir(&project).expect("project directory");
@@ -855,6 +939,26 @@ mod cgroups {
             child.alive(),
             "cgroup.kill failure must leave the setsid child for classification"
         );
+        let mut third = if restart_twice {
+            let contains_old_group = serde_json::from_str::<Value>(
+                generation(&env).lines().next().expect("journal header"),
+            )
+            .expect("header JSON")["previous_cgroups"]
+                .as_array()
+                .is_some_and(|groups| groups.contains(&json!(cgroup.0)));
+            assert!(
+                contains_old_group,
+                "old cgroup was omitted from the next journal"
+            );
+            restarted.0.kill().expect("SIGKILL successor");
+            restarted.0.wait().expect("reap successor");
+            let mut daemon = foreground(&env);
+            wait_for_daemon(&env, &mut daemon);
+            assert!(child.alive(), "protected cgroup survivor exited");
+            Some(daemon)
+        } else {
+            None
+        };
         fs::write(project.join("check"), b"").expect("trigger the connection");
         until("surviving cgroup peer did not exit", || !child.alive());
         let reply = fs::read_to_string(project.join("result")).expect("peer reply");
@@ -863,7 +967,7 @@ mod cgroups {
             "{reply}"
         );
         drop(restore);
-        stop_daemon(&env, &mut restarted);
+        stop_daemon(&env, third.as_mut().unwrap_or(&mut restarted));
     }
 
     #[test]

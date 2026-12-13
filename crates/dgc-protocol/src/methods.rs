@@ -481,6 +481,7 @@ pub enum ContainmentReason {
     KillUnavailable,
     CreateFailed,
     MoveFailed,
+    Nested,
 }
 
 impl ContainmentReason {
@@ -491,6 +492,7 @@ impl ContainmentReason {
             Self::KillUnavailable => "kill_unavailable",
             Self::CreateFailed => "create_failed",
             Self::MoveFailed => "move_failed",
+            Self::Nested => "nested",
         }
     }
 }

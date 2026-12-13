@@ -77,10 +77,16 @@ pub(crate) fn containment() -> ContainmentStatus {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn supervised_cgroup(path: &std::path::Path) -> bool {
+pub(crate) fn cgroup_policy(path: Option<&std::path::Path>) -> (Option<bool>, bool) {
     active_generation()
         .as_ref()
-        .is_some_and(|generation| generation.containment.supervised(path))
+        .map_or((None, false), |generation| {
+            let containment = &generation.containment;
+            (
+                path.map(|path| containment.supervised(path)),
+                containment.tracks_cgroups(),
+            )
+        })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -144,6 +150,22 @@ fn migration_failed(reader: &mut impl Read) -> bool {
             result => return !matches!(result, Ok(0)),
         }
     }
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn migration_feedback_retries_interrupted_read() {
+    struct InterruptedOnce(bool);
+    impl Read for InterruptedOnce {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, false) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(0)
+        }
+    }
+    assert!(!migration_failed(&mut InterruptedOnce(true)));
+    assert!(migration_failed(&mut b"1".as_slice()));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -7,7 +7,7 @@ use tokio::net::UnixStream;
 
 use super::{ConnectionContext, Pid, ProcessInfo, classify};
 use crate::cgroup::membership_path;
-use crate::spawn_registry::{provider_for, supervised_cgroup};
+use crate::spawn_registry::{cgroup_policy, provider_for};
 
 pub(crate) struct Peer {
     pid: Option<Pid>,
@@ -55,11 +55,10 @@ impl Peer {
             return ConnectionContext::Restricted;
         }
         // Collect membership before the ancestry walk's final identity check.
-        // A failed membership read leaves the ancestry result in force.
-        let confined = self.pid.is_some_and(|pid| {
-            fs::read_to_string(format!("/proc/{pid}/cgroup"))
-                .is_ok_and(|contents| membership_path(&contents).is_some_and(supervised_cgroup))
-        });
+        let membership = self
+            .pid
+            .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
+        let (confined, active) = cgroup_policy(membership.as_deref().and_then(membership_path));
         let context = match self.proof {
             PeerProof::PidFd(fd) => {
                 classify(self.pid, daemon, None, process_info, provider_for, || {
@@ -77,12 +76,35 @@ impl Peer {
             ),
             PeerProof::Unavailable => ConnectionContext::Restricted,
         };
-        if confined && context == ConnectionContext::User {
-            ConnectionContext::Restricted
-        } else {
-            context
-        }
+        apply_cgroup_policy(context, confined, active)
     }
+}
+
+fn apply_cgroup_policy(
+    context: ConnectionContext,
+    confined: Option<bool>,
+    active: bool,
+) -> ConnectionContext {
+    if (active && confined.is_none())
+        || (confined == Some(true) && context == ConnectionContext::User)
+    {
+        ConnectionContext::Restricted
+    } else {
+        context
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cgroup_membership_unavailable_is_restricted() {
+    assert_eq!(
+        apply_cgroup_policy(ConnectionContext::User, None, true),
+        ConnectionContext::Restricted
+    );
+    assert_eq!(
+        apply_cgroup_policy(ConnectionContext::User, None, false),
+        ConnectionContext::User
+    );
 }
 
 fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {

@@ -16,7 +16,7 @@ use dgc_protocol::methods::ContainmentStatus;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
-use crate::cgroup::{Cgroup, Containment, Planned};
+use crate::cgroup::{self, Containment, Planned};
 use crate::paths::{ensure_private_dir, open_owned_dir};
 use crate::peer::Pid;
 #[cfg(target_os = "linux")]
@@ -32,6 +32,7 @@ const KILL_WAIT: Duration = Duration::from_secs(1);
 const COMPACT_AFTER: usize = 4096;
 const POLL: Duration = Duration::from_millis(20);
 const MAX_LINE: usize = 32 * 1024;
+const MAX_HEADER: usize = 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 struct Header {
@@ -41,6 +42,8 @@ struct Header {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     boot_id: Option<String>,
     cgroup: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_cgroups: Vec<PathBuf>,
     clean: bool,
 }
 
@@ -94,6 +97,12 @@ pub(crate) struct Record {
     pub(crate) agent_id: Option<AgentId>,
 }
 
+impl Record {
+    fn possibly_live(&self) -> bool {
+        self.identity.possibly_alive() || group_exists(self.pgid)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum Entry {
@@ -125,10 +134,11 @@ impl Generation {
         let previous = Previous::read(&dir, boot.as_deref())?;
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         #[cfg(target_os = "linux")]
-        let previous_cgroup = previous
-            .cgroup
-            .as_deref()
-            .and_then(|path| Cgroup::stop_previous(path, deadline));
+        let recovery = cgroup::recover(
+            &previous.cgroups,
+            previous.owner_alive,
+            deadline.min(Instant::now() + cgroup::RECOVERY_WAIT),
+        );
         let survivors = previous.stop(deadline);
         let daemon = Identity::read(std::process::id() as Pid)?;
         let mut random = [0; 16];
@@ -139,17 +149,23 @@ impl Generation {
             started: daemon.started,
             boot_id: boot,
             cgroup: None,
+            previous_cgroups: Vec::new(),
             clean: false,
         };
         #[cfg(target_os = "linux")]
         let (file, header, containment) = {
             let mut header = header;
-            let planned = Planned::new(&header.generation);
+            let planned = if recovery.nested {
+                Err(dgc_protocol::methods::ContainmentReason::Nested)
+            } else {
+                Planned::new(&header.generation)
+            };
             // Publish the name before mkdir so a crash between creation and
             // the first spawn still leaves a usable cgroup record.
             header.cgroup = planned.as_ref().ok().map(|group| group.path().to_owned());
+            header.previous_cgroups = recovery.remaining.iter().cloned().collect();
             let file = replace(&dir, &header, &survivors)?;
-            let containment = Containment::new(planned.and_then(Planned::create), previous_cgroup);
+            let containment = Containment::new(planned.and_then(Planned::create), recovery);
             let file = if containment.current.is_none() && header.cgroup.take().is_some() {
                 replace(&dir, &header, &survivors)?
             } else {
@@ -167,7 +183,7 @@ impl Generation {
                 .iter()
                 .map(|record| (record.identity, record.clone()))
                 .collect(),
-            retired: BTreeSet::new(),
+            retired: survivors.iter().map(|record| record.identity).collect(),
             appended: 0,
             survivors,
             #[cfg(target_os = "linux")]
@@ -225,7 +241,11 @@ impl Generation {
             .retired
             .iter()
             .copied()
-            .filter(|identity| !group_exists(identity.pid))
+            .filter(|identity| {
+                self.records
+                    .get(identity)
+                    .is_none_or(|record| !record.possibly_live())
+            })
             .collect();
         for identity in gone {
             self.remove_record(identity)?;
@@ -234,7 +254,7 @@ impl Generation {
             let records: Vec<_> = self
                 .records
                 .values()
-                .filter(|record| record.identity.possibly_alive() || group_exists(record.pgid))
+                .filter(|record| record.possibly_live())
                 .cloned()
                 .collect();
             self.file = replace(&self.dir, &self.header, &records)?;
@@ -261,12 +281,10 @@ impl Generation {
             self.containment.current = None;
         }
         #[cfg(target_os = "linux")]
-        let clean = clean
-            && self.containment.previous.as_ref().is_none_or(|group| {
-                group
-                    .remove(Instant::now() + Duration::from_millis(500))
-                    .is_ok()
-            });
+        let clean = {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            self.containment.remove_empty_previous(deadline) && clean
+        };
         // Carry verified survivors across another restart until they exit.
         if clean
             && self
@@ -292,9 +310,10 @@ impl Drop for Generation {
 #[derive(Default)]
 struct Previous {
     records: BTreeMap<Identity, Record>,
+    #[cfg(target_os = "linux")]
     owner_alive: bool,
     #[cfg(target_os = "linux")]
-    cgroup: Option<PathBuf>,
+    cgroups: Vec<PathBuf>,
 }
 
 impl Previous {
@@ -318,7 +337,11 @@ impl Previous {
         let mut invalid = 0;
         let mut clean = false;
         let mut header = true;
-        while let Some(complete) = read_line(&mut reader, &mut line)? {
+        while let Some(complete) = read_line(
+            &mut reader,
+            &mut line,
+            if header { MAX_HEADER } else { MAX_LINE },
+        )? {
             clean = false;
             if header {
                 header = false;
@@ -339,13 +362,15 @@ impl Previous {
                         {
                             tracing::warn!("generation records belong to a live daemon");
                             return Ok(Self {
+                                #[cfg(target_os = "linux")]
                                 owner_alive: true,
                                 ..Self::default()
                             });
                         }
                         #[cfg(target_os = "linux")]
                         {
-                            previous.cgroup = record.cgroup;
+                            previous.cgroups = record.previous_cgroups;
+                            previous.cgroups.extend(record.cgroup);
                         }
                     }
                     None => invalid += 1,
@@ -379,7 +404,6 @@ impl Previous {
         // SAFETY: getpgrp takes no arguments and returns the daemon's own PGID.
         let own_group = unsafe { libc::getpgrp() };
         let mut groups = BTreeMap::new();
-        let _ = self.owner_alive;
         let mut unverified = BTreeSet::new();
         for record in self.records.values() {
             if Instant::now() >= deadline {
@@ -405,6 +429,8 @@ impl Previous {
         let term_deadline = deadline.min(Instant::now() + TERM_TIMEOUT);
         signal_groups(&groups, libc::SIGTERM, term_deadline);
         wait_for_groups(&groups, term_deadline);
+        #[cfg(target_os = "linux")]
+        collect_witnesses(&mut groups, deadline);
         signal_groups(&groups, libc::SIGKILL, deadline);
         wait_for_groups(&groups, deadline.min(Instant::now() + KILL_WAIT));
 
@@ -480,7 +506,8 @@ fn collect_witnesses(groups: &mut BTreeMap<Pid, Group>, deadline: Instant) {
             && let Ok(identity) = Identity::read(pid)
             && identity.started >= group.leader.started
             && identity.in_group(pgid)
-            && group.leader.in_group(pgid)
+            && (group.leader.in_group(pgid) || group.live())
+            && !group.witnesses.contains(&identity)
         {
             group.witnesses.push(identity);
         }
@@ -492,7 +519,18 @@ fn signal_groups(groups: &BTreeMap<Pid, Group>, signal: libc::c_int, deadline: I
         if Instant::now() >= deadline {
             break;
         }
+        #[cfg(target_os = "linux")]
+        for identity in std::iter::once(group.leader).chain(group.witnesses.iter().copied()) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if identity.in_group(pgid) && cgroup::is_our_process(identity) {
+                // SAFETY: identity, group and credentials were just verified.
+                unsafe { libc::kill(identity.pid, signal) };
+            }
+        }
         // SAFETY: a live identity confirms this group immediately before signalling.
+        #[cfg(target_os = "macos")]
         if group.live() && unsafe { libc::killpg(pgid, signal) } == -1 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
@@ -544,7 +582,11 @@ fn process_ids() -> impl Iterator<Item = Pid> {
 }
 
 /// Read through a single record, even if it exceeds the buffer limit.
-fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
+fn read_line(
+    input: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<Option<bool>> {
     line.clear();
     let mut oversized = false;
     loop {
@@ -554,7 +596,7 @@ fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<
         }
         let end = bytes.iter().position(|&byte| byte == b'\n');
         let consumed = end.map_or(bytes.len(), |i| i + 1);
-        oversized |= line.len() + consumed > MAX_LINE;
+        oversized |= line.len() + consumed > limit;
         if !oversized {
             line.extend_from_slice(&bytes[..consumed]);
         }
@@ -768,5 +810,29 @@ mod tests {
             std::fs::read_to_string(dir.path().join("run/generation.jsonl")).expect("journal");
         assert!(file.lines().count() < 100, "journal was not compacted");
         assert!(file.contains(&live.agent_id.expect("live agent").to_string()));
+    }
+
+    #[test]
+    fn generation_prunes_only_retired_records_that_are_gone() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let mut generation = Generation::begin(dir.path()).expect("generation");
+        let live = recorded_child();
+        let gone = Record {
+            identity: Identity {
+                pid: i32::MAX,
+                started: 0,
+            },
+            pgid: i32::MAX,
+            agent_id: None,
+        };
+        for record in [live.clone(), gone.clone()] {
+            generation
+                .register(record.clone())
+                .expect("register test record");
+            generation.retired.insert(record.identity);
+        }
+        generation.maintain().expect("prune retired groups");
+        assert!(generation.records.contains_key(&live.identity));
+        assert!(!generation.records.contains_key(&gone.identity));
     }
 }
