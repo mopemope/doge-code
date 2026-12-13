@@ -868,7 +868,10 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   so startup also checks the previous generation. Containment addresses
   accidental survivors. The trust boundary remains the UID. A process with
   your UID can leave a cgroup when it has permission to migrate or append
-  `{"clean":true}` to the generation journal.
+  `{"clean":true}` to the generation journal. Deleting or corrupting the
+  journal has the same effect: the next daemon no longer recognizes the old
+  generation cgroup, so processes inside it are not stopped or restricted and
+  the cgroup is left in place.
 - The daemon records its managed children in a private, 0600 generation file.
   On restart it takes the instance lock and attempts to stop the previous
   generation before binding the socket. Recovery ignores records from a
@@ -890,7 +893,9 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   differ, including descendants that changed UID through `sudo`, recovery
   signals only verified same-UID processes and warns with a count of the
   processes it leaves running. When frozen, those individual SIGKILL signals
-  are sent before thawing. Surviving cgroups carry over across restarts.
+  are sent before thawing. If such a mixed cgroup cannot be frozen, recovery
+  signals none of its processes and carries the cgroup over. Surviving
+  cgroups carry over across restarts.
   Each new daemon checks them again and removes those that have emptied.
   The current and tracked previous cgroups get supervised access. Ancestry
   can identify a registered agent and apply its existing permissions.

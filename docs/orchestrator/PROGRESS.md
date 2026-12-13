@@ -866,6 +866,8 @@
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
 
+- 2026-12-14 WP2 最終確認（Linux、Rust 1.99.0）。独立レビュー 3 回目で重要な指摘なし。レビュアーの `foreign2.sh` を修正済みのデバッグ版で再実行し、別状態ルートのデーモン B が A の世代 cgroup に残り、A の SIGKILL と再起動の後に終了した（`alive=no`）。`bypass.sh` では後継が記録済みの旧 cgroup の外へ移り、脱出したプロセスが終了した。実行後にプロセスと `dgc-*` cgroup は残らなかった。`bash scripts/verify.sh rust`（fmt・Clippy・969 件）、`guidance`、`tui-deps`、`msrv` が成功。軽微な指摘のうち、世代ファイルの削除・破損時の扱いと、凍結できない混在 cgroup の扱いを README に記載し、配線テストの不足を improvements の低に記録した。macOS と実プロバイダでの実行は未実施。
+
 - 2026-12-14 WP2 再レビューの Linux 実地確認。
   - 端末の cgroup 配下に一時的な世代名の cgroup を作り、そこへ移したシェルで `cargo test --locked -p dgc-cli --test daemon_cli`。32 件成功、失敗 0、残存する世代 cgroup 0。シェルを戻して試験用 cgroup を削除した。
   - `forkrace.sh` の隔離コピーを修正版で 3 回実行。各回とも停止後のリーダーとグループメンバーは 0、残留記録も 0。`unitname.sh` の隔離コピーは `dgc-reviewtest-…scope` 内で `containment: cgroup`、停止後に試験用 scope は残らなかった。
