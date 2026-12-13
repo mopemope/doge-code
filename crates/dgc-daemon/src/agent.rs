@@ -61,6 +61,7 @@ mod actor;
 use self::actor::{Command, Launch, Start, run_actor};
 use crate::config::{DaemonConfig, ProfileConfig};
 use crate::events_log::{EventHistory, EventLog, EventLogError};
+use crate::generation::PreviousProviders;
 use crate::paths::{DaemonPaths, ensure_private_dir};
 use crate::provider::{McpLaunch, ProviderAdapter, ProviderError, non_auto_default_mode};
 use crate::store::{Store, write_atomic};
@@ -127,6 +128,8 @@ pub enum AgentError {
     /// `workspace_archived`.
     #[error("operation not allowed in state {state}")]
     InvalidState { state: String },
+    #[error("a provider process from the previous daemon is still running (pid {0})")]
+    PreviousProvider(libc::pid_t),
     #[error(transparent)]
     McpLaunch(#[from] McpLaunchError),
     #[error("{}", HANDOFF_CHANGED)]
@@ -144,7 +147,10 @@ impl AgentError {
     pub fn code(&self) -> i32 {
         match self {
             Self::NotFound(_) => NOT_FOUND,
-            Self::InvalidState { .. } | Self::McpLaunch(_) | Self::HandoffChanged => INVALID_STATE,
+            Self::InvalidState { .. }
+            | Self::PreviousProvider(_)
+            | Self::McpLaunch(_)
+            | Self::HandoffChanged => INVALID_STATE,
             Self::InvalidParams(_) => INVALID_PARAMS,
             Self::Provider(_) | Self::Storage(_) => INTERNAL,
         }
@@ -153,7 +159,7 @@ impl AgentError {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "not_found",
-            Self::InvalidState { .. } => "invalid_state",
+            Self::InvalidState { .. } | Self::PreviousProvider(_) => "invalid_state",
             Self::McpLaunch(_) => "mcp_launch",
             Self::HandoffChanged => "handoff_changed",
             Self::InvalidParams(_) => "invalid_params",
@@ -791,6 +797,7 @@ pub struct AgentManager {
     workspace_starts: Arc<WorkspaceStartGates>,
     // Reserved under `live`; both locks are released before the directory sync.
     pending_purges: Mutex<HashSet<AgentId>>,
+    previous_providers: PreviousProviders,
     #[cfg(test)]
     handoff_prepared: Mutex<Option<oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -869,6 +876,7 @@ impl AgentManager {
             }),
             workspace_starts: Arc::default(),
             pending_purges: Mutex::default(),
+            previous_providers: PreviousProviders::new(),
             #[cfg(test)]
             handoff_prepared: Mutex::new(None),
             #[cfg(test)]
@@ -888,6 +896,11 @@ impl AgentManager {
                 .filter(|path| path.to_str().is_some()),
             mcp_env: mcp_environment(),
         }
+    }
+
+    pub(crate) fn with_previous_providers(mut self, providers: PreviousProviders) -> Self {
+        self.previous_providers = providers;
+        self
     }
 
     /// Replace the provider call bounds (tests use short ones).
@@ -1290,6 +1303,11 @@ impl AgentManager {
         if live.contains_key(id) || !matches!(agent.state, AgentState::Stopped | AgentState::Failed)
         {
             return Err(AgentError::state(agent.state));
+        }
+        if let Some(previous) = self.previous_providers.get(id)
+            && let Some(survivor) = previous.iter().find(|identity| identity.alive())
+        {
+            return Err(AgentError::PreviousProvider(survivor.pid));
         }
         let adapter = self.adapter(agent.provider)?;
         let mcp = self.mcp_launch(&agent.id, agent.mcp)?;

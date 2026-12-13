@@ -31,7 +31,7 @@
     - 2026-12-13 の再レビュー対応を完了。中断したスケジュール実行は調査用に残す。purge の退避と記録削除の順序をディレクトリ同期で永続化し、起動時の復元をテストした。`dgc purge --dry-run` の人間向け出力を `would purge ID` と `N would be purged, M skipped (dry run)` に変え、削除したと読めないようにした。
     - WP5 の macOS CI で 28,000 件の purge が応答待ちの 10 秒を超えた。ディレクトリ同期を最大 256 件にまとめ、負荷テストの 2 つの purge 呼び出しには 120 秒の待ち時間を設定した。
     - WP5 は [PR #200](https://github.com/mopemope/doge-code/pull/200) で 2026-12-13 に develop へマージされた（`22d5b70`、macOS を含む CI 7 ジョブ成功）。
-  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。 Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。次は世代記録と起動時の停止。
+  - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。 Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。Task 2 完了。ソケットの bind 前に世代記録を照合して前世代を止め、確認済みの生存プロバイダがいれば resume を拒否する。次は Linux の cgroup。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -855,6 +855,17 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-13 WP2 Task 2（Linux、Rust 1.99.0、偽 CLI のみ）。
+  - `bash scripts/verify.sh test startup_stops_previous_generation_process_groups` は修正前に SIGKILL 後のスクリプトが再起動後も生存して 1 件失敗、修正後はスクリプトとターン中の偽プロバイダが停止して 1 件成功。
+  - `bash scripts/verify.sh test startup_ignores_reused_pids` は修正前に旧記録が置き換わらず 1 件失敗、修正後は開始時刻が異なる `sleep` が生存して 1 件成功。
+  - `bash scripts/verify.sh test clean_shutdown_leaves_nothing_to_stop` は修正前に世代ファイルがなく 1 件失敗、修正後は clean で終わる記録の PID が生存して 1 件成功。
+  - `bash scripts/verify.sh test resume_refuses_while_previous_provider_survives` は修正前に生存中に再開して 1 件失敗、修正後は `INVALID_STATE` と PID を返し、終了後に再開して 1 件成功。
+  - `bash scripts/verify.sh test generation_file_is_private_and_never_follows_symlinks` は修正前にリンクがあっても bind して 1 件失敗、修正後は bind 前に拒否し通常時は 0600 で 1 件成功。
+  - `bash scripts/verify.sh test daemon_status_reports_containment` は修正前に方式がなく 1 件失敗、修正後は JSON と人間向け表示を確認して 1 件成功。
+  - `cargo fmt --all` と `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` は成功。
+  - 起動時点ですでに回収されたリーダーは、PGID が使用中でも元のグループの同一性を証明できない。件数を警告し、その PGID にシグナルは送らない。現行の `agent.send` は停止中に起動せず `INVALID_STATE` を返すため変更しない。
+
 
 - 2026-12-13 WP2 Task 1（Linux、Rust 1.99.0、偽 CLI のみ）。
   - `bash scripts/verify.sh test supervised_environment_does_not_autostart` は修正前に `ls` が成功して 1 件失敗、修正後は 1 件成功。

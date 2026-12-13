@@ -7,10 +7,12 @@ use std::process::{ExitStatus, Output};
 use std::time::Duration;
 
 use dgc_protocol::ids::AgentId;
+use dgc_protocol::methods::{ContainmentReason, ContainmentStatus};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
+    crate::generation::{Generation, Identity, PreviousProviders, Record},
     crate::peer::{Pid, ProcessInfo},
     std::collections::BTreeMap,
     std::sync::Mutex,
@@ -21,6 +23,64 @@ use {
 static CHILDREN: Mutex<BTreeMap<Pid, Registration>> = Mutex::new(BTreeMap::new());
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static GENERATION: Mutex<Option<Generation>> = Mutex::new(None);
+
+/// Only installed by the dedicated daemon, never by an embedded server.
+pub(crate) struct GenerationGuard;
+
+impl GenerationGuard {
+    pub(crate) fn install(generation: Generation) -> Self {
+        tracing::warn!(
+            reason = "unsupported",
+            "using process groups for process containment"
+        );
+        *active_generation() = Some(generation);
+        Self
+    }
+
+    pub(crate) fn finish(&self) -> io::Result<()> {
+        if let Some(generation) = active_generation().as_mut() {
+            generation.finish()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        active_generation().take();
+    }
+}
+
+fn active_generation() -> std::sync::MutexGuard<'static, Option<Generation>> {
+    GENERATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn containment() -> ContainmentStatus {
+    ContainmentStatus::process_groups(ContainmentReason::Unsupported)
+}
+
+pub(crate) fn previous_providers() -> PreviousProviders {
+    active_generation()
+        .as_ref()
+        .map_or_else(PreviousProviders::new, Generation::previous_providers)
+}
+
+fn record_spawn(pid: Pid, agent_id: Option<AgentId>) -> io::Result<Option<Identity>> {
+    let mut generation = active_generation();
+    let Some(generation) = generation.as_mut() else {
+        return Ok(None);
+    };
+    let identity = Identity::read(pid)?;
+    generation.register(Record {
+        identity,
+        pgid: pid,
+        agent_id,
+    })?;
+    Ok(Some(identity))
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +105,7 @@ impl Drop for RegistrationOwner {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Registration {
     key: RegistrationKey,
+    identity: Option<Identity>,
     agent: Option<AgentId>,
     #[cfg(target_os = "linux")]
     directory: Option<std::fs::File>,
@@ -92,15 +153,24 @@ impl Command {
         self.0.env("DGC_SUPERVISED", "1");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut children = children();
+        self.0.process_group(0);
         let raw = self.0.spawn()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let key = raw.id().and_then(|pid| Pid::try_from(pid).ok()).map(|pid| {
+        let key = if let Some(pid) = raw.id().and_then(|pid| Pid::try_from(pid).ok()) {
             let key = RegistrationKey {
                 pid,
                 generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             };
             let child = Registration {
                 key,
+                identity: match record_spawn(pid, agent.clone()) {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        // SAFETY: this unreaped child leads its own group.
+                        unsafe { libc::killpg(pid, libc::SIGKILL) };
+                        return Err(error);
+                    }
+                },
                 agent,
                 #[cfg(target_os = "linux")]
                 directory: std::fs::File::open(format!("/proc/{pid}")).ok(),
@@ -108,8 +178,10 @@ impl Command {
                 started: crate::peer::process_info(pid).ok().map(|info| info.started),
             };
             children.insert(pid, child);
-            key
-        });
+            Some(key)
+        } else {
+            None
+        };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = agent;
         Ok(Child {
@@ -176,8 +248,18 @@ fn unregister(key: Option<RegistrationKey>) {
             .get(&key.pid)
             .is_some_and(|child| child.key == key)
         {
-            registered.remove(&key.pid);
+            remove_registration(&mut registered, key.pid);
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_registration(registered: &mut BTreeMap<Pid, Registration>, pid: Pid) {
+    if let Some(identity) = registered.remove(&pid).and_then(|child| child.identity)
+        && let Some(generation) = active_generation().as_mut()
+        && let Err(error) = generation.unregister(identity)
+    {
+        tracing::warn!(pid, error_kind = ?error.kind(), "could not remove child from generation record");
     }
 }
 

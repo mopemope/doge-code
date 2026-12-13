@@ -88,7 +88,6 @@ impl ChildSpec {
                 .stdin(options.stdin)
                 .stdout(options.stdout)
                 .stderr(options.stderr)
-                .process_group(0)
                 .kill_on_drop(false);
             if let Some(dir) = options.cwd_fd {
                 // SAFETY: This closure calls only async-signal-safe fchdir and

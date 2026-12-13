@@ -135,15 +135,15 @@
 
 **Files:** `crates/dgc-daemon/src/spawn_registry.rs`（登録と解除の記録）、新規 `crates/dgc-daemon/src/generation.rs`、`server.rs`（起動順序）、`lib.rs`、`agent.rs`（resume と send の拒否）、`dgc-protocol/src/methods.rs`（`DaemonStatus`）、`commands/daemon.rs`、テスト
 
-- [ ] **テストを書く:**
+- [x] **テストを書く:**
   - `startup_stops_previous_generation_process_groups`: 専用プロセスのデーモン（`dgc daemon run`）で、長く動くスクリプト（`sleep`）と、ターン中で止まる偽プロバイダを起動する。デーモンを SIGKILL し、新しいデーモンを起動したら、両方が止まっている。
   - `startup_ignores_reused_pids`: 記録の pid を、開始時刻が違う無関係のプロセス（テストが起動した `sleep`）に向ける。新しいデーモンはそれに触らない。
   - `clean_shutdown_leaves_nothing_to_stop`: 正常停止の後の起動では、何も止めない。
   - `resume_refuses_while_previous_provider_survives`: 止められなかったプロバイダを模す（テスト用の注入）。resume がエラーになり、そのプロセスが終われば resume できる。
   - `generation_file_is_private_and_never_follows_symlinks`
   - `daemon_status_reports_containment`
-- [ ] 失敗することを確かめ、実装し、成功させる。
-- [ ] Commit: `fix(daemon): stop the previous generation's processes at startup`
+- [x] 失敗することを確かめ、実装し、成功させる。
+- [x] Commit: `fix(daemon): stop the previous generation's processes at startup`
 
 ### Task 3: Linux の cgroup による収容と接続の分類
 

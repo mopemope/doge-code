@@ -6,7 +6,7 @@ use dgc_daemon::schedule::localtime::format_local;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
-    DaemonStatus, ProviderStatus, ScheduleListEntry, ScriptState, ScriptStatus,
+    ContainmentMode, DaemonStatus, ProviderStatus, ScheduleListEntry, ScriptState, ScriptStatus,
     WorkspaceArchiveResult,
 };
 use dgc_protocol::model::{
@@ -124,6 +124,19 @@ pub fn daemon_status_text(status: &DaemonStatus) -> String {
         escape_line(&status.started_at),
         escape_line(&status.path_env)
     );
+    if let Some(containment) = &status.containment {
+        match containment.mode {
+            ContainmentMode::Cgroup => text.push_str("\ncontainment: cgroup"),
+            ContainmentMode::ProcessGroups => {
+                text.push_str("\ncontainment: process groups");
+                if let Some(reason) = containment.reason {
+                    text.push_str(" (");
+                    text.push_str(reason.as_str());
+                    text.push(')');
+                }
+            }
+        }
+    }
     for provider in &status.providers {
         text.push('\n');
         text.push_str(&provider_line(provider));
