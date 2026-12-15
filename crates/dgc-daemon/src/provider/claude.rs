@@ -86,8 +86,12 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use dgc_protocol::event::EventKind;
-use dgc_protocol::model::{Decision, PermissionKind, ProviderKind};
-use dgc_protocol::{chunk_text, truncate_summary};
+use dgc_protocol::model::{
+    Decision, PermissionKind, PermissionQuestion, ProviderKind, QuestionAnswer,
+};
+use dgc_protocol::{
+    MAX_PERMISSION_RAW_BYTES, chunk_text, is_bidi_control, plan_body_prefix, truncate_summary,
+};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::ChildStdin;
@@ -98,8 +102,8 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::{
-    AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
-    drain_ready_events, rate_limited_event,
+    AgentSpec, BoxFut, PermissionDetails, PermissionResponse, ProviderAdapter, ProviderError,
+    ProviderEvent, ProviderSession, drain_ready_events, rate_limited_event,
 };
 use crate::process::{ChildIo, ChildProcess, ChildSpec, LineEvent, TailBuffer};
 
@@ -203,10 +207,11 @@ mod wire {
     }
 
     pub(super) fn permission_deny(request_id: &str) -> Value {
-        control_success(
-            request_id,
-            json!({"behavior": "deny", "message": DENY_MESSAGE}),
-        )
+        permission_deny_with_message(request_id, DENY_MESSAGE)
+    }
+
+    pub(super) fn permission_deny_with_message(request_id: &str, message: &str) -> Value {
+        control_success(request_id, json!({"behavior": "deny", "message": message}))
     }
 
     /// Error answer to a control request dgc does not handle. Not recorded;
@@ -352,12 +357,18 @@ struct InitialPermissionMode {
     resumed: bool,
 }
 
+struct PendingTool {
+    wire_id: String,
+    kind: PermissionKind,
+    input: Value,
+}
+
 #[derive(Default)]
 struct State {
     /// dgc's control requests awaiting a response.
     controls: HashMap<String, (Control, oneshot::Sender<Value>)>,
-    /// Unanswered `can_use_tool` requests: request id → tool input.
-    permissions: HashMap<String, Value>,
+    /// Unanswered `can_use_tool` requests keyed by an internal request ID.
+    permissions: HashMap<String, PendingTool>,
     /// User messages awaiting a result, in wire order. All have a UUID.
     prompts: VecDeque<InFlightPrompt>,
     rate_limit_emitted: bool,
@@ -379,6 +390,15 @@ struct State {
 }
 
 impl State {
+    fn withdraw_permission(&mut self, wire_id: &str) -> Option<String> {
+        let id = self
+            .permissions
+            .iter()
+            .find_map(|(id, tool)| (tool.wire_id == wire_id).then(|| id.clone()))?;
+        self.permissions.remove(&id);
+        Some(id)
+    }
+
     fn update_permission_mode(&mut self, mode: &Value, init: bool) -> Option<ProviderEvent> {
         let reported = mode.as_str()?;
         // Claude reports "default" on the wire but doesn't take it as a flag.
@@ -527,18 +547,22 @@ impl Shared {
             return Err(ProviderError::TimedOut("write"));
         }
         let deadline = deadline.min(now + WRITE_TIMEOUT);
-        let mut line = message.to_string().into_bytes();
-        line.push(b'\n');
         let write = async {
             let mut stdin = self.stdin.lock().await;
             let stdin = stdin.as_mut().ok_or(ProviderError::Exited)?;
-            stdin.write_all(&line).await.map_err(io_error)?;
-            stdin.flush().await.map_err(io_error)
+            write_line(stdin, message).await
         };
         timeout_at(deadline, write)
             .await
             .unwrap_or(Err(ProviderError::TimedOut("write")))
     }
+}
+
+async fn write_line(stdin: &mut ChildStdin, message: &Value) -> Result<(), ProviderError> {
+    let mut line = message.to_string().into_bytes();
+    line.push(b'\n');
+    stdin.write_all(&line).await.map_err(io_error)?;
+    stdin.flush().await.map_err(io_error)
 }
 
 fn io_error(err: io::Error) -> ProviderError {
@@ -761,7 +785,11 @@ impl ProviderSession for ClaudeSession {
                     return Ok(());
                 }
                 state.interrupting = Some(deadline);
-                state.permissions.drain().map(|(id, _)| id).collect()
+                state
+                    .permissions
+                    .drain()
+                    .map(|(_, tool)| tool.wire_id)
+                    .collect()
             };
             let result = self
                 .control(
@@ -828,22 +856,28 @@ impl ProviderSession for ClaudeSession {
     fn respond_permission<'a>(
         &'a mut self,
         provider_request_id: &'a str,
-        d: Decision,
+        response: PermissionResponse,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
         Box::pin(async move {
-            let input = self
-                .shared
-                .state()
-                .permissions
-                .remove(provider_request_id)
-                .ok_or_else(|| ProviderError::Protocol("unknown permission request".to_owned()))?;
-            let message = match d {
-                Decision::Allow | Decision::AllowForSession => {
-                    wire::permission_allow(provider_request_id, input)
-                }
-                Decision::Deny => wire::permission_deny(provider_request_id),
-            };
-            self.shared.write(&message).await
+            timeout(WRITE_TIMEOUT, async {
+                let mut stdin = self.shared.stdin.lock().await;
+                let stdin = stdin.as_mut().ok_or(ProviderError::Exited)?;
+                let message = {
+                    // Take the request after acquiring the writer, so a withdrawal
+                    // while waiting for stdin wins and writes no response.
+                    let mut state = self.shared.state();
+                    let tool = state
+                        .permissions
+                        .get(provider_request_id)
+                        .ok_or(ProviderError::PermissionNotFound)?;
+                    let message = tool.answer(response)?;
+                    state.permissions.remove(provider_request_id);
+                    message
+                };
+                write_line(stdin, &message).await
+            })
+            .await
+            .unwrap_or(Err(ProviderError::TimedOut("write")))
         })
     }
 
@@ -904,7 +938,9 @@ impl BufferedEvent {
         let invalidated = self.generation != generation
             && matches!(
                 self.event,
-                ProviderEvent::TurnCompleted { .. } | ProviderEvent::PermissionRequested { .. }
+                ProviderEvent::TurnCompleted { .. }
+                    | ProviderEvent::PermissionRequested { .. }
+                    | ProviderEvent::PermissionCancelled { .. }
             );
         (!invalidated).then_some(self.event)
     }
@@ -1059,6 +1095,14 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
             control_response(&mut state, &message);
             Vec::new()
         }
+        "control_cancel_request" => message["request_id"]
+            .as_str()
+            .and_then(|id| state.withdraw_permission(id))
+            .map(|provider_request_id| ProviderEvent::PermissionCancelled {
+                provider_request_id,
+            })
+            .into_iter()
+            .collect(),
         "system" => match message["subtype"].as_str() {
             Some("init") => {
                 turn_started(&mut state);
@@ -1227,27 +1271,50 @@ async fn control_request(shared: &Shared, message: &Value) -> Vec<ProviderEvent>
     }
     let tool = request["tool_name"].as_str().unwrap_or("unknown");
     let input = request.get("input").cloned().unwrap_or_else(|| json!({}));
-    let summary = format!("{tool}: {}", input_summary(&input));
-    let cancelled = {
+    let kind = permission_kind(tool);
+    let (summary, details) = permission_details(tool, kind, &input);
+    // A late answer or cancellation must never address a new request that
+    // reuses the CLI's wire ID.
+    let provider_request_id = Uuid::new_v4().to_string();
+    let (registered, collision) = {
         let mut state = shared.state();
-        let cancelled = state.interrupting.is_some() || state.swallow_results > 0;
-        if !cancelled {
-            state.permissions.insert(request_id.to_owned(), input);
+        if state.interrupting.is_some() || state.swallow_results > 0 {
+            (false, None)
+        } else if let Some(prior) = state.withdraw_permission(request_id) {
+            (false, Some(prior))
+        } else {
+            state.permissions.insert(
+                provider_request_id.clone(),
+                PendingTool {
+                    wire_id: request_id.to_owned(),
+                    kind,
+                    input,
+                },
+            );
+            (true, None)
         }
-        cancelled
     };
-    if cancelled {
-        debug!(request_id, "denying permission request of interrupted turn");
+    if !registered {
+        debug!(
+            request_id,
+            "denying interrupted or duplicate permission request"
+        );
         if let Err(error) = shared.write(&wire::permission_deny(request_id)).await {
             debug!(%error, "could not deny claude permission request");
         }
-        return Vec::new();
+        return collision
+            .map(|provider_request_id| ProviderEvent::PermissionCancelled {
+                provider_request_id,
+            })
+            .into_iter()
+            .collect();
     }
     vec![ProviderEvent::PermissionRequested {
-        provider_request_id: request_id.to_owned(),
-        kind: permission_kind(tool),
+        provider_request_id,
+        kind,
         summary,
         raw: request.clone(),
+        details,
     }]
 }
 
@@ -1255,8 +1322,131 @@ fn permission_kind(tool: &str) -> PermissionKind {
     match tool {
         "Bash" => PermissionKind::Command,
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => PermissionKind::FileChange,
+        "AskUserQuestion" => PermissionKind::Question,
+        "ExitPlanMode" => PermissionKind::Plan,
         _ => PermissionKind::Tool,
     }
+}
+
+fn permission_details(
+    tool: &str,
+    kind: PermissionKind,
+    input: &Value,
+) -> (String, PermissionDetails) {
+    let mut details = PermissionDetails::default();
+    let summary = match kind {
+        PermissionKind::Question => {
+            details.questions = parse_questions(input);
+            if details.questions.is_some() {
+                "AskUserQuestion: answer the questions".to_owned()
+            } else {
+                "AskUserQuestion: unsupported questions; only deny is available".to_owned()
+            }
+        }
+        PermissionKind::Plan => {
+            details.plan_file_path = input["planFilePath"].as_str().map(truncate_summary);
+            if let Some(plan) = input["plan"].as_str() {
+                let (body, truncated) = plan_body_prefix(plan);
+                details.body = Some(body.to_owned());
+                details.body_truncated = truncated;
+                "ExitPlanMode: review the plan".to_owned()
+            } else {
+                "ExitPlanMode: Claude sent no plan text".to_owned()
+            }
+        }
+        _ => format!("{tool}: {}", input_summary(input)),
+    };
+    (summary, details)
+}
+
+fn parse_questions(input: &Value) -> Option<Vec<PermissionQuestion>> {
+    let original = input.get("questions")?;
+    let entries = original.as_array()?;
+    if !(1..=4).contains(&entries.len())
+        || serde_json::to_vec(original).ok()?.len() > MAX_PERMISSION_RAW_BYTES
+    {
+        return None;
+    }
+
+    let mut questions: Vec<PermissionQuestion> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let question = entry["question"].as_str()?;
+        let header = entry["header"].as_str()?;
+        let options = entry["options"].as_array()?;
+        if questions.iter().any(|known| known.question == question)
+            || header.chars().any(|c| c.is_control() || is_bidi_control(c))
+            || !(2..=9).contains(&options.len())
+        {
+            return None;
+        }
+        for (i, option) in options.iter().enumerate() {
+            let label = option["label"].as_str()?;
+            if label.trim().is_empty() || options[..i].iter().any(|prior| prior["label"] == label) {
+                return None;
+            }
+        }
+        questions.push(PermissionQuestion {
+            question: question.to_owned(),
+            header: header.to_owned(),
+            options: serde_json::from_value(entry["options"].clone()).ok()?,
+            multi_select: entry["multiSelect"].as_bool()?,
+        });
+    }
+    Some(questions)
+}
+
+impl PendingTool {
+    fn answer(&self, response: PermissionResponse) -> Result<Value, ProviderError> {
+        let id = &self.wire_id;
+        match (self.kind, response.decision) {
+            (_, Decision::Deny) => Ok(match response.message {
+                Some(message) => wire::permission_deny_with_message(id, &message),
+                None => wire::permission_deny(id),
+            }),
+            (PermissionKind::Question, Decision::Allow) => {
+                let updated = response
+                    .answers
+                    .and_then(|answers| question_input(&self.input, answers))
+                    .ok_or_else(invalid_permission_response)?;
+                Ok(wire::permission_allow(id, updated))
+            }
+            (PermissionKind::Question | PermissionKind::Plan, Decision::AllowForSession) => {
+                Err(invalid_permission_response())
+            }
+            _ => Ok(wire::permission_allow(id, self.input.clone())),
+        }
+    }
+}
+
+fn invalid_permission_response() -> ProviderError {
+    ProviderError::Protocol("invalid Claude permission response".to_owned())
+}
+
+/// Keep Claude's original questions and map the ordered answers by question text.
+fn question_input(input: &Value, answers: Vec<QuestionAnswer>) -> Option<Value> {
+    let questions = parse_questions(input)?;
+    if answers.len() != questions.len() {
+        return None;
+    }
+    let mut selections = serde_json::Map::new();
+    for (question, answer) in questions.into_iter().zip(answers) {
+        let mut choices = answer.labels.into_iter().chain(answer.other);
+        let value = if question.multi_select {
+            let choices: Vec<_> = choices.map(Value::String).collect();
+            if choices.is_empty() {
+                return None;
+            }
+            Value::Array(choices)
+        } else {
+            let choice = choices.next()?;
+            if choices.next().is_some() {
+                return None;
+            }
+            Value::String(choice)
+        };
+        selections.insert(question.question, value);
+    }
+    Some(json!({"questions": input["questions"], "answers": selections}))
 }
 
 /// The most telling input field of a tool call, else its compact JSON.

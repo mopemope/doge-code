@@ -47,7 +47,25 @@ pub fn truncate_title(title: &str) -> String {
 }
 
 /// Major version of the daemon socket protocol. Clients and daemon must agree.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
+
+pub const MAX_ANSWER_BYTES: usize = 4_096;
+pub const MAX_DENY_MESSAGE_BYTES: usize = 16_384;
+pub const MAX_PLAN_BODY_BYTES: usize = 65_536;
+
+/// Return the displayable plan prefix and whether any bytes were dropped.
+pub fn plan_body_prefix(body: &str) -> (&str, bool) {
+    let end = body.floor_char_boundary(MAX_PLAN_BODY_BYTES);
+    (&body[..end], end < body.len())
+}
+
+/// Unicode bidirectional formatting characters that can visually reorder text.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
 
 /// Upper bound for one newline-delimited protocol message, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
@@ -183,5 +201,72 @@ mod tests {
         // Exactly at the limit nothing is cut.
         let exact = "y".repeat(MAX_SUMMARY_BYTES);
         assert_eq!(truncate_summary(&exact), exact);
+    }
+}
+
+#[cfg(test)]
+mod question_relay {
+    use crate::methods::PermissionRespondParams;
+    use crate::model::PendingPermission;
+    use serde_json::json;
+
+    #[test]
+    fn protocol_7_roundtrips_question_relay() {
+        assert_eq!(super::PROTOCOL_VERSION, 7);
+        let response = json!({
+            "id":"perm_00000000000000000000000000000001",
+            "decision":"allow", "answers":[{"labels":["red"],"other":"magenta"}]
+        });
+        let decoded: PermissionRespondParams =
+            serde_json::from_value(response.clone()).expect("decode response");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode response"),
+            response
+        );
+
+        let permission = json!({
+            "id":"perm_00000000000000000000000000000001",
+            "agent_id":"agt_00000000000000000000000000000001",
+            "kind":"plan","summary":"ExitPlanMode","raw":{},"created_at":"2026-12-15T00:00:00Z",
+            "body":"Create hello.txt","plan_file_path":"/WORKSPACE/plans/hello.md","body_truncated":true
+        });
+        let decoded: PendingPermission =
+            serde_json::from_value(permission.clone()).expect("decode permission");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode permission"),
+            permission
+        );
+    }
+
+    #[test]
+    fn protocol_7_plan_prefix_keeps_utf8_boundaries() {
+        let body = format!("{}\u{20ac}", "x".repeat(super::MAX_PLAN_BODY_BYTES - 1));
+        let (prefix, truncated) = super::plan_body_prefix(&body);
+        assert_eq!(prefix, &body[..super::MAX_PLAN_BODY_BYTES - 1]);
+        assert!(truncated);
+        let exact = "é".repeat(super::MAX_PLAN_BODY_BYTES / 2);
+        assert_eq!(super::plan_body_prefix(&exact), (exact.as_str(), false));
+    }
+
+    #[test]
+    fn protocol_7_omits_absent_permission_fields() {
+        let response = json!({"id":"perm_00000000000000000000000000000001","decision":"deny"});
+        let decoded: PermissionRespondParams =
+            serde_json::from_value(response.clone()).expect("decode old response");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode response"),
+            response
+        );
+        let permission = json!({
+            "id":"perm_00000000000000000000000000000001",
+            "agent_id":"agt_00000000000000000000000000000001",
+            "kind":"command","summary":"Bash","raw":{},"created_at":"2026-12-15T00:00:00Z"
+        });
+        let decoded: PendingPermission =
+            serde_json::from_value(permission.clone()).expect("decode old permission");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode permission"),
+            permission
+        );
     }
 }

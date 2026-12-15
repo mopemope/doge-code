@@ -325,6 +325,10 @@ pub struct AgentEventsQuery {
 pub struct PermissionRespondParams {
     pub id: PermissionId,
     pub decision: Decision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<crate::model::QuestionAnswer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

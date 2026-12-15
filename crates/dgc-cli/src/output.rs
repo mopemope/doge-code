@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use dgc_daemon::schedule::localtime::format_local;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::AgentId;
+use dgc_protocol::is_bidi_control;
 use dgc_protocol::methods::{
     ContainmentMode, DaemonStatus, ProviderStatus, ScheduleListEntry, ScriptState, ScriptStatus,
     WorkspaceArchiveResult,
@@ -102,15 +103,6 @@ pub fn script_line(script: &ScriptStatus) -> String {
     }
 }
 
-/// Unicode bidirectional formatting characters (embeddings, overrides,
-/// isolates and marks) that can visually reorder a line.
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 /// One compact JSON line.
 pub fn daemon_status_json(status: &DaemonStatus) -> serde_json::Result<String> {
     serde_json::to_string(status)
@@ -200,6 +192,8 @@ pub fn kind_name(kind: PermissionKind) -> &'static str {
         PermissionKind::FileChange => "file_change",
         PermissionKind::Tool => "tool",
         PermissionKind::Other => "other",
+        PermissionKind::Question => "question",
+        PermissionKind::Plan => "plan",
     }
 }
 

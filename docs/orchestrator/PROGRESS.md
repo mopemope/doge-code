@@ -36,7 +36,7 @@
     - 2026-12-14 の独立レビュー対応。Linux では後継デーモンを旧 cgroup の外へ移してから回収する。回収できない cgroup の接続制限と記録を次の起動へ引き継ぐ。稼働中の元デーモンと別ブートの記録を守り、世代ファイルを圧縮する。macOS と FreeBSD のビルド条件を修正した。
     - 2026-12-14 の再レビュー対応。現状態ルートの記録にある cgroup だけを移動・回収・接続分類の対象にした。Linux のプロセスグループ停止を修正し、凍結中の個別停止を実機で確認した。TUI のテストに明示的な起動ポリシーを渡す。
     - 2026-12-14 の最終確認で重要な指摘なし。WP2 は [PR #201](https://github.com/mopemope/doge-code/pull/201) で 2026-12-13 に develop へマージされた（`d5fc4ff`、macOS を含む CI 7 ジョブ成功）。
-  - WP3（`AskUserQuestion` と `ExitPlanMode` の中継）は Task 1〜2 完了。[WP3 の計画](../superpowers/plans/2026-12-15-wp3-question-plan-relay.md)。Claude の起動と再開に、指定モードがなければ `--permission-mode manual` を渡す。次はプロトコルと権限中継を実装する。
+  - WP3（`AskUserQuestion` と `ExitPlanMode` の中継）は Task 1〜3 完了。[WP3 の計画](../superpowers/plans/2026-12-15-wp3-question-plan-relay.md)。Claude の起動と再開に、指定モードがなければ `--permission-mode manual` を渡す。ソケットプロトコル 7 で Claude の質問・計画と回答・理由付き拒否を中継する。次は CLI を実装する。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。

@@ -18,7 +18,8 @@ use dgc_daemon::provider::claude::{
     CONTROL_WAIT_BACKLOG_LIMIT, ClaudeAdapter, EVENT_BACKLOG_LIMIT, EVENT_CHANNEL_CAPACITY,
 };
 use dgc_daemon::provider::{
-    AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
+    AgentSpec, BoxFut, McpLaunch, PermissionResponse, ProviderAdapter, ProviderError,
+    ProviderEvent, ProviderSession,
 };
 use dgc_daemon::store::Store;
 use dgc_protocol::event::{AgentEvent, EventKind};
@@ -495,18 +496,19 @@ async fn claude_permission_allow() {
         kind,
         summary,
         raw,
+        ..
     } = &events[2]
     else {
         panic!("expected PermissionRequested, got {:?}", events[2]);
     };
-    assert_eq!(provider_request_id, "fea6759a-ad91-49ba-b9b6-b55ac5acaf7c");
+    assert!(session.permission_is_pending(provider_request_id));
     assert_eq!(*kind, PermissionKind::Command);
     assert!(summary.contains("touch hello.txt"), "{summary}");
     assert_eq!(raw["tool_name"], "Bash");
 
     // The scenario expects `allow` with the original input as updatedInput.
     session
-        .respond_permission(provider_request_id, Decision::Allow)
+        .respond_permission(provider_request_id, Decision::Allow.into())
         .await
         .expect("respond");
     let events = turn_events(&mut session).await;
@@ -550,7 +552,7 @@ async fn claude_permission_deny() {
     };
     assert_eq!(*kind, PermissionKind::Command);
     session
-        .respond_permission(provider_request_id, Decision::Deny)
+        .respond_permission(provider_request_id, Decision::Deny.into())
         .await
         .expect("respond");
     let events = turn_events(&mut session).await;
@@ -562,10 +564,10 @@ async fn claude_permission_deny() {
     );
     assert_eq!(events[1], text("denied"));
     assert!(matches!(events[2], ProviderEvent::TurnCompleted { .. }));
-    // An unknown request id is a protocol error, and nothing is written.
+    // An unknown request id is rejected without writing to the CLI.
     assert!(
         session
-            .respond_permission("no-such-request", Decision::Allow)
+            .respond_permission("no-such-request", Decision::Allow.into())
             .await
             .is_err()
     );
@@ -689,24 +691,24 @@ async fn claude_interrupt_denies_pending_permission() {
         .expect("send_user");
     let events = until_permission(&mut session).await;
     assert_no_rate_limited(&events);
-    assert!(
-        matches!(
-            events.last(),
-            Some(ProviderEvent::PermissionRequested { .. })
-        ),
-        "{events:?}"
-    );
+    let Some(ProviderEvent::PermissionRequested {
+        provider_request_id,
+        ..
+    }) = events.last()
+    else {
+        panic!("expected pending permission: {events:?}");
+    };
     timeout(EVENT_WAIT, session.interrupt())
         .await
         .expect("interrupt did not finish")
         .expect("interrupt");
     // The request was cancelled: answering it now is an error.
-    assert!(
+    assert!(matches!(
         session
-            .respond_permission("fea6759a-ad91-49ba-b9b6-b55ac5acaf7c", Decision::Allow)
-            .await
-            .is_err()
-    );
+            .respond_permission(provider_request_id, Decision::Allow.into())
+            .await,
+        Err(ProviderError::PermissionNotFound)
+    ));
     session
         .send_user("Reply with exactly the word: ok")
         .await
@@ -1431,12 +1433,15 @@ impl ProviderAdapter for PermissionDuringInterruptAdapter {
     ) -> BoxFut<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
         Box::pin(async move {
             let session = self.0.start(spec).await?;
-            Ok(Box::new(PermissionDuringInterruptSession(session)) as Box<dyn ProviderSession>)
+            Ok(Box::new(PermissionDuringInterruptSession(
+                session,
+                std::sync::OnceLock::new(),
+            )) as Box<dyn ProviderSession>)
         })
     }
 }
 
-struct PermissionDuringInterruptSession(Box<dyn ProviderSession>);
+struct PermissionDuringInterruptSession(Box<dyn ProviderSession>, std::sync::OnceLock<String>);
 
 impl ProviderSession for PermissionDuringInterruptSession {
     fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
@@ -1452,7 +1457,12 @@ impl ProviderSession for PermissionDuringInterruptSession {
             // The actor is already inside interrupt. The deny releases the
             // second request, which must be queued before Claude's interrupt
             // drains the pending permission map.
-            self.0.respond_permission("visible", Decision::Deny).await?;
+            self.0
+                .respond_permission(
+                    self.1.get().expect("visible request"),
+                    Decision::Deny.into(),
+                )
+                .await?;
             wait_for_event_buffer(self.0.as_mut(), 1).await;
             self.0.interrupt().await
         })
@@ -1463,15 +1473,16 @@ impl ProviderSession for PermissionDuringInterruptSession {
     }
 
     fn permission_is_pending(&self, request_id: &str) -> bool {
+        let _ = self.1.get_or_init(|| request_id.to_owned());
         self.0.permission_is_pending(request_id)
     }
 
     fn respond_permission<'a>(
         &'a mut self,
         request_id: &'a str,
-        decision: Decision,
+        response: PermissionResponse,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
-        self.0.respond_permission(request_id, decision)
+        self.0.respond_permission(request_id, response)
     }
 
     fn events(&mut self) -> &mut mpsc::Receiver<ProviderEvent> {
@@ -2052,6 +2063,8 @@ async fn claude_records_permission_mode_change() {
         .respond_permission(PermissionRespondParams {
             id: permission.id.clone(),
             decision: Decision::Deny,
+            answers: None,
+            message: None,
         })
         .await
         .expect("deny Bash");

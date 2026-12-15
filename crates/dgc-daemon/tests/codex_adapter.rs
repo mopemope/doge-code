@@ -16,7 +16,8 @@ use dgc_daemon::handlers;
 use dgc_daemon::paths::DaemonPaths;
 use dgc_daemon::provider::codex::{CodexAdapter, EVENT_CHANNEL_CAPACITY};
 use dgc_daemon::provider::{
-    AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
+    AgentSpec, BoxFut, McpLaunch, PermissionResponse, ProviderAdapter, ProviderError,
+    ProviderEvent, ProviderSession,
 };
 use dgc_daemon::store::Store;
 use dgc_protocol::event::{AgentEvent, EventKind};
@@ -458,6 +459,7 @@ async fn codex_command_approval_accept() {
         kind,
         summary,
         raw,
+        ..
     } = &events[2]
     else {
         panic!("expected PermissionRequested, got {:?}", events[2]);
@@ -469,7 +471,7 @@ async fn codex_command_approval_accept() {
 
     // The scenario expects {"id":0,"result":{"decision":"accept"}}.
     session
-        .respond_permission(provider_request_id, Decision::Allow)
+        .respond_permission(provider_request_id, Decision::Allow.into())
         .await
         .expect("respond");
     let events = turn_events(&mut session).await;
@@ -523,7 +525,7 @@ async fn codex_file_change_decline() {
 
     // No availableDecisions on file changes: Deny → `decline`.
     session
-        .respond_permission(provider_request_id, Decision::Deny)
+        .respond_permission(provider_request_id, Decision::Deny.into())
         .await
         .expect("respond");
     let events = turn_events(&mut session).await;
@@ -538,7 +540,7 @@ async fn codex_file_change_decline() {
     // An unknown request id is a protocol error, and nothing is written.
     assert!(
         session
-            .respond_permission("no-such-request", Decision::Allow)
+            .respond_permission("no-such-request", Decision::Allow.into())
             .await
             .is_err()
     );
@@ -633,7 +635,7 @@ async fn codex_interrupt_cancels_pending_approval() {
         .expect("interrupt");
     assert!(
         session
-            .respond_permission(&request_id, Decision::Allow)
+            .respond_permission(&request_id, Decision::Allow.into())
             .await
             .is_err()
     );
@@ -811,6 +813,7 @@ async fn codex_mcp_elicitation_is_relayed_as_permission() {
             kind,
             summary: actual,
             raw,
+            ..
         } = elicitation_approval(&mut session).await
         else {
             unreachable!("elicitation_approval requires PermissionRequested");
@@ -820,7 +823,7 @@ async fn codex_mcp_elicitation_is_relayed_as_permission() {
         assert_eq!(actual, summary);
         assert_eq!(raw["_meta"]["tool_name"], tool);
         session
-            .respond_permission(id, decision)
+            .respond_permission(id, decision.into())
             .await
             .expect("respond");
     }
@@ -843,7 +846,7 @@ async fn codex_mcp_elicitation_cancelled_on_interrupt() {
         .expect("interrupt");
     assert!(
         session
-            .respond_permission("0", Decision::Allow)
+            .respond_permission("0", Decision::Allow.into())
             .await
             .is_err()
     );
@@ -1010,6 +1013,8 @@ async fn codex_elicitation_payload_is_bounded_with_json_escaped_arguments() {
             .respond_permission(PermissionRespondParams {
                 id: permission.id.clone(),
                 decision: Decision::Deny,
+                answers: None,
+                message: None,
             })
             .await
             .expect("deny");
@@ -1047,6 +1052,7 @@ async fn permissions_request(scenario: &str, decision: Decision) {
         kind,
         summary,
         raw,
+        ..
     }) = events.last()
     else {
         panic!("expected PermissionRequested, got {events:?}");
@@ -1060,7 +1066,7 @@ async fn permissions_request(scenario: &str, decision: Decision) {
     );
     assert_eq!(raw["permissions"]["network"]["enabled"], true);
     session
-        .respond_permission(provider_request_id, decision)
+        .respond_permission(provider_request_id, decision.into())
         .await
         .expect("respond");
     let events = turn_events(&mut session).await;
@@ -1445,9 +1451,9 @@ impl ProviderSession for SteerBeforeInterruptSession {
     fn respond_permission<'a>(
         &'a mut self,
         request_id: &'a str,
-        decision: Decision,
+        response: PermissionResponse,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
-        self.0.respond_permission(request_id, decision)
+        self.0.respond_permission(request_id, response)
     }
 
     fn events(&mut self) -> &mut mpsc::Receiver<ProviderEvent> {

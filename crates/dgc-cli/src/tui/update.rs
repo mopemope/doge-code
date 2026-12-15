@@ -1043,6 +1043,8 @@ fn permission_key(state: &mut AppState, key: &KeyInput, fx: &mut Vec<Effect>) {
     let params = PermissionRespondParams {
         id: permission.id.clone(),
         decision,
+        answers: None,
+        message: None,
     };
     let request = RequestTag::Respond {
         permission_id: permission.id.clone(),

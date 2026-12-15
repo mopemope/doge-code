@@ -42,7 +42,9 @@ use std::pin::Pin;
 
 use dgc_protocol::event::EventKind;
 use dgc_protocol::ids::AgentId;
-use dgc_protocol::model::{Decision, PermissionKind, ProviderKind};
+use dgc_protocol::model::{
+    Decision, PermissionKind, PermissionQuestion, ProviderKind, QuestionAnswer,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -86,6 +88,33 @@ pub struct McpLaunch {
     pub env: Vec<(String, String)>,
 }
 
+/// A user's response to one pending permission request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PermissionResponse {
+    pub decision: Decision,
+    pub answers: Option<Vec<QuestionAnswer>>,
+    pub message: Option<String>,
+}
+
+impl From<Decision> for PermissionResponse {
+    fn from(decision: Decision) -> Self {
+        Self {
+            decision,
+            answers: None,
+            message: None,
+        }
+    }
+}
+
+/// Structured fields with a provider-specific source.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PermissionDetails {
+    pub questions: Option<Vec<PermissionQuestion>>,
+    pub body: Option<String>,
+    pub body_truncated: bool,
+    pub plan_file_path: Option<String>,
+}
+
 impl McpLaunch {
     fn command_str(&self) -> Result<&str, ProviderError> {
         self.command
@@ -107,7 +136,10 @@ pub enum ProviderEvent {
         kind: PermissionKind,
         summary: String,
         raw: Value,
+        details: PermissionDetails,
     },
+    /// The provider withdrew a single outstanding permission.
+    PermissionCancelled { provider_request_id: String },
     /// The current turn ended.
     TurnCompleted {
         usage: Option<Value>,
@@ -149,6 +181,8 @@ pub enum ProviderError {
     Io(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
+    #[error("permission request is no longer pending")]
+    PermissionNotFound,
     #[error("provider session has exited")]
     Exited,
     /// The named call did not complete within its bound.
@@ -199,7 +233,7 @@ pub trait ProviderSession: Send {
     fn respond_permission<'a>(
         &'a mut self,
         provider_request_id: &'a str,
-        d: Decision,
+        response: PermissionResponse,
     ) -> BoxFut<'a, Result<(), ProviderError>>;
 
     /// The session's event stream.

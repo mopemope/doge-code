@@ -62,7 +62,12 @@ pub async fn run(command: PermitCommand, json: bool) -> CliResult<ExitCode> {
     let result: Value = client
         .call(
             PERMISSION_RESPOND,
-            &PermissionRespondParams { id, decision },
+            &PermissionRespondParams {
+                id,
+                decision,
+                answers: None,
+                message: None,
+            },
         )
         .await?;
     print_done(json, &result, word)?;

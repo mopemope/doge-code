@@ -64,7 +64,9 @@ use crate::events_log::{EventHistory, EventLog, EventLogError};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::generation::PreviousProviders;
 use crate::paths::{DaemonPaths, ensure_private_dir};
-use crate::provider::{McpLaunch, ProviderAdapter, ProviderError, non_auto_default_mode};
+use crate::provider::{
+    McpLaunch, PermissionResponse, ProviderAdapter, ProviderError, non_auto_default_mode,
+};
 use crate::store::{Store, write_atomic};
 use crate::time::{now_rfc3339, parse_rfc3339, rfc3339_before_at};
 
@@ -1408,7 +1410,11 @@ impl AgentManager {
         let result = self
             .request(&agent_id, |reply| Command::RespondPermission {
                 id: params.id,
-                decision: params.decision,
+                response: PermissionResponse {
+                    decision: params.decision,
+                    answers: params.answers,
+                    message: params.message,
+                },
                 reply,
             })
             .await;

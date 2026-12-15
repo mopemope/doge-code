@@ -23,7 +23,8 @@ use dgc_daemon::events_log::EventLog;
 use dgc_daemon::paths::DaemonPaths;
 use dgc_daemon::process::{ChildIo, ChildProcess, ChildSpec, LineEvent};
 use dgc_daemon::provider::{
-    AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
+    AgentSpec, BoxFut, PermissionResponse, ProviderAdapter, ProviderError, ProviderEvent,
+    ProviderSession,
 };
 use dgc_daemon::script::ScriptManager;
 use dgc_daemon::store::Store;
@@ -216,14 +217,17 @@ impl ProviderSession for ScriptedSession {
     fn respond_permission<'a>(
         &'a mut self,
         provider_request_id: &'a str,
-        d: Decision,
+        response: PermissionResponse,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
         Box::pin(async move {
             assert_ne!(
                 provider_request_id, "panic-on-response",
                 "synthetic panic payload"
             );
-            self.record(Call::Respond(provider_request_id.to_owned(), d))
+            self.record(Call::Respond(
+                provider_request_id.to_owned(),
+                response.decision,
+            ))
         })
     }
 
@@ -453,6 +457,7 @@ fn permission_request(id: &str) -> ProviderEvent {
         kind: PermissionKind::Command,
         summary: format!("run {id}"),
         raw: serde_json::json!({"cmd": "ls"}),
+        details: Default::default(),
     }
 }
 
@@ -1008,6 +1013,8 @@ async fn permission_roundtrip_returns_to_running() {
         .respond_permission(PermissionRespondParams {
             id: perm_id.clone(),
             decision: Decision::Allow,
+            answers: None,
+            message: None,
         })
         .await
         .expect("respond");
@@ -1023,6 +1030,8 @@ async fn permission_roundtrip_returns_to_running() {
         .respond_permission(PermissionRespondParams {
             id: perm_id.clone(),
             decision: Decision::Deny,
+            answers: None,
+            message: None,
         })
         .await
         .expect_err("already resolved");
@@ -1182,6 +1191,8 @@ async fn actor_panic_cleans_up_live_entry_and_pending_permissions() {
             .respond_permission(PermissionRespondParams {
                 id: trigger,
                 decision: Decision::Deny,
+                answers: None,
+                message: None,
             })
             .await
             .expect_err("the actor panics while responding");
@@ -1915,6 +1926,8 @@ fn restart_resolves_unanswered_permissions_as_cancelled() {
             .respond_permission(PermissionRespondParams {
                 id: decided.clone(),
                 decision: Decision::Deny,
+                answers: None,
+                message: None,
             })
             .await
             .expect("deny the first request");

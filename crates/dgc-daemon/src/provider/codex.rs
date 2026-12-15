@@ -128,8 +128,8 @@ use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
 use super::{
-    AgentSpec, BoxFut, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
-    rate_limited_event,
+    AgentSpec, BoxFut, PermissionResponse, ProviderAdapter, ProviderError, ProviderEvent,
+    ProviderSession, rate_limited_event,
 };
 use crate::process::{ChildIo, ChildProcess, ChildSpec, LineEvent, TailBuffer};
 
@@ -879,16 +879,21 @@ impl ProviderSession for CodexSession {
     fn respond_permission<'a>(
         &'a mut self,
         provider_request_id: &'a str,
-        d: Decision,
+        response: PermissionResponse,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
         Box::pin(async move {
+            if response.answers.is_some() || response.message.is_some() {
+                return Err(ProviderError::Protocol(
+                    "invalid Codex permission response".to_owned(),
+                ));
+            }
             let approval = self
                 .shared
                 .state()
                 .approvals
                 .remove(provider_request_id)
-                .ok_or_else(|| ProviderError::Protocol("unknown permission request".to_owned()))?;
-            self.shared.write(&approval.answer(d)).await
+                .ok_or(ProviderError::PermissionNotFound)?;
+            self.shared.write(&approval.answer(response.decision)).await
         })
     }
 
@@ -1489,6 +1494,7 @@ async fn server_request(
                 kind,
                 summary: truncate_summary(&summary),
                 raw: params.clone(),
+                details: Default::default(),
             }];
         }
         approval

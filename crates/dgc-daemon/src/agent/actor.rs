@@ -9,10 +9,10 @@ use std::time::Duration;
 use dgc_protocol::event::EventKind;
 use dgc_protocol::ids::PermissionId;
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, PendingPermission, PermissionKind, Resolution, SendBehavior,
-    SendOutcome,
+    Agent, AgentState, Decision, PendingPermission, PermissionKind, ProviderKind, Resolution,
+    SendBehavior, SendOutcome,
 };
-use dgc_protocol::{chunk_text, truncate_summary};
+use dgc_protocol::{MAX_ANSWER_BYTES, MAX_DENY_MESSAGE_BYTES, chunk_text, truncate_summary};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -23,7 +23,8 @@ use super::{
     provider, save_queue,
 };
 use crate::provider::{
-    AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
+    AgentSpec, BoxFut, McpLaunch, PermissionDetails, PermissionResponse, ProviderAdapter,
+    ProviderError, ProviderEvent, ProviderSession,
 };
 use crate::time::now_rfc3339;
 
@@ -40,7 +41,7 @@ pub(super) enum Command {
     },
     RespondPermission {
         id: PermissionId,
-        decision: Decision,
+        response: PermissionResponse,
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
     Archive {
@@ -383,10 +384,10 @@ impl Actor {
             }
             Command::RespondPermission {
                 id,
-                decision,
+                response,
                 reply,
             } => {
-                let _ = reply.send(self.respond_permission(id, decision).await);
+                let _ = reply.send(self.respond_permission(id, response).await);
                 Flow::Continue
             }
             Command::Archive { reply } => {
@@ -500,7 +501,8 @@ impl Actor {
                 ProviderEvent::TurnCompleted { usage, .. } => self
                     .shared
                     .emit_or_warn(&self.agent.id, EventKind::TurnCompleted { usage }),
-                ProviderEvent::PermissionRequested { .. } => {
+                ProviderEvent::PermissionRequested { .. }
+                | ProviderEvent::PermissionCancelled { .. } => {
                     debug!(agent_id = %self.agent.id, "dropped permission request of interrupted turn");
                 }
                 ProviderEvent::SessionStarted { session_id } => self.session_started(session_id),
@@ -538,32 +540,53 @@ impl Actor {
     async fn respond_permission(
         &mut self,
         id: PermissionId,
-        decision: Decision,
+        response: PermissionResponse,
     ) -> Result<(), AgentError> {
-        let request_id = lock(&self.shared.permissions)
-            .get(&id)
-            .filter(|entry| entry.permission.agent_id == self.agent.id)
-            .map(|entry| entry.provider_request_id.clone())
-            .ok_or(AgentError::NotFound("permission"))?;
+        let (request_id, validation) = {
+            let pending = lock(&self.shared.permissions);
+            let entry = pending
+                .get(&id)
+                .filter(|entry| entry.permission.agent_id == self.agent.id)
+                .ok_or(AgentError::NotFound("permission"))?;
+            (
+                entry.provider_request_id.clone(),
+                validate_permission_response(self.agent.provider, &entry.permission, &response),
+            )
+        };
+        if !self.session.permission_is_pending(&request_id) {
+            self.resolve_permission(id, Resolution::Cancelled);
+            return Err(AgentError::NotFound("permission"));
+        }
+        validation.map_err(|message| AgentError::InvalidParams(message.to_owned()))?;
+        let decision = response.decision;
         let responded = bounded(
             self.timeouts.call,
             "respond_permission",
-            self.session.respond_permission(&request_id, decision),
+            self.session.respond_permission(&request_id, response),
         )
         .await;
-        self.note(responded).map_err(provider)?;
-        lock(&self.shared.permissions).remove(&id);
+        match self.note(responded) {
+            Ok(()) => self.resolve_permission(id, Resolution::Decided(decision)),
+            Err(ProviderError::PermissionNotFound) => {
+                self.resolve_permission(id, Resolution::Cancelled);
+                return Err(AgentError::NotFound("permission"));
+            }
+            Err(err) => return Err(provider(err)),
+        }
+        Ok(())
+    }
+
+    fn resolve_permission(&mut self, id: PermissionId, resolution: Resolution) {
+        if lock(&self.shared.permissions).remove(&id).is_none() {
+            return;
+        }
         self.shared.emit_or_warn(
             &self.agent.id,
-            EventKind::PermissionResolved {
-                id,
-                resolution: Resolution::Decided(decision),
-            },
+            EventKind::PermissionResolved { id, resolution },
         );
         if self.agent.state == AgentState::WaitingPermission && !self.has_pending() {
             self.set_state(AgentState::Running);
         }
-        Ok(())
     }
 
     async fn handle_event(&mut self, event: ProviderEvent) -> Flow {
@@ -584,9 +607,25 @@ impl Actor {
                 kind,
                 summary,
                 raw,
+                details,
             } => {
                 if self.session.permission_is_pending(&provider_request_id) {
-                    self.request_permission(provider_request_id, kind, summary, raw);
+                    self.request_permission(provider_request_id, kind, summary, raw, details);
+                }
+                Flow::Continue
+            }
+            ProviderEvent::PermissionCancelled {
+                provider_request_id,
+            } => {
+                let id = lock(&self.shared.permissions)
+                    .iter()
+                    .find_map(|(id, entry)| {
+                        (entry.permission.agent_id == self.agent.id
+                            && entry.provider_request_id == provider_request_id)
+                            .then(|| id.clone())
+                    });
+                if let Some(id) = id {
+                    self.resolve_permission(id, Resolution::Cancelled);
                 }
                 Flow::Continue
             }
@@ -618,8 +657,9 @@ impl Actor {
         kind: PermissionKind,
         summary: String,
         raw: Value,
+        details: PermissionDetails,
     ) {
-        let permission = PendingPermission::new(
+        let mut permission = PendingPermission::new(
             PermissionId::generate(),
             self.agent.id.clone(),
             kind,
@@ -627,6 +667,10 @@ impl Actor {
             raw,
             now_rfc3339(),
         );
+        permission.questions = details.questions;
+        permission.body = details.body;
+        permission.body_truncated = details.body_truncated;
+        permission.plan_file_path = details.plan_file_path;
         lock(&self.shared.permissions).insert(
             permission.id.clone(),
             PendingEntry {
@@ -676,4 +720,67 @@ impl Actor {
         };
         self.fail(message).await
     }
+}
+
+fn validate_permission_response(
+    provider: ProviderKind,
+    permission: &PendingPermission,
+    response: &PermissionResponse,
+) -> Result<(), &'static str> {
+    if let Some(message) = &response.message {
+        if provider != ProviderKind::Claude || response.decision != Decision::Deny {
+            return Err("only a Claude denial can include a message");
+        }
+        if message.len() > MAX_DENY_MESSAGE_BYTES {
+            return Err("denial message is too long");
+        }
+    }
+    if response.answers.is_some()
+        && (provider != ProviderKind::Claude
+            || permission.kind != PermissionKind::Question
+            || response.decision != Decision::Allow)
+    {
+        return Err("answers require a one-time question response");
+    }
+    match (permission.kind, response.decision) {
+        (PermissionKind::Plan | PermissionKind::Question, Decision::AllowForSession) => {
+            return Err("questions and plans cannot be approved for the session");
+        }
+        (PermissionKind::Question, Decision::Allow) => {}
+        _ => return Ok(()),
+    }
+
+    let answers = response
+        .answers
+        .as_deref()
+        .ok_or("this request is a question; answer it with dgc permit answer")?;
+    let questions = permission
+        .questions
+        .as_deref()
+        .ok_or("this request has unsupported questions and can only be denied")?;
+    if answers.len() != questions.len() {
+        return Err("provide one answer for each question");
+    }
+    for (answer, question) in answers.iter().zip(questions) {
+        if answer
+            .other
+            .as_ref()
+            .is_some_and(|text| text.len() > MAX_ANSWER_BYTES || text.trim().is_empty())
+        {
+            return Err("free-text answers must be non-empty and within the size limit");
+        }
+        let count = answer.labels.len() + usize::from(answer.other.is_some());
+        if count == 0 || (!question.multi_select && count != 1) {
+            return Err("invalid number of selections for the question");
+        }
+        if answer.labels.len() > question.options.len()
+            || answer.labels.iter().enumerate().any(|(i, label)| {
+                answer.labels[..i].contains(label)
+                    || !question.options.iter().any(|option| option.label == *label)
+            })
+        {
+            return Err("select unique labels from the question's options");
+        }
+    }
+    Ok(())
 }

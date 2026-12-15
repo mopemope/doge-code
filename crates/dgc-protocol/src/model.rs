@@ -77,6 +77,8 @@ pub enum PermissionKind {
     FileChange,
     Tool,
     Other,
+    Question,
+    Plan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -216,6 +218,28 @@ pub enum RunOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionQuestion {
+    pub question: String,
+    pub header: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPermission {
     pub id: PermissionId,
     pub agent_id: AgentId,
@@ -224,6 +248,14 @@ pub struct PendingPermission {
     /// Provider payload; replaced by `{"truncated":true}` past 64 KiB serialized.
     pub raw: Value,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<PermissionQuestion>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_file_path: Option<String>,
 }
 
 impl PendingPermission {
@@ -243,6 +275,10 @@ impl PendingPermission {
             summary: truncate_summary(&summary),
             raw: limit_raw(raw),
             created_at,
+            questions: None,
+            body: None,
+            body_truncated: false,
+            plan_file_path: None,
         }
     }
 }

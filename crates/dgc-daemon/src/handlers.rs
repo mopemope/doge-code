@@ -377,7 +377,8 @@ pub fn permission_list(agents: &AgentManager, params: Value) -> Result<Value, Rp
 }
 
 pub async fn permission_respond(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
-    let params: PermissionRespondParams = parse(params)?;
+    let params: PermissionRespondParams = serde_json::from_value(params)
+        .map_err(|_| RpcError::new(INVALID_PARAMS, "invalid permission response"))?;
     agents.respond_permission(params).await?;
     Ok(json!({}))
 }
