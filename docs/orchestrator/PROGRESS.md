@@ -25,6 +25,7 @@
 
 - 2026-12-16 PR 1（WP4/6 のうち承認待ちの確認）。WP3 は PR #202 でマージ済み。develop `1c2a44e` から `codex/permission-inbox` で作業。受入条件は 1 MiB 超でも一覧と詳細を取得でき、未読・失効・通信失敗で許可せず、別端末の解決や再接続でも件数と通知が正しいこと。
   - protocol / daemon は概要ページ、ID ごとの詳細と決裁時のセッション照合、client / CLI / TUI は全ページの取得・詳細表示・再接続時の再確認を担当。18 件の大きなプラン、カーソル削除、詳細エラー、旧 ID、質問と拒否を検証。[Linux 端末記録](permission-inbox-screen.txt)。実 Claude / Codex は未確認。次は PR 2（TurnId と Run / Task / Attempt の台帳）。PR 2 以降は未着手。
+  - [PR #203](https://github.com/mopemope/doge-code/pull/203) の CI で、一覧の取得後に取り消された要求をテストが詳細取得する競合を確認。要求の検索は同じ一覧応答の種別と概要で行い、取り消し後の応答が NOT_FOUND になる検証を維持した。
   - Codex の中断エラー後も、新しい要求だけが概要に現れ、詳細はイベントと一致することを確認。`bash scripts/verify.sh test permission` は 117 件通過。同時検証時にタイムアウトした Claude の高負荷中断テストも、テストの並列度を 4 にして再実行し通過した。
 
 - 2026-12-12 に develop `d9ba23e` で不足機能の調査を行い、[実装計画](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)を作成した。調査は読み取りのみの 3 本（プロバイダとの対話、長期運用と復旧、日常の作業の流れ）。

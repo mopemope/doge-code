@@ -681,7 +681,7 @@ async fn provider_withdraws_one_question_without_receiving_an_answer() {
     ]);
     let (daemon, mut client, ws) = start_agents(&scenario).await;
     let agent = create_agent(&mut client, &ws).await;
-    let id = pending_id(&mut client, "AskUserQuestion", "/raw/tool_name").await;
+    let id = pending_id(&mut client, "question", "/kind").await;
     let before = pending_id(&mut client, "Bash: echo before", "/summary").await;
     client
         .call_ok("permission.respond", json!({"id":before,"decision":"deny"}))
@@ -736,12 +736,12 @@ async fn duplicate_live_wire_id_revokes_both_requests() {
     ]))
     .await;
     let agent = create_agent(&mut client, &ws).await;
-    let first = pending_id(&mut client, "echo first", "/raw/input/command").await;
-    let gate = pending_id(&mut client, "echo gate", "/raw/input/command").await;
+    let first = pending_id(&mut client, "Bash: echo first", "/summary").await;
+    let gate = pending_id(&mut client, "Bash: echo gate", "/summary").await;
     client
         .call_ok("permission.respond", json!({"id":gate,"decision":"deny"}))
         .await;
-    let next = pending_id(&mut client, "echo next", "/raw/input/command").await;
+    let next = pending_id(&mut client, "Bash: echo next", "/summary").await;
     let list = client.call_ok("permission.list", json!({})).await;
     assert_eq!(
         list["permissions"]
@@ -766,10 +766,9 @@ async fn pending_id(client: &mut Client, value: &str, pointer: &str) -> Value {
         loop {
             let result = client.call_ok("permission.list", json!({})).await;
             for row in result["permissions"].as_array().expect("permission list") {
-                let detail = client
-                    .call_ok("permission.get", json!({"id":row["id"]}))
-                    .await;
-                if detail.pointer(pointer).and_then(Value::as_str) == Some(value) {
+                // A withdrawn row can disappear before permission.get. Identify the
+                // request using only fields from the same list response.
+                if row.pointer(pointer).and_then(Value::as_str) == Some(value) {
                     return row["id"].clone();
                 }
             }
