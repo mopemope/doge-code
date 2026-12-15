@@ -461,8 +461,8 @@ dgc handoff ID --to codex --follow
 - `dgc handoff ID [--to claude|codex] [--profile NAME] [--model M] [--mode MODE]
   [--dry-run] [--follow] [--json]` defaults to the other provider when you omit
   both `--to` and `--profile`. `--to` must match the selected profile.
-  `--model` and `--mode` override the profile. The new agent uses the target
-  same default mode as `dgc run` unless you choose a mode or a profile that sets one.
+  `--model` and `--mode` override the profile. The new agent uses the same
+  default mode as `dgc run` for the chosen provider unless a mode is set.
   Auto-approve modes print a warning on stderr.
 - `--dry-run` prints the prompt without starting an agent. A launch prints
   the new agent's ID and optionally follows it. A CLI launch uses the
@@ -1036,9 +1036,10 @@ repository shows another version (for example because a non-rustup `cargo` comes
 first on `PATH`), put the pinned toolchain first:
 `PATH=$HOME/.rustup/toolchains/1.99.0-<host-triple>/bin:$PATH`.
 
-Tests never run the real providers: they use the `dgc-fake-provider` binary
-replaying recorded or hand-written scenarios
-([fixtures](crates/dgc-daemon/tests/fixtures/README.md)).
+Tests use `dgc-fake-provider` to replay recorded or hand-written scenarios.
+Run the suite with a `PATH` free of real provider binaries, since daemon startup
+can probe an unconfigured provider with `--version`.
+[Provider fixtures](crates/dgc-daemon/tests/fixtures/README.md)
 
 ## Roadmap
 

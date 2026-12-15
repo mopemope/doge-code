@@ -180,7 +180,32 @@ starting the replacement turn, the actor records the ordered snapshot from
 
 Wire shapes come from recordings of the tested CLI versions in
 `crates/dgc-daemon/tests/fixtures/` (see its README). Tests replay recorded or
-synthetic scenarios through `dgc-fake-provider`; they never start the real CLIs.
+synthetic scenarios through `dgc-fake-provider`. Run the tests with a `PATH`
+free of real provider binaries. Daemon startup probes executables on `PATH`
+when its configuration omits a provider path.
+
+## Relaying permission decisions
+
+The socket protocol is version 7. The daemon owns the authoritative pending
+request and validates each decision against its provider and kind. An invalid
+response leaves the request pending. If a provider withdrawal or interrupt
+cancels a request before the response is applied, the daemon returns
+`NOT_FOUND`.
+
+- A Claude `AskUserQuestion` request exposes its structured questions and
+  choices. An allow decision must supply one validated answer per question.
+  The adapter preserves the provider's original questions and fills
+  `updatedInput.answers` using question text as the key. Single-select answers
+  are strings. Multi-select answers are arrays, with free text appended when
+  supplied. Unsupported question shapes can only be denied.
+- For `ExitPlanMode`, the body comes from that request's `input.plan` and is
+  capped at 64 KiB at a UTF-8 boundary. CLI and TUI show the escaped
+  `planFilePath` before the body, when present. If Claude sends no body, the
+  request explicitly says so and allows either decision. Each submission
+  carries its own body, including after an edit.
+- Claude denials can carry a reason. Codex requests reject reasons and
+  structured answers. The daemon log omits the question, answers, denial
+  reason, plan body, and plan file path.
 
 ## TUI
 
@@ -193,8 +218,9 @@ synthetic scenarios through `dgc-fake-provider`; they never start the real CLIs.
   permission dialog arming and `seen_end` live here.
 - `render.rs`: draws a frame from `&AppState` only.
 - `layout.rs`: pure geometry, wrapping and width measurement shared by render
-  and update (`permission_layout`), so what is drawn and what `a`/`s` accept
-  cannot disagree.
+  and update (`permission_layout`). Question and plan approval depend on the
+  same visible rows as rendering. The dialog has a separate editor for free
+  text and denial reasons.
 - `input.rs`: key mapping and the line editor (paste handling).
 - `backend.rs`: owns the RPC and subscription connections, executes `Effect`s,
   turns results and notifications into `AppEvent`s, reconnects after a

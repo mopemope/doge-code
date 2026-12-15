@@ -179,35 +179,13 @@ dgc 側の状況は次のとおり。
 
 ## WP3: `AskUserQuestion` と `ExitPlanMode` を正しく中継する（P1）
 
-タスク単位の計画: [WP3 の計画](2026-12-15-wp3-question-plan-relay.md)。TUI はユーザーが 2026-12-15 に「ダイアログで回答」を選んだ。暫定段階は設けず、本対応から実装する。
+**状態:** 実装・文書更新済み。統括者による Claude 実機確認待ち。
+[WP3 の計画](2026-12-15-wp3-question-plan-relay.md)と[進捗](../../orchestrator/PROGRESS.md)に詳細を記録した。
 
-**問題**
-- **AskUserQuestion**
-  - ダイアログには入力の JSON がそのまま表示される。
-  - 許可すると、元の入力がそのまま `updatedInput` として返る（`claude.rs:196-201`）。2.1.346 の記録では、このときエージェントには「The user did not answer the questions.」が返った（回答の捏造にはならないが、ユーザーは回答したつもりになる）。
-  - 公式ドキュメントでは、許可時の `updatedInput` は `{questions, answers}` で、`answers` は「質問文 → 選んだラベル」の対応。dgc の応答パラメータは `id` と `decision` だけで（`methods.rs:319-322`、`model.rs:84-89`）、回答を運べない。
-- **ExitPlanMode**
-  - 計画の本文は 4 KiB で切られる（`model.rs:238`、`event.rs:70-73`）。さらに 2.1.346 の記録では `ExitPlanMode` の input は `{}` で、計画本文を含まない（本文は直前の assistant 出力か `~/.claude/plans/` のファイルにある）。
-  - 却下に理由を付けられない。拒否の文言は固定（`claude.rs:203-208`）。
-
-**段階**
-1. **暫定（WP1 と同じ PR でもよい）:**
-   - `AskUserQuestion` への Allow と AllowForSession を、デーモンで `INVALID_PARAMS` にして案内文を返す。
-   - Deny の固定文を「質問を平文で書き直してほしい」と読める文にする。
-2. **本対応:**
-   - **プロトコル:** `PermissionKind::Question` を追加する。`PermissionRespondParams` に `answers`（質問文 → ラベルまたは自由入力）と任意の `message` を加え、プロトコルの版を上げる。
-   - **CLI:** `dgc permit answer ID --choice ...` を追加する。
-   - **TUI:** 質問ごとに選択肢と「その他」の自由入力欄を出す。
-   - **ExitPlanMode:** input に計画本文がないため、何を計画として表示するか（直前の assistant 出力か、`tool_use_result.filePath` のファイルか）を実機記録で決める。表示する本文は上限付き（例: 64 KiB）で全文にし、`seen_end` を全文に対して適用する。拒否には `message` を付けられるようにする。
-
-**受け入れ条件**
-- 回答を選ばずに `AskUserQuestion` を許可できない。
-- CLI と TUI で選んだ回答が `answers` として届く（実機）。
-- 計画は全文を読み切った後でないと承認できない。
-
-**要決定:** 権限ダイアログへの入力欄の追加は、「TUI permission safety」の変更に当たる。案は、arming と `seen_end` を回答欄にも適用し、回答を確定するキーを `a` とは別にするもの。PROGRESS で決める。
-
-**影響範囲:** `dgc-protocol`（`model.rs`、`methods.rs`、`PROTOCOL_VERSION`）、`provider/claude.rs`、`agent.rs`（応答の検証）、`commands/permit.rs`、`tui/{permission,layout,update,render}.rs`、README。
+- プロトコル 7 で `AskUserQuestion` と `ExitPlanMode` を中継する。更新後はデーモンの再起動が必要。
+- CLI の `dgc permit show` と `dgc permit answer`、TUI の権限ダイアログで質問を確認して回答できる。複数選択はラベルの配列で Claude に返す。
+- 計画は各権限要求の `input.plan` を表示する。TUI は表示した本文の全行を承認前に確認する。CLI と TUI から Claude に理由付きで却下できる。
+- 明示モードがない Claude の起動・再開には `--permission-mode manual` を渡す。Claude の初期化通知は `default` を報告する。
 
 ---
 
@@ -417,6 +395,7 @@ dgc 側の状況は次のとおり。
 
 ## 保留とフェーズ B
 
+- **Codex のユーザー入力要求:** `item/tool/requestUserInput` の中継は保留。現行の dgc は同要求に JSON-RPC エラーを返す。 [Codex App Server のユーザー入力要求](https://learn.chatgpt.com/docs/app-server#toolrequestuserinput)
 - **フェーズ A の保留:** Codex の `rpc_failed` が `events.jsonl` とクライアントに残すエラー文と、idle 送信時の `user (queue)` 表示（実機でも観測済み）。WP4 と一緒に扱える。
 - **実機での確認待ち:** 猶予を過ぎて届く旧 `init`、Codex の他の種類の承認、必須 MCP の起動失敗。
 - **規模の低優先項目:**

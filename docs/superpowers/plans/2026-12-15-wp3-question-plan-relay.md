@@ -123,7 +123,7 @@
 - `crates/dgc-daemon/tests/fixtures/README.md`
 - `claude.rs` の検証済みバージョンのコメント
 
-- [ ] Claude Code 2.1.347 で、fixtures README の手順と伏せ字の規則に従って記録する。記録器はコミットしない。
+- [x] Claude Code 2.1.347 で、fixtures README の手順と伏せ字の規則に従って記録する。記録器はコミットしない。
   - `plan_written_deny_message`: `--permission-mode plan --settings '{"useAutoModeDuringPlan":false}'`。依頼は「短い計画を計画ファイルに書いてから `ExitPlanMode` を呼ぶ」。記録で確かめること:
     - 計画ファイルへの Write/Edit が `can_use_tool` に来るか
     - `ExitPlanMode` の `can_use_tool` の input に計画本文（`plan` など）が入るか
@@ -133,20 +133,20 @@
   - `ask_user_question_other`: 単一選択の質問に、選択肢にない自由入力の文字列を返す。
   - `ask_user_question_deny_message`: 理由付きで deny する。
   - `manual_mode_init`: `--permission-mode manual` での `system/init` の `permissionMode`。
-- [ ] fixtures README に「Plan と質問（2.1.347）」の節を追加する。内容は観測した事実と、表示する計画本文の出どころの結論。
-- [ ] **ここで止めて報告する。** 計画本文の出どころが input にない場合は、Task 3 の計画本文の扱いを統括者が決める。
-- [ ] Commit: `test(provider): record Claude 2.1.347 question and plan wire`
+- [x] fixtures README に「Plan と質問（2.1.347）」の節を追加する。内容は観測した事実と、表示する計画本文の出どころの結論。
+- [x] **ここで止めて報告する。** 計画本文の出どころが input にない場合は、Task 3 の計画本文の扱いを統括者が決める。
+- [x] Commit: `test(provider): record Claude 2.1.347 question and plan wire`
 
 ### Task 2: 既定の権限モードを manual にする（WP1 の持ち越し）
 
 **Files:** `crates/dgc-daemon/src/provider/claude.rs`（起動引数）、Claude アダプタのテスト、README（`--mode` の説明と Security の節）
 
-- [ ] **テストを書く:**
+- [x] **テストを書く:**
   - `claude_launch_without_mode_passes_manual`: `spec.mode: None` で起動と再開をすると、引数に `--permission-mode manual` が入る。
   - `claude_launch_keeps_explicit_mode`: 明示したモード（`acceptEdits`、`plan`）はそのまま渡す。
-- [ ] 失敗することを確かめ、実装し、成功させる。エージェントの記録の `mode` は `None` のまま変えない。
-- [ ] README を更新する。`--mode` を省略すると Claude は `manual` で起動し、リポジトリやユーザー設定の `defaultMode` は適用されないこと。
-- [ ] Commit: `fix(provider): start Claude in manual mode when no mode is given`
+- [x] 失敗することを確かめ、実装し、成功させる。エージェントの記録の `mode` は `None` のまま変えない。
+- [x] README を更新する。`--mode` を省略すると Claude は `manual` で起動し、リポジトリやユーザー設定の `defaultMode` は適用されないこと。
+- [x] Commit: `fix(provider): start Claude in manual mode when no mode is given`
 
 ### Task 3: プロトコル、デーモンの検証、Claude アダプタ
 
@@ -161,7 +161,7 @@
   - 「決めたこと」のプロトコルの型
   - provider の `respond_permission(&mut self, provider_request_id: &str, response: PermissionResponse)`。`PermissionResponse { decision: Decision, answers: Option<Vec<QuestionAnswer>>, message: Option<String> }` は `dgc-daemon` 内部の型。
 
-- [ ] **テストを書く:**
+- [x] **テストを書く:**
   - プロトコルの単体テスト:
     - 版 7 の往復
     - 新しい欄がないときは省略される
@@ -178,28 +178,28 @@
     - `respond_rejects_message_for_codex`
     - `respond_rejects_answers_for_non_question`
   - `tracing` に回答と理由が出ないことは `check-sensitive-logging.py` と既存のログテストで確かめる。
-- [ ] 失敗することを確かめ、実装し、成功させる。
-- [ ] Commit: `feat: relay Claude questions and plans with answers and reasons`
+- [x] 失敗することを確かめ、実装し、成功させる。
+- [x] Commit: `feat: relay Claude questions and plans with answers and reasons`
 
 ### Task 4: CLI
 
 **Files:** `crates/dgc-cli/src/commands/permit.rs`、`crates/dgc-cli/src/output.rs`、`crates/dgc-cli/tests/`、README
 
-- [ ] **テストを書く:**
+- [x] **テストを書く:**
   - `permit_answer_sends_choices_and_other`: `dgc permit answer ID --choice 1=blue --choice 2=a --choice 2=b --other 3=TEXT`。番号は 1 始まりの質問番号。偽プロバイダに届いた `updatedInput.answers` を確かめる。
   - `permit_allow_on_question_points_to_answer`: 案内文で失敗し、要求は残る。
   - `permit_deny_with_message`
   - `permit_show_prints_questions_and_plan`: 質問、番号付きの選択肢、計画本文（escape 済み）を表示する。
   - `permit_ls_marks_questions_and_plans`: 1 行表示に種別が出る。
-- [ ] 失敗することを確かめ、実装し、成功させる。
-- [ ] README の `dgc permit` の節を更新する。
-- [ ] Commit: `feat(cli): answer questions and deny with a reason`
+- [x] 失敗することを確かめ、実装し、成功させる。
+- [x] README の `dgc permit` の節を更新する。
+- [x] Commit: `feat(cli): answer questions and deny with a reason`
 
 ### Task 5: TUI の質問と計画のダイアログ
 
 **Files:** `crates/dgc-cli/src/tui/{state.rs,update.rs,render.rs,layout.rs}`、`backend.rs`（応答の送信）、TUI のテスト、AGENTS.md「TUI permission safety」、README
 
-- [ ] **テストを書く**（`update.rs` と `render.rs` の既存のテストの書き方に従う）:
+- [x] **テストを書く**（`update.rs` と `render.rs` の既存のテストの書き方に従う）:
   - `question_enter_requires_all_answers_armed_and_seen_end`
   - `question_digits_select_and_space_toggles_multi`
   - `question_a_and_s_are_ignored`
@@ -212,11 +212,11 @@
   - `long_plan_shows_truncation_notice`
   - `question_render_escapes_header_and_labels`
   - `cancelled_question_closes_dialog`
-- [ ] 失敗することを確かめ、実装し、成功させる。
-- [ ] AGENTS.md の「TUI permission safety」に、回答欄と理由欄の規則を追記する。`check-agent-guidance.py` を通す。
-- [ ] README に TUI のキーを書く。
-- [ ] tmux の `capture-pane` で、質問と計画のダイアログの画面を取る。
-- [ ] Commit: `feat(tui): answer questions and review plans in the permission dialog`
+- [x] 失敗することを確かめ、実装し、成功させる。
+- [x] AGENTS.md の「TUI permission safety」に、回答欄と理由欄の規則を追記する。`check-agent-guidance.py` を通す。
+- [x] README に TUI のキーを書く。
+- [x] tmux の `capture-pane` で、質問と計画のダイアログの画面を取る。
+- [x] Commit: `feat(tui): answer questions and review plans in the permission dialog`
 
 ### Task 6: 文書と実機確認
 
@@ -224,11 +224,11 @@
   - CLI で `AskUserQuestion` に回答し、エージェントが回答を受け取る。
   - TUI でも同じことを確かめる。
   - plan モードの計画を理由付きで却下し、エージェントがその理由を受け取る。
-  - `--mode` なしの起動で `permissionMode` が `manual` になる。
-- [ ] PROGRESS を更新する。
+  - `--mode` なしの起動で `--permission-mode manual` を渡し、`system/init` の `permissionMode` が `default` になる。
+- [x] PROGRESS を更新する。
   - 現在の作業
   - 決定事項（2026-12-15 のユーザーの選択 2 件と、計画本文の出どころ）
   - 検証記録
-- [ ] `docs/ai/architecture.md` の権限中継の節を更新する。
-- [ ] ロードマップの WP3 の状態と保留（Codex の `requestUserInput`）を更新する。
-- [ ] Commit: `docs: document question and plan relay`
+- [x] `docs/ai/architecture.md` の権限中継の節を更新する。
+- [x] ロードマップの WP3 の状態と保留（Codex の `requestUserInput`）を更新する。
+- [x] Commit: `docs: document question and plan relay`

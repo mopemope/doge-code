@@ -101,11 +101,12 @@ Do not weaken these.
   The RPC is user-only, and purge never follows symlinks.
 - dgc never approves on the user's behalf. On Linux and macOS, supervised
   connections cannot respond to permissions. Requests the provider raises wait
-  for the user. Only an interrupt or shutdown cancels them (answered deny or
-  cancel). What runs without a request is decided by the provider's mode and
-  the user's provider settings (Codex `workspace-write` runs sandboxed commands,
-  Claude applies the user's allow rules). Auto-approve modes are used only when
-  chosen explicitly and are always shown (`warning:` line, `auto-approve`, `[auto]`).
+  for the user or a provider withdrawal. dgc cancels requests on interrupt or
+  shutdown (answered deny or cancel). The provider's mode and the user's provider
+  settings determine which actions run without a request. Codex `workspace-write`
+  runs sandboxed commands and Claude applies the user's allow rules.
+  Auto-approve modes require an explicit choice and always show a marker
+  (`warning:` line, `auto-approve`, `[auto]`).
 - Human output escapes control and bidi characters (`output::escape_text`/`escape_line`).
 
 ## TUI permission safety

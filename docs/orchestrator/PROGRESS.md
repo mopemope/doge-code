@@ -36,7 +36,7 @@
     - 2026-12-14 の独立レビュー対応。Linux では後継デーモンを旧 cgroup の外へ移してから回収する。回収できない cgroup の接続制限と記録を次の起動へ引き継ぐ。稼働中の元デーモンと別ブートの記録を守り、世代ファイルを圧縮する。macOS と FreeBSD のビルド条件を修正した。
     - 2026-12-14 の再レビュー対応。現状態ルートの記録にある cgroup だけを移動・回収・接続分類の対象にした。Linux のプロセスグループ停止を修正し、凍結中の個別停止を実機で確認した。TUI のテストに明示的な起動ポリシーを渡す。
     - 2026-12-14 の最終確認で重要な指摘なし。WP2 は [PR #201](https://github.com/mopemope/doge-code/pull/201) で 2026-12-13 に develop へマージされた（`d5fc4ff`、macOS を含む CI 7 ジョブ成功）。
-  - WP3（`AskUserQuestion` と `ExitPlanMode` の中継）は Task 1〜5 完了。[WP3 の計画](../superpowers/plans/2026-12-15-wp3-question-plan-relay.md)。Claude の起動と再開に、指定モードがなければ `--permission-mode manual` を渡す。ソケットプロトコル 7 で Claude の質問・計画と回答・理由付き拒否を中継する。CLI では `permit show` で内容を確認し、`permit answer` で質問に回答し、`permit deny --message` で理由を付けて拒否できる。TUI では権限ダイアログで質問への回答、計画の閲覧・承認、理由付き拒否ができる。次は Task 6 の文書更新と統括者による実機確認。
+  - WP3（`AskUserQuestion` と `ExitPlanMode` の中継）は Task 1〜5 完了。[WP3 の計画](../superpowers/plans/2026-12-15-wp3-question-plan-relay.md)。Claude の起動と再開に、指定モードがなければ `--permission-mode manual` を渡す。ソケットプロトコル 7 で Claude の質問・計画と回答・理由付き拒否を中継する。CLI では `permit show` で内容を確認し、`permit answer` で質問に回答し、`permit deny --message` で理由を付けて拒否できる。TUI では権限ダイアログで質問への回答、計画の閲覧・承認、理由付き拒否ができる。Task 6 の文書更新も完了し、実機確認は統括者が行う。プロトコル 7 への更新後はデーモンの再起動が必要。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -171,6 +171,7 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
+- 2026-12-15（WP3、Task 1 の記録から決定）: `ExitPlanMode` の本文は各要求の `input.plan` から取り、`Edit` 後の再提出もその要求の本文を表示する。`planFilePath` は escape して本文の前に 1 行で表示する。本文がないか文字列でない場合は `body: None` とし、`Claude sent no plan text` を表示して承認・拒否を受け付ける。本文は 64 KiB を上限に UTF-8 の文字境界で切り、画面に切り詰めを示す。複数選択は配列で返し、自由入力があれば末尾に加える。拒否の理由はそのまま渡し、省略時は既存の固定文を使う。Claude の `manual` 起動時は wire で報告される `default` と照合する。
 - 2026-12-15（WP3、ユーザーの選択）: Claude の `AskUserQuestion` には TUI の権限ダイアログで回答する。数字キーで選び、複数選択は数字キーで選択肢に移って Space で切り替える。`o` で「その他」の 1 行入力を開く。Enter で送信し、送信できるのは全問に回答済みで、arming が済み、質問を最後まで読んだ（`seen_end`）ときだけ。質問では `a`/`s` を使わず、`d` は拒否。入力欄を閉じると arming をやり直す。理由の入力欄からは Enter で拒否だけを送る。どちらの欄も貼り付けは 1 行にし、Esc は編集中の変更を破棄する。AGENTS.md の「TUI permission safety」に反映した。
 - 2026-12-15（WP1 の持ち越し、ユーザーの選択）: `--mode` もプロファイルのモードもない Claude の起動と再開では、`--permission-mode manual` を渡す。リポジトリやユーザー設定の `defaultMode` は dgc 経由では適用しない。allow ルールは従来どおり Claude が適用する。
 - 2026-12-14（WP2、再レビューの R1）: 状態ルートの現在・繰越記録にある cgroup だけを、移動・回収・接続分類の対象にする。移動先は最も外側にある記録済み cgroup の直接の親。未記録の世代 cgroup は越えず、デーモンと新しい世代 cgroup をその配下に置く。名前は `dgc-` と小文字16進32桁が一致するときだけ世代 cgroup として扱う。
@@ -870,6 +871,12 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-15 WP3 Task 2〜5 と Task 6 の文書確認（Linux、Rust 1.99.0）。
+  - TDD の実装後は `bash scripts/verify.sh test claude_` が 52 件、`test question_relay` が 14 件、`test permit_` が 7 件、`test tui::` が 306 件、`test cancelled_question_closes_dialog` が 1 件成功。質問の無効な形式、長い計画、回答中のキャンセル、Codex の回答と理由の拒否を偽プロバイダで確認した。
+  - 最終検証は `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt・警告なしの Clippy・Rust 1013 件成功、失敗 0、ignored 3）、`guidance`（ガイド、機微情報ログ検査、Python 40 件）、`tui-deps`、`msrv`（Rust 1.94.0 の locked check）が成功。実プロバイダのない `PATH` でも `test question_relay` と `test permit_` の成功を再確認した。
+  - 一時 `DGC_STATE_ROOT` と偽プロバイダで `dgc tui` を起動し、`tmux capture-pane` により `wp3-question-dialog.txt`（複数選択とその他入力欄）と `wp3-plan-dialog.txt`（計画ファイルのパスと本文）を取得した。撮影用の tmux サーバー、デーモン、偽プロバイダを停止した。
+  - 実モデルの応答は未検証。序盤の既存テストは選択していない側の実 CLI に `--version` を問い合わせる起動経路を通ったため、後半は実 CLI を `PATH` から外した。Task 6 の実プロバイダによる確認は統括者が行う。macOS の動作確認は未実施。
 
 - 2026-12-14 WP2 最終確認（Linux、Rust 1.99.0）。独立レビュー 3 回目で重要な指摘なし。レビュアーの `foreign2.sh` を修正済みのデバッグ版で再実行し、別状態ルートのデーモン B が A の世代 cgroup に残り、A の SIGKILL と再起動の後に終了した（`alive=no`）。`bypass.sh` では後継が記録済みの旧 cgroup の外へ移り、脱出したプロセスが終了した。実行後にプロセスと `dgc-*` cgroup は残らなかった。`bash scripts/verify.sh rust`（fmt・Clippy・969 件）、`guidance`、`tui-deps`、`msrv` が成功。軽微な指摘のうち、世代ファイルの削除・破損時の扱いと、凍結できない混在 cgroup の扱いを README に記載し、配線テストの不足を improvements の低に記録した。macOS と実プロバイダでの実行は未実施。
 
