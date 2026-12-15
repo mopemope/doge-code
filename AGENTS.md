@@ -116,6 +116,10 @@ request; changing one needs an explicit decision in PROGRESS.
 
 - The dialog never opens by itself in Input focus or over another dialog; only
   in the tree with an empty input, or by `p`.
+- A permission resolved elsewhere leaves an acknowledgment dialog that
+  consumes every key and paste except `Esc`. No permission opens until `Esc`
+  returns focus to the tree. A response already in flight from this dialog
+  follows the usual completion and arming rules.
 - Permission controls are ignored for `PERMISSION_ARM_TICKS` after the dialog
   opens, switches request, or the terminal is resized. Closing a permission
   editor also restarts arming.

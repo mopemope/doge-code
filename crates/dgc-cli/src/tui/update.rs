@@ -119,10 +119,19 @@ fn settle(state: &mut AppState, fx: &mut Vec<Effect>) {
             });
         }
     }
-    if let Some(Dialog::Permission { permission, .. }) = &state.dialog
+    if let Some(Dialog::Permission {
+        permission,
+        sending,
+        ..
+    }) = &state.dialog
         && !state.permissions.iter().any(|p| p.id == permission.id)
     {
-        state.close_dialog();
+        if *sending {
+            state.close_dialog();
+        } else {
+            // Keep focus while keystrokes for the vanished dialog may still arrive.
+            state.open_dialog(Dialog::PermissionResolved);
+        }
     }
     open_pending_permission(state);
 }
@@ -571,7 +580,10 @@ fn push_call(state: &mut AppState, fx: &mut Vec<Effect>, effect: Result<Effect, 
 // ---- keys ----
 
 fn on_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
-    if key.ctrl && key.key == Key::Char('c') {
+    if key.ctrl
+        && key.key == Key::Char('c')
+        && !matches!(state.dialog, Some(Dialog::PermissionResolved))
+    {
         fx.push(Effect::Quit);
         return;
     }
@@ -599,7 +611,12 @@ fn on_paste(state: &mut AppState, text: &str) {
                 sending: false,
                 ..
             }) => Some(&mut input.editor),
-            Some(Dialog::Permission { .. } | Dialog::ConfirmArchive { .. }) | None => None,
+            Some(
+                Dialog::Permission { .. }
+                | Dialog::PermissionResolved
+                | Dialog::ConfirmArchive { .. },
+            )
+            | None => None,
         },
         Focus::Tree => None,
     };
@@ -935,6 +952,12 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
 fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match &state.dialog {
         Some(Dialog::Permission { .. }) => permission_key(state, &key, fx),
+        Some(Dialog::PermissionResolved) => {
+            if key.key == Key::Esc && !key.ctrl && !key.alt {
+                state.close_dialog();
+                state.focus = Focus::Tree;
+            }
+        }
         Some(Dialog::Handoff(_)) => handoff_key(state, key, fx),
         Some(Dialog::NewAgent(_)) => agent_form_key(state, key, fx),
         Some(Dialog::NewWorkspace(_)) => workspace_form_key(state, key, fx),
@@ -2127,6 +2150,78 @@ mod tests {
         f.select_a1();
     }
 
+    #[test]
+    fn permission_resolution_keeps_other_editor_keys_away_from_next_request() {
+        let (mut f, request) = wp3_permission(PermissionKind::Question);
+        let next = permission(&f.a1.id);
+        f.snapshot_with(vec![request.clone(), next.clone()]);
+        f.select_a1();
+        arm(&mut f.state);
+        press(&mut f.state, 'o');
+        update(&mut f.state, resolved(&f.a1.id, 1, &request));
+        arm(&mut f.state);
+        for key in "add a test".chars() {
+            assert!(
+                press(&mut f.state, key).is_empty(),
+                "editor key {key} escaped"
+            );
+        }
+        assert_eq!(open_permission_id(&f.state), None);
+        press_key(&mut f.state, Key::Esc);
+        assert_eq!(open_permission_id(&f.state), Some(next.id));
+        assert!(
+            press(&mut f.state, 'a').is_empty(),
+            "next request still arms"
+        );
+    }
+
+    #[test]
+    fn permission_resolution_swallows_reason_keys_and_paste_until_escape() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'm');
+        type_text(&mut f.state, "unfinished reason");
+        f.snapshot_with(vec![]);
+        for key in [
+            Key::Char('x'),
+            Key::Char('i'),
+            Key::Enter,
+            Key::Char('r'),
+            Key::Char('q'),
+        ] {
+            assert!(
+                press_key(&mut f.state, key).is_empty(),
+                "editor key {key:?} escaped"
+            );
+        }
+        assert!(key(&mut f.state, KeyInput::ctrl('c')).is_empty());
+        assert!(paste(&mut f.state, "x\ni\nq").is_empty());
+        assert!(f.state.input.text().is_empty());
+        assert_eq!(f.state.focus, Focus::Dialog);
+        press_key(&mut f.state, Key::Esc);
+        assert_eq!(f.state.focus, Focus::Tree);
+        assert!(f.state.dialog.is_none());
+    }
+
+    #[test]
+    fn permission_resolution_of_own_in_flight_reply_opens_next_request() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        let next = permission(&f.a1.id);
+        f.snapshot_with(vec![request.clone(), next.clone()]);
+        f.select_a1();
+        arm(&mut f.state);
+        press(&mut f.state, 'm');
+        type_text(&mut f.state, "retry");
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["decision"],
+            "deny"
+        );
+        update(&mut f.state, resolved(&f.a1.id, 1, &request));
+        assert_eq!(open_permission_id(&f.state), Some(next.id));
+        assert!(press(&mut f.state, 'd').is_empty());
+    }
+
     fn wp3_response(effects: Vec<Effect>) -> serde_json::Value {
         effects
             .into_iter()
@@ -2458,6 +2553,8 @@ mod tests {
                 },
             )),
         );
+        assert!(matches!(f.state.dialog, Some(Dialog::PermissionResolved)));
+        press_key(&mut f.state, Key::Esc);
         assert!(f.state.dialog.is_none());
         assert_eq!(f.state.focus, Focus::Tree);
         assert_eq!(f.state.permission_count(), 0);
@@ -2641,8 +2738,10 @@ mod tests {
         f.select_a1();
         arm(&mut f.state);
         assert_eq!(open_permission_id(&f.state), Some(p1.id.clone()));
-        // P1 is resolved elsewhere; P2 takes its place in the same update.
+        // Acknowledge the resolution before P2 can open.
         update(&mut f.state, resolved(&f.a1.id, 1, &p1));
+        assert!(matches!(f.state.dialog, Some(Dialog::PermissionResolved)));
+        press_key(&mut f.state, Key::Esc);
         assert_eq!(open_permission_id(&f.state), Some(p2.id.clone()));
         assert_eq!(
             press(&mut f.state, 'a'),

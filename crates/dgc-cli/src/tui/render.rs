@@ -521,6 +521,16 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
                 &layout,
             )
         }
+        Dialog::PermissionResolved => DialogBody {
+            title: "Permission resolved",
+            border: Color::Yellow,
+            lines: wrapped(
+                "This request was resolved elsewhere — press Esc",
+                inner_width,
+                Style::default(),
+            ),
+            cursor: None,
+        },
         Dialog::Handoff(form) => handoff_body(state, form, (area.width, area.height)),
         Dialog::NewAgent(form) => agent_body(form, inner_width),
         Dialog::NewWorkspace(form) => workspace_body(form, inner_width),

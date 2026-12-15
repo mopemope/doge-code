@@ -918,6 +918,9 @@ async fn cancelled_question_closes_dialog() {
     let mut state = AppState::default();
     state.permissions.push(permission.clone());
     state.dialog = Some(Dialog::permission(permission));
+    if let Some(Dialog::Permission { sending, .. }) = &mut state.dialog {
+        *sending = true;
+    }
     state.focus = Focus::Dialog;
     fx.send(Effect::Call {
         request: RequestTag::Respond {

@@ -881,6 +881,7 @@ pub enum Dialog {
         /// Kept in step by [`AppState::sync_permission_view`].
         seen_end: bool,
     },
+    PermissionResolved,
     Handoff(HandoffForm),
     NewAgent(NewAgentForm),
     NewWorkspace(NewWorkspaceForm),

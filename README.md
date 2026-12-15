@@ -710,7 +710,7 @@ Keys in the tree:
 | `R` | reload the tree from the daemon now (it also reloads every 5 s) |
 | `Tab` / `Shift-Tab` | change the send mode: queue, steer, interrupt |
 | `PgUp` / `PgDn` | scroll the stream |
-| `q`, `Ctrl-C` | quit (`Ctrl-C` works everywhere) |
+| `q`, `Ctrl-C` | quit (`Ctrl-C` also works in input and most dialogs) |
 
 In forms `↑` `↓` move between fields, `Tab` switches the provider (or the
 workspace isolation), `Enter` creates, and `Esc` cancels. The new-agent form
@@ -799,6 +799,12 @@ there to deny with that reason. In Other, `Enter` saves the typed answer so you
 can review the remaining questions and submit separately. In either editor,
 `Esc` discards the edit and returns to the request. Outside an editor, `Esc`
 closes the dialog and leaves the request pending. Press `p` to reopen it.
+
+If a displayed request is resolved elsewhere, the TUI shows
+`This request was resolved elsewhere — press Esc`. The notice consumes all
+keys and paste until `Esc` returns focus to the tree. The next pending request
+can then open and arm normally. A response sent from this dialog completes
+without the notice.
 
 Permission controls arm after 0.5–0.75 seconds on opening a dialog, switching
 requests, resizing the terminal, or closing an editor. The dialog displays
