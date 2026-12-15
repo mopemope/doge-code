@@ -557,7 +557,8 @@ fn recorded_permission_mode_changes(a: &AgentEnv, id: &str) -> Vec<Value> {
 }
 
 #[test]
-fn claude_warns_about_initial_project_permission_mode() {
+fn claude_warns_if_provider_reports_initial_auto_approve_mode() {
+    // Replay an initial acceptEdits report, even if it differs from the launch mode.
     let (a, _) = claude_mode_workspace("project_default_accept_edits");
     for mode in [&[][..], &["--mode", "acceptEdits"][..]] {
         let args = [mode, &["--follow", "Reply with the single word ok"]].concat();

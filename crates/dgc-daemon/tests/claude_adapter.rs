@@ -91,7 +91,12 @@ const ORIGINAL_ARGS: &[&str] = &[
 ];
 const PLAN_MODE_ARGS: &[&str] = &["--settings", r#"{"useAutoModeDuringPlan":false}"#];
 
-async fn launch_args(dir: &TempDir, mode: Option<&str>, mcp: Option<McpLaunch>) -> Vec<String> {
+async fn launch_args(
+    dir: &TempDir,
+    mode: Option<&str>,
+    resume: Option<&str>,
+    mcp: Option<McpLaunch>,
+) -> Vec<String> {
     let capture = dir.path().join("claude.argv");
     let (program, prefix) = capture_args(&capture, &scenario("simple_turn"));
     let adapter = ClaudeAdapter::with_program(program, prefix);
@@ -100,7 +105,7 @@ async fn launch_args(dir: &TempDir, mode: Option<&str>, mcp: Option<McpLaunch>) 
         AgentSpec {
             mcp,
             mode: mode.map(str::to_owned),
-            ..spec(dir, Some("haiku"), None)
+            ..spec(dir, Some("haiku"), resume)
         },
     )
     .await;
@@ -108,16 +113,45 @@ async fn launch_args(dir: &TempDir, mode: Option<&str>, mcp: Option<McpLaunch>) 
     read_args(&capture)
 }
 
+fn permission_mode_arg(argv: &[String]) -> Option<&str> {
+    argv.windows(2)
+        .find(|args| args[0] == "--permission-mode")
+        .map(|args| args[1].as_str())
+}
+
+#[tokio::test]
+async fn claude_launch_without_mode_passes_manual() {
+    let dir = tempdir().expect("tempdir");
+    let fresh = launch_args(&dir, None, None, None).await;
+    let resumed = launch_args(&dir, None, Some(RESUME_SESSION), None).await;
+    assert!(fresh.iter().all(|arg| arg != "--resume"));
+    assert!(
+        resumed
+            .windows(2)
+            .any(|args| args == ["--resume", RESUME_SESSION])
+    );
+    assert_eq!(
+        [permission_mode_arg(&fresh), permission_mode_arg(&resumed)],
+        [Some("manual"); 2]
+    );
+}
+
+#[tokio::test]
+async fn claude_launch_keeps_explicit_mode() {
+    let dir = tempdir().expect("tempdir");
+    for mode in ["acceptEdits", "plan"] {
+        for resume in [None, Some(RESUME_SESSION)] {
+            let argv = launch_args(&dir, Some(mode), resume, None).await;
+            assert_eq!(permission_mode_arg(&argv), Some(mode), "{argv:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn claude_launch_disables_auto_mode_during_plan() {
     let dir = tempdir().expect("tempdir");
     for mode in [None, Some("plan")] {
-        let argv = launch_args(&dir, mode, None).await;
-        let permission_mode = argv
-            .windows(2)
-            .find(|args| args[0] == "--permission-mode")
-            .map(|args| args[1].as_str());
-        assert_eq!(permission_mode, mode, "{argv:?}");
+        let argv = launch_args(&dir, mode, None, None).await;
         assert_eq!(&argv[argv.len() - PLAN_MODE_ARGS.len()..], PLAN_MODE_ARGS);
     }
 }
@@ -134,6 +168,7 @@ async fn claude_launch_args_include_mcp_config_only_when_enabled() {
     let argv = launch_args(
         &dir,
         Some("manual"),
+        None,
         Some(McpLaunch {
             command: command.clone(),
             args: args.clone(),
@@ -162,7 +197,7 @@ async fn claude_launch_args_include_mcp_config_only_when_enabled() {
 async fn agents_without_mcp_get_base_args_and_plan_settings() {
     let dir = tempdir().expect("tempdir");
     assert_eq!(
-        launch_args(&dir, Some("manual"), None).await,
+        launch_args(&dir, Some("manual"), None, None).await,
         [ORIGINAL_ARGS, PLAN_MODE_ARGS].concat()
     );
 }

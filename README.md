@@ -27,8 +27,8 @@ closed by default:
 - **Permissions go to you.** Unless you choose an auto-approve mode for an
   agent, dgc adds no approvals of its own; requests the provider raises wait
   for your answer. An interrupt or a daemon stop cancels pending requests
-  (answered deny or cancel). Without `--mode`, the provider's own default mode
-  decides what runs without asking; see
+  (answered deny or cancel). Without a mode from `--mode` or a profile, dgc
+  launches Claude in `manual` and Codex uses its `workspace-write` default. See
   [Security properties and limits](#security-properties-and-limits).
 - **Few dependencies.** The crates use tokio, serde, clap, ratatui/crossterm and
   a handful of small libraries.
@@ -197,8 +197,10 @@ handoff preview (`--dry-run`) can proceed while its source is available.
   up to 64 UTF-8 bytes and values of up to 256 UTF-8 bytes. It rejects
   requests that exceed these limits.
 - `--mode` is the provider's permission mode. Claude: `acceptEdits`, `auto`,
-  `bypassPermissions`, `manual`, `dontAsk`, `plan`. Codex: `read-only`,
-  `workspace-write` (default; sandboxed commands inside the workspace run
+  `bypassPermissions`, `manual`, `dontAsk`, `plan`. When neither `--mode` nor
+  the profile specifies a mode, dgc starts and resumes Claude with
+  `--permission-mode manual`. This overrides Claude's configured `defaultMode`.
+  Codex: `read-only`, `workspace-write` (default; sandboxed commands inside the workspace run
   without asking), `untrusted` (asks before running commands), `full-access`.
   Auto-approve modes (Claude `bypassPermissions`, `auto`, `acceptEdits`; Codex
   `full-access`) let the provider act without asking: `run` always prints a
@@ -444,7 +446,7 @@ dgc handoff ID --to codex --follow
   [--dry-run] [--follow] [--json]` defaults to the other provider when you omit
   both `--to` and `--profile`. `--to` must match the selected profile.
   `--model` and `--mode` override the profile. The new agent uses the target
-  provider's default mode unless you choose a mode or a profile that sets one.
+  same default mode as `dgc run` unless you choose a mode or a profile that sets one.
   Auto-approve modes print a warning on stderr.
 - `--dry-run` prints the prompt without starting an agent. A launch prints
   the new agent's ID and optionally follows it. A CLI launch uses the
@@ -937,11 +939,11 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   everything the agent will do (for example not the content of a file it
   writes), and a summary longer than 4 KiB is cut.
 - Outside the listed auto-approve modes dgc adds no approvals of its own, but
-  the provider's default mode and your provider settings still decide what
+  the selected mode and your provider settings still decide what
   runs without asking: Codex's default `workspace-write` runs sandboxed
-  commands in the workspace, and without `--mode` Claude applies your own
-  Claude settings (allow rules, default mode). `--mode untrusted` (Codex) and
-  `--mode manual` (Claude) are the modes that ask; requests then wait for
+  commands in the workspace. With no mode from `--mode` or a profile, dgc
+  starts and resumes Claude in `manual`. Claude still applies your allow
+  rules. With `--mode untrusted` (Codex) or `--mode manual` (Claude), requests wait for
   `permit allow|deny` (the provider's own built-in safe-command and allow-rule
   exceptions still apply).
 - dgc starts Claude with `useAutoModeDuringPlan` set to `false`. Shell commands

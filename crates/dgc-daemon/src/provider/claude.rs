@@ -6,10 +6,10 @@
 //! one session for many turns; stdin closes it.
 //!
 //! - Launch: `-p --input-format stream-json --output-format stream-json
-//!   --verbose --permission-prompt-tool stdio` plus `--model`,
-//!   `--permission-mode` and `--resume` when set. `--permission-prompt-tool
-//!   stdio` is hidden from `--help` but required: without it actions needing
-//!   approval are denied without asking.
+//!   --verbose --permission-prompt-tool stdio` plus `--permission-mode`
+//!   (defaults to `manual`), and `--model` and `--resume` when set.
+//!   `--permission-prompt-tool stdio` is hidden from `--help` but required.
+//!   Without it, actions needing approval are denied without asking.
 //! - `start` spawns the CLI and performs the `initialize` control request,
 //!   bounded by [`CONTROL_TIMEOUT`]. If the CLI exits meanwhile, the error
 //!   carries its stderr tail.
@@ -243,14 +243,17 @@ impl ClaudeAdapter {
         let mut args = self.prefix_args.clone();
         args.extend(wire::BASE_ARGS.iter().map(|arg| (*arg).to_owned()));
         let options = [
-            ("--model", &spec.model),
-            ("--permission-mode", &spec.mode),
-            ("--resume", &spec.resume_session_id),
+            ("--model", spec.model.as_deref()),
+            (
+                "--permission-mode",
+                Some(spec.mode.as_deref().unwrap_or("manual")),
+            ),
+            ("--resume", spec.resume_session_id.as_deref()),
         ];
         for (flag, value) in options {
             if let Some(value) = value {
                 args.push(flag.to_owned());
-                args.push(value.clone());
+                args.push(value.to_owned());
             }
         }
         if let Some(mcp) = &spec.mcp {
