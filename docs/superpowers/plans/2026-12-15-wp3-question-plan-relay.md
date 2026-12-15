@@ -33,6 +33,15 @@
 - **`ExitPlanMode`:** Agent SDK の文書には input の記載がない。2.1.346 の記録では `{}` で、計画のファイルパスは許可の後の `tool_use_result.filePath` にしか現れなかった。何を本文として表示するかは Task 1 の記録で決める。
 - **Codex:** app-server の `item/tool/requestUserInput` は対象外。現状どおり JSON-RPC のエラーを返す。ロードマップの保留に記録する。
 
+### Task 1 の記録の結論（Claude Code 2.1.347、2026-12-15）
+- **計画の本文:** 計画ファイルが書かれた後の `ExitPlanMode` の `can_use_tool` の input には、`plan`（その時点の全文）と `planFilePath` が入る。Edit で直した後の再提出でも、次の要求に修正後の全文が入る。
+  - 表示する本文は、各要求の `input.plan` だけにする。直前の Write や会話文から推定はしない（古い本文で承認させないため）。
+  - `planFilePath` は本文の前に 1 行で表示する（escape する。`tracing` には出さない）。
+  - `plan` が文字列でない、または無い場合（2.1.346 の記録のように計画ファイルがない場合）は、`body: None` にする。summary とダイアログに `Claude sent no plan text` と表示する。承認と拒否はどちらもできる。
+- **複数選択の回答:** ラベルの配列で返す。`other` があれば配列の末尾に加える。単一選択はラベルか `other` の文字列で返す。
+- **拒否の理由:** deny の `message` は、エージェントに `tool_result`（`is_error:true`）の本文としてそのまま届く。理由がない拒否は、従来の固定文を使う。
+- **manual モード:** `--permission-mode manual` で起動すると、`initialize` と `system/init` は `default` と報告する。既存の対応（`manual` を `default` として照合する）を保つ。
+
 ### プロトコル（版 7）
 - **`PermissionKind`:** `Question` と `Plan` を加える。
 - **`PendingPermission` に加える欄:**
