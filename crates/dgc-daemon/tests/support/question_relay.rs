@@ -224,10 +224,11 @@ async fn malformed_question_is_deny_only() {
     }));
     let (daemon, mut client, ws) = start_agents(&scenario).await;
     let agent = create_agent(&mut client, &ws).await;
-    for _ in cases {
+    for questions in cases {
         let permission = pending(&mut client, &agent).await;
         assert_eq!(permission["kind"], "question");
         assert!(permission.get("questions").is_none());
+        assert_eq!(permission["raw"]["input"]["questions"], questions);
         assert!(
             permission["summary"]
                 .as_str()
@@ -309,10 +310,14 @@ async fn exit_plan_mode_is_plan_kind_with_body() {
             json!({"id":second["id"],"decision":"deny"}),
         )
         .await;
-    for decision in ["allow", "deny"] {
+    for (decision, expected_input) in [
+        ("allow", json!({"plan":17, "planFilePath": path})),
+        ("deny", json!({})),
+    ] {
         let missing = pending(&mut client, &agent).await;
         assert_eq!(missing["kind"], "plan");
         assert!(missing.get("body").is_none());
+        assert_eq!(missing["raw"]["input"], expected_input);
         assert!(
             missing["summary"]
                 .as_str()

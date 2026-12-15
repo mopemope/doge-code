@@ -392,8 +392,9 @@ is unavailable.
 
 `dgc permit ls [--agent ID]` lists pending requests
 `PERM_ID  AGENT_ID  KIND  SUMMARY` (oldest first). `dgc permit show ID` shows the
-request's details, including questions with quoted choice labels and an example
-answer command, or the plan file path and text. Plan text is limited to 64 KiB.
+request's details, including questions with POSIX shell quoting for choice
+labels and an example answer command, or the plan file path and text.
+Plan text is limited to 64 KiB.
 If Claude sent no plan text, the request still accepts approval or denial.
 
 - `dgc permit answer ID --choice 1=blue --choice 2=a --choice 2=b --other 3="green, but darker"`

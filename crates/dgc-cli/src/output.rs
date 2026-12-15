@@ -465,16 +465,16 @@ pub fn permission_details(permission: &PendingPermission) -> String {
                 escape_line(&question.question),
             ));
             for (number, option) in question.options.iter().enumerate() {
-                let label = escape_line(&option.label.replace('\\', "\\\\").replace('"', "\\\""));
+                let label = escape_line(&option.label).replace('\'', r"'\''");
                 text.push_str(&format!(
-                    "\n  {}. \"{label}\" — {}",
+                    "\n  {}. '{label}' — {}",
                     number + 1,
                     escape_line(&option.description),
                 ));
             }
         }
         text.push_str(&format!(
-            "\nanswer with: dgc permit answer {} --choice N=LABEL [--other N=TEXT]",
+            "\nanswer with: dgc permit answer {} --choice N='LABEL' [--other N='TEXT']",
             permission.id
         ));
     }

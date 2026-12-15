@@ -622,17 +622,17 @@ fn permit_show_prints_questions_and_plan() {
         "{shown}"
     );
     assert!(
-        shown.contains("1. \"blue\"") && shown.contains(r"Cool\rcolor"),
+        shown.contains("1. 'blue'") && shown.contains(r"Cool\rcolor"),
         "{shown}"
     );
     assert!(
-        shown.contains(r#"2. "red\x1b""#) && shown.contains(r"Warm\u{202e}color"),
+        shown.contains(r"2. 'red\x1b'") && shown.contains(r"Warm\u{202e}color"),
         "{shown}"
     );
-    assert!(shown.contains("3. \"4\" — Numeric label"), "{shown}");
+    assert!(shown.contains("3. '4' — Numeric label"), "{shown}");
     assert!(
         shown.ends_with(&format!(
-            "answer with: dgc permit answer {question_id} --choice N=LABEL [--other N=TEXT]\n"
+            "answer with: dgc permit answer {question_id} --choice N='LABEL' [--other N='TEXT']\n"
         )),
         "{shown}"
     );
@@ -671,6 +671,30 @@ fn permit_show_prints_questions_and_plan() {
     let resolved = plans.run(&["permit", "show", plan_id]);
     assert!(!resolved.status.success());
     assert!(stderr(&resolved).contains("permission not found"));
+}
+
+#[test]
+fn permit_show_shell_quotes_question_labels() {
+    let (env, _, question) = start_permission_relay("claude_permit_question");
+    let id = question["id"].as_str().expect("question ID");
+    let shown = env.run(&["permit", "show", id]);
+    assert_success(&shown);
+    let shown = stdout(&shown);
+    let label = shown
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("4. "))
+        .and_then(|option| option.split_once(" — "))
+        .map(|(label, _)| label)
+        .expect("option containing shell metacharacters");
+    assert_eq!(label, r"'$HOME `printf expanded`'\''s'");
+    assert!(shown.lines().any(|line| line
+        == format!("answer with: dgc permit answer {id} --choice N='LABEL' [--other N='TEXT']")));
+    let parsed = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("printf '%s' {label}")])
+        .output()
+        .expect("POSIX shell");
+    assert_success(&parsed);
+    assert_eq!(stdout(&parsed), "$HOME `printf expanded`'s");
 }
 
 #[test]
