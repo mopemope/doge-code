@@ -67,14 +67,7 @@ pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         } => on_history(state, &agent_id, &events, done, generation, &mut fx),
         AppEvent::RpcDone { request, result } => on_rpc_done(state, request, result, &mut fx),
         AppEvent::PermissionUnavailable { id } => {
-            if state
-                .dialog
-                .as_ref()
-                .and_then(Dialog::pending_reason_denial)
-                == Some(&id)
-            {
-                state.close_dialog();
-            }
+            finish_failed_permission_reply(state, &id);
             remove_permission(state, &id);
             state.set_notice("permission request is no longer pending");
         }
@@ -408,19 +401,7 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
             }
         }
         RequestTag::Respond { permission_id } => {
-            if let Some(Dialog::Permission {
-                permission,
-                sending,
-                ..
-            }) = &mut state.dialog
-                && permission.id == permission_id
-            {
-                if state.permissions.iter().any(|p| p.id == permission_id) {
-                    *sending = false;
-                } else {
-                    state.close_dialog();
-                }
-            }
+            finish_failed_permission_reply(state, &permission_id);
         }
         RequestTag::CreateAgent => {
             if let Some(Dialog::NewAgent(form)) = &mut state.dialog {
@@ -440,6 +421,19 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
         | RequestTag::LoadHistory { .. } => {}
     }
     state.set_error(message);
+}
+
+fn finish_failed_permission_reply(state: &mut AppState, id: &PermissionId) {
+    if let Some(Dialog::Permission {
+        permission,
+        sending,
+        ..
+    }) = &mut state.dialog
+        && &permission.id == id
+    {
+        // A pending request can be retried. Settle shows a notice if it is gone.
+        *sending = false;
+    }
 }
 
 fn on_rpc_ok(
@@ -2333,6 +2327,157 @@ mod tests {
             wp3_response(press_key(&mut f.state, Key::Enter))["message"],
             "retry this"
         );
+    }
+
+    fn send_reason_denial(state: &mut AppState) {
+        arm(state);
+        press(state, 'm');
+        type_text(state, "No");
+        assert_eq!(wp3_response(press_key(state, Key::Enter))["message"], "No");
+    }
+
+    fn externally_approve_plan(f: &mut Fixture, request: &PendingPermission) {
+        update(
+            &mut f.state,
+            AppEvent::AgentEvent(event(
+                &f.a1.id,
+                1,
+                EventKind::PermissionResolved {
+                    id: request.id.clone(),
+                    resolution: Resolution::Decided(Decision::Allow),
+                },
+            )),
+        );
+        assert_eq!(
+            f.state
+                .dialog
+                .as_ref()
+                .and_then(Dialog::pending_reason_denial),
+            Some(&request.id)
+        );
+    }
+
+    fn assert_reply_failure_swallows_text(state: &mut AppState, text: &str) {
+        let mut effects = Vec::new();
+        for c in text.chars() {
+            effects.extend(press(state, c));
+        }
+        effects.extend(press_key(state, Key::Enter));
+        assert!(effects.is_empty(), "editor keys escaped: {effects:?}");
+        assert!(state.input.text().is_empty());
+        assert_eq!(state.focus, Focus::Dialog);
+        assert!(matches!(
+            state.dialog,
+            Some(Dialog::PermissionNotice(
+                PermissionNotice::ResolvedElsewhere
+            ))
+        ));
+    }
+
+    #[test]
+    fn failed_permission_reply_not_found_does_not_answer_next_request() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        let next = permission(&f.a1.id);
+        f.snapshot_with(vec![request.clone(), next.clone()]);
+        f.select_a1();
+        send_reason_denial(&mut f.state);
+        externally_approve_plan(&mut f, &request);
+        update(
+            &mut f.state,
+            AppEvent::PermissionUnavailable { id: request.id },
+        );
+        arm(&mut f.state);
+        assert_reply_failure_swallows_text(&mut f.state, ", use the fixture again");
+
+        press_key(&mut f.state, Key::Esc);
+        assert_eq!(open_permission_id(&f.state), Some(next.id));
+        assert!(
+            press(&mut f.state, 's').is_empty(),
+            "next request still arms"
+        );
+    }
+
+    #[test]
+    fn failed_permission_reply_not_found_does_not_run_tree_keys() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        send_reason_denial(&mut f.state);
+        externally_approve_plan(&mut f, &request);
+        update(
+            &mut f.state,
+            AppEvent::PermissionUnavailable { id: request.id },
+        );
+        assert_reply_failure_swallows_text(&mut f.state, "xisting fixture");
+
+        press_key(&mut f.state, Key::Esc);
+        assert_eq!(f.state.focus, Focus::Tree);
+    }
+
+    #[test]
+    fn failed_permission_reply_after_reconnect_does_not_run_tree_keys() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        send_reason_denial(&mut f.state);
+        update(
+            &mut f.state,
+            AppEvent::Connection(ConnectionState::Disconnected {
+                reason: "connection closed".into(),
+            }),
+        );
+        update(
+            &mut f.state,
+            AppEvent::Connection(ConnectionState::Connected),
+        );
+        f.snapshot_with(vec![]);
+        assert_eq!(
+            f.state
+                .dialog
+                .as_ref()
+                .and_then(Dialog::pending_reason_denial),
+            Some(&request.id)
+        );
+        update(
+            &mut f.state,
+            AppEvent::RpcDone {
+                request: RequestTag::Respond {
+                    permission_id: request.id,
+                },
+                result: Err("connection closed".into()),
+            },
+        );
+        assert_reply_failure_swallows_text(&mut f.state, "xisting fixture");
+        assert_eq!(f.state.status.error.as_deref(), Some("connection closed"));
+
+        press_key(&mut f.state, Key::Esc);
+        assert_eq!(f.state.focus, Focus::Tree);
+    }
+
+    #[test]
+    fn failed_permission_reply_not_found_finishes_sending_without_a_broadcast() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        send_reason_denial(&mut f.state);
+        assert_eq!(
+            f.state
+                .dialog
+                .as_ref()
+                .and_then(Dialog::pending_reason_denial),
+            Some(&request.id)
+        );
+        update(
+            &mut f.state,
+            AppEvent::PermissionUnavailable { id: request.id },
+        );
+        assert_eq!(f.state.permission_count(), 0);
+        assert!(matches!(
+            f.state.dialog,
+            Some(Dialog::PermissionNotice(
+                PermissionNotice::ResolvedElsewhere
+            ))
+        ));
+        press_key(&mut f.state, Key::Esc);
+        assert!(f.state.dialog.is_none());
+        assert_eq!(f.state.focus, Focus::Tree);
     }
 
     #[test]

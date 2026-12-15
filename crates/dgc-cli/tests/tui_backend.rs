@@ -888,10 +888,11 @@ async fn backend_waits_a_second_before_reconnecting_after_a_lost_snapshot() {
 }
 
 #[tokio::test]
-async fn cancelled_question_closes_dialog() {
+async fn cancelled_question_shows_resolved_notice() {
     use dgc_protocol::model::{PendingPermission, PermissionKind};
     use dgc_protocol::rpc::NOT_FOUND;
-    use tui::state::{Dialog, Focus};
+    use tui::input::Key;
+    use tui::state::{Dialog, Focus, PermissionNotice};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = DaemonPaths::under(dir.path());
@@ -932,15 +933,25 @@ async fn cancelled_question_closes_dialog() {
         }),
     })
     .expect("backend alive");
-    tui::update::update(&mut state, next_event(&mut rx).await);
+    let event = next_event(&mut rx).await;
+    assert_eq!(event, AppEvent::PermissionUnavailable { id: permission_id });
+    tui::update::update(&mut state, event);
     assert!(
-        state.dialog.is_none(),
-        "the withdrawn question still has a dialog"
+        matches!(
+            state.dialog,
+            Some(Dialog::PermissionNotice(
+                PermissionNotice::ResolvedElsewhere
+            ))
+        ),
+        "the withdrawn question must show an acknowledgment"
     );
     assert!(
         state.permissions.is_empty(),
         "the withdrawn question is still pending"
     );
+    tui::update::update(&mut state, AppEvent::Key(KeyInput::new(Key::Esc)));
+    assert!(state.dialog.is_none());
+    assert_eq!(state.focus, Focus::Tree);
     server.abort();
 }
 

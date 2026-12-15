@@ -118,10 +118,11 @@ request; changing one needs an explicit decision in PROGRESS.
   in the tree with an empty input, or by `p`.
 - A permission resolved elsewhere leaves an acknowledgment dialog that
   consumes every key and paste except `Esc`. No permission opens until `Esc`
-  returns focus to the tree. A successful denial from the reason editor shows
-  the same acknowledgment with `Denial sent — press Esc`, even when the
-  resolution event arrives before the RPC response. Other responses from this
-  dialog follow the usual completion and arming rules.
+  returns focus to the tree. This also applies when a reply fails while the
+  dialog is waiting and the request is gone. A successful denial from the
+  reason editor shows the same acknowledgment with `Denial sent — press Esc`,
+  even when the resolution event arrives before the RPC response. Other
+  successful responses follow the usual completion and arming rules.
 - Permission controls are ignored for `PERMISSION_ARM_TICKS` after the dialog
   opens, switches request, or the terminal is resized. Closing a permission
   editor also restarts arming.

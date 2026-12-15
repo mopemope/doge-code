@@ -806,11 +806,13 @@ in the required review before submission. In either editor,
 closes the dialog and leaves the request pending. Press `p` to reopen it.
 
 If a displayed request is resolved elsewhere, the TUI shows
-`This request was resolved elsewhere — press Esc`. The notice consumes all
-keys and paste until `Esc` returns focus to the tree. The next pending request
-can then open and arm normally. A successful denial from the reason editor
-shows `Denial sent — press Esc` with the same key and paste handling. Responses
-sent with `a`, `d`, or the question's Enter key complete without a notice.
+`This request was resolved elsewhere — press Esc`. The same notice appears
+if a reply fails while the dialog is waiting and the request is gone. The
+notice consumes all keys and paste until `Esc` returns focus to the tree.
+The next pending request can then open and arm normally. A successful denial
+from the reason editor shows `Denial sent — press Esc` with the same key and
+paste handling. Successful responses sent with `a`, `d`, or the question's
+Enter key complete without a notice.
 
 Permission controls arm after 0.5–0.75 seconds on opening a dialog, switching
 requests, resizing the terminal, or closing an editor. The dialog displays
