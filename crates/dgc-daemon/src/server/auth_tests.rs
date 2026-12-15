@@ -67,6 +67,7 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         SCHEDULE_GET,
         SCRIPT_LOGS,
         PERMISSION_LIST,
+        PERMISSION_GET,
         SUBSCRIBE,
         UNSUBSCRIBE,
     ];

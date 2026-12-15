@@ -445,7 +445,22 @@ fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     };
     spans.push(Span::raw(" \u{b7} "));
     spans.push(Span::styled(
-        format!("{waiting} waiting permission"),
+        if state.permissions_ready {
+            let (mut questions, mut plans) = (0, 0);
+            for p in &state.permissions {
+                match p.kind {
+                    dgc_protocol::model::PermissionKind::Question => questions += 1,
+                    dgc_protocol::model::PermissionKind::Plan => plans += 1,
+                    _ => {}
+                }
+            }
+            format!(
+                "pending: approvals {}  questions {questions}  plans {plans}",
+                waiting - questions - plans
+            )
+        } else {
+            "permissions unknown".to_owned()
+        },
         waiting_style,
     ));
     if let Some(error) = &state.status.error {
@@ -512,7 +527,7 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
                 permission,
                 &PermissionView {
                     sending: *sending,
-                    armed: dialog.permission_armed(),
+                    armed: state.permissions_ready && dialog.permission_armed(),
                     scroll: *scroll,
                     seen_end: *seen_end,
                     answered: draft.complete(),
@@ -522,10 +537,17 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
             )
         }
         Dialog::PermissionNotice(notice) => DialogBody {
-            title: "Permission resolved",
+            title: match notice {
+                PermissionNotice::Loading(_) | PermissionNotice::LoadFailed => "Permission detail",
+                _ => "Permission resolved",
+            },
             border: Color::Yellow,
             lines: wrapped(
                 match notice {
+                    PermissionNotice::Loading(_) => "Loading details — Esc to close",
+                    PermissionNotice::LoadFailed => {
+                        "Cannot load details — press Esc, then p to retry"
+                    }
                     PermissionNotice::ResolvedElsewhere => {
                         "This request was resolved elsewhere — press Esc"
                     }
@@ -624,7 +646,9 @@ fn permission_body(
     layout: &PermissionLayout,
 ) -> DialogBody {
     let width = layout.inner_width;
-    let hint = if view.armed {
+    let hint = if !state.permissions_ready {
+        Line::styled("waiting for permission refresh", Style::default().fg(WARN))
+    } else if view.armed {
         Line::raw("")
     } else {
         Line::styled("keys enabled shortly", Style::default().fg(WARN))
@@ -1133,18 +1157,19 @@ mod tests {
                 "2026-01-01T00:00:03Z",
             );
             let mut state = AppState::default();
+            let detail = permission(&a2.id, "rm -rf target");
+            state
+                .permission_details
+                .insert(detail.id.clone(), detail.clone());
+            state.status.connection = ConnectionState::Connected;
             update(
                 &mut state,
                 AppEvent::Snapshot {
                     projects: vec![project.clone()],
                     workspaces: vec![workspace.clone()],
                     agents: vec![a1.clone(), a2.clone()],
-                    permissions: vec![permission(&a2.id, "rm -rf target")],
+                    permissions: vec![(&detail).into()],
                 },
-            );
-            update(
-                &mut state,
-                AppEvent::Connection(crate::tui::ConnectionState::Connected),
             );
             update(
                 &mut state,
@@ -1266,8 +1291,10 @@ mod tests {
             text.contains("steer") && text.contains("interrupt"),
             "{text}"
         );
-        assert!(text.contains("waiting permission"), "{text}");
-        assert!(text.contains("1 waiting permission"), "{text}");
+        assert!(
+            text.contains("pending: approvals 1  questions 0  plans 0"),
+            "{text}"
+        );
         assert!(text.contains("2 agents"), "{text}");
         assert!(text.contains("daemon ok"), "{text}");
     }
@@ -1437,7 +1464,7 @@ mod tests {
         let mut f = Fx::new();
         let a2 = f.a2.clone();
         f.select(&a2, &["waiting"]);
-        let permission = f.state.permissions[0].clone();
+        let permission = f.state.permission_details[&f.state.permissions[0].id].clone();
         f.state.open_dialog(Dialog::permission(permission));
         let buffer = draw(&f.state, 120, 30);
         let text = screen(&buffer);
@@ -1572,7 +1599,7 @@ mod tests {
         let a2 = f.a2.clone();
         f.select(&a2, &["a fairly long line of agent output that must wrap"]);
         f.state.status.error = Some("something failed".to_owned());
-        let permission = f.state.permissions[0].clone();
+        let permission = f.state.permission_details[&f.state.permissions[0].id].clone();
         for (w, h) in [
             (60, 15),
             (20, 5),
@@ -1741,7 +1768,7 @@ mod tests {
         let a1 = f.a1.clone();
         f.select(&a1, &["unrelated"]);
         let permission = permission(&f.a2.id, summary);
-        f.state.permissions = vec![permission.clone()];
+        f.state.permissions = vec![(&permission).into()];
         f.state.open_dialog(Dialog::permission(permission));
         for _ in 0..PERMISSION_ARM_TICKS {
             update(&mut f.state, AppEvent::Tick);
@@ -1765,7 +1792,7 @@ mod tests {
 
     fn show_wp3_request(f: &mut Fx, request: PendingPermission) {
         resize(&mut f.state, 120, 40);
-        f.state.permissions = vec![request.clone()];
+        f.state.permissions = vec![(&request).into()];
         f.state.open_dialog(Dialog::permission(request));
         for _ in 0..PERMISSION_ARM_TICKS {
             update(&mut f.state, AppEvent::Tick);
@@ -2108,7 +2135,7 @@ mod tests {
         let mut f = Fx::new();
         resize(&mut f.state, 40, 8);
         let permission = permission(&f.a2.id, "rm -rf target");
-        f.state.permissions = vec![permission.clone()];
+        f.state.permissions = vec![(&permission).into()];
         f.state.open_dialog(Dialog::permission(permission));
         let text = screen(&draw(&f.state, 40, 8));
         assert!(text.contains("keys enabled shortly"), "{text}");
@@ -2235,7 +2262,7 @@ mod tests {
         let mut f = Fx::new();
         let a2 = f.a2.clone();
         f.select(&a2, &["x"]);
-        let permission = f.state.permissions[0].clone();
+        let permission = f.state.permission_details[&f.state.permissions[0].id].clone();
         f.state.open_dialog(Dialog::permission(permission));
         assert!(!f.state.dialog.as_ref().expect("dialog").permission_armed());
         let buffer = draw(&f.state, 120, 30);
@@ -2335,6 +2362,7 @@ mod tests {
         let text = screen(&draw(&f.state, 120, 30));
         assert!(text.contains("daemon disconnected"), "{text}");
         assert!(text.contains("socket closed"), "{text}");
+        assert!(text.contains("permissions unknown"), "{text}");
         assert!(text.contains("boom"), "{text}");
     }
 

@@ -24,7 +24,7 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use dgc_daemon::paths::DaemonPaths;
 use dgc_protocol::event::AgentEvent;
 use dgc_protocol::ids::{AgentId, PermissionId};
-use dgc_protocol::model::{Agent, PendingPermission, Project, SendBehavior, Workspace};
+use dgc_protocol::model::{Agent, PermissionSummary, Project, SendBehavior, Workspace};
 use input::KeyInput;
 use ratatui::Terminal;
 use ratatui::backend::{Backend as TerminalBackend, CrosstermBackend};
@@ -51,6 +51,9 @@ pub enum RequestTag {
     Send {
         agent_id: AgentId,
         behavior: SendBehavior,
+    },
+    PermissionDetail {
+        permission_id: PermissionId,
     },
     Respond {
         permission_id: PermissionId,
@@ -87,7 +90,7 @@ pub enum AppEvent {
         projects: Vec<Project>,
         workspaces: Vec<Workspace>,
         agents: Vec<Agent>,
-        permissions: Vec<PendingPermission>,
+        permissions: Vec<PermissionSummary>,
     },
     /// A live event from the subscription.
     AgentEvent(AgentEvent),
@@ -458,6 +461,31 @@ fn restore_terminal() {
     let _ = leave_screen(&mut io::stdout());
 }
 
+/// The set belongs to this terminal and survives daemon reconnects.
+#[derive(Default)]
+struct PermissionBells(std::collections::HashSet<PermissionId>);
+
+impl PermissionBells {
+    fn notify(&mut self, out: &mut impl io::Write, id: &PermissionId) -> io::Result<()> {
+        if self.0.insert(id.clone()) {
+            out.write_all(b"\x07")?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn permission_bell_once_per_terminal_and_id() {
+    let mut bells = PermissionBells::default();
+    let mut bytes = Vec::new();
+    let id = PermissionId::generate();
+    bells.notify(&mut bytes, &id).unwrap();
+    bells.notify(&mut bytes, &id).unwrap();
+    bells.notify(&mut bytes, &PermissionId::generate()).unwrap();
+    assert_eq!(bytes, b"\x07\x07");
+}
+
 /// Run the TUI on the controlling terminal against the daemon at `paths`
 /// (started with `exe daemon run` if it is not running). Quitting leaves the
 /// daemon and its agents running.
@@ -484,7 +512,28 @@ pub async fn run(paths: DaemonPaths, exe: PathBuf) -> Result<(), TuiError> {
     let (keys, terminal_events) = mpsc::unbounded_channel();
     // Not joined: it notices the closed channel and ends on its own.
     input::spawn_reader(keys).map_err(TuiError::Terminal)?;
-    let mut runtime = Runtime::new(terminal, effects, update::update);
+    let mut bells = PermissionBells::default();
+    let mut runtime = Runtime::new(
+        terminal,
+        effects,
+        |state: &mut AppState, event: AppEvent| {
+            let notify = matches!(
+                &event,
+                AppEvent::Snapshot { .. }
+                    | AppEvent::AgentEvent(AgentEvent {
+                        kind: dgc_protocol::event::EventKind::PermissionRequested { .. },
+                        ..
+                    })
+            );
+            let effects = update::update(state, event);
+            if notify {
+                for permission in &state.permissions {
+                    let _ = bells.notify(&mut io::stdout(), &permission.id);
+                }
+            }
+            effects
+        },
+    );
     tokio::select! {
         result = run_loop(&mut runtime, terminal_events, daemon_events) => result,
         _ = terminate.recv() => Ok(()),

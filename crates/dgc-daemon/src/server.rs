@@ -322,6 +322,7 @@ impl DaemonDispatcher {
             RpcMethod::ScriptStart => handlers::script_start(scripts, params).await,
             RpcMethod::ScriptStop => handlers::script_stop(scripts, params).await,
             RpcMethod::ScriptLogs => handlers::script_logs(scripts, params).await,
+            RpcMethod::PermissionGet => handlers::permission_get(agents, params),
             RpcMethod::PermissionList => handlers::permission_list(agents, params),
             RpcMethod::PermissionRespond => handlers::permission_respond(agents, params).await,
             RpcMethod::Subscribe => handlers::subscribe(agents, conn, params),

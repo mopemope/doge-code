@@ -653,7 +653,14 @@ fn permit_show_prints_questions_and_plan() {
 
     let machine = plans.run(&["--json", "permit", "show", plan_id]);
     assert!(!stdout(&machine).contains(['\x1b', '\u{202e}']));
-    assert_eq!(json(&machine), plan);
+    assert!(plan.get("body").is_none() && plan.get("raw").is_none());
+    assert_eq!(json(&machine)["id"], plan["id"]);
+    assert!(
+        json(&machine)["body"]
+            .as_str()
+            .unwrap()
+            .contains("Write hello.txt")
+    );
 
     assert_success(&plans.run(&[
         "permit",

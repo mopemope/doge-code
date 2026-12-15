@@ -72,6 +72,7 @@ rpc_methods! {
     ScriptStart => SCRIPT_START = "script.start",
     ScriptStop => SCRIPT_STOP = "script.stop",
     ScriptLogs => SCRIPT_LOGS = "script.logs",
+    PermissionGet => PERMISSION_GET = "permission.get",
     PermissionList => PERMISSION_LIST = "permission.list",
     PermissionRespond => PERMISSION_RESPOND = "permission.respond",
     Subscribe => SUBSCRIBE = "subscribe",
@@ -418,9 +419,23 @@ pub struct SubscriptionEndedParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PermissionListParams {
+    pub after: Option<PermissionId>,
+    pub limit: Option<u32>,
     /// Only requests of this agent; all agents when absent.
     #[serde(default)]
     pub agent_id: Option<AgentId>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PermissionListResult {
+    pub permissions: Vec<crate::model::PermissionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<PermissionId>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PermissionGetParams {
+    pub id: PermissionId,
 }
 
 /// `unsubscribe`: stop this connection's subscription to `agent_id`, or every

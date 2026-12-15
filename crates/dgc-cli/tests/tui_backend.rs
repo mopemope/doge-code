@@ -328,7 +328,7 @@ async fn backend_snapshot_and_live_events() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn agents_created_by_cli_appear_in_snapshot() {
+async fn permission_snapshot_fetches_detail_only_on_review() {
     let h = Harness::new(&scenario("claude_permission"));
     let workspace = h.add_workspace();
     let agent = h.run_agent(&workspace, "make a file");
@@ -373,12 +373,33 @@ async fn agents_created_by_cli_appear_in_snapshot() {
         .map(|cell| cell.symbol())
         .collect();
     assert!(screen.contains("make a file"), "{screen}");
+    assert!(screen.contains("pending: approvals 1"), "{screen}");
+    for effect in tui::update::update(&mut state, AppEvent::Key(KeyInput::char('p'))) {
+        fx.send(effect).expect("backend alive");
+    }
+    let detail = wait_for(&mut rx, |event| match event {
+        AppEvent::RpcDone {
+            request: RequestTag::PermissionDetail { .. },
+            ..
+        } => Some(event.clone()),
+        _ => None,
+    })
+    .await;
+    tui::update::update(&mut state, detail);
+    assert!(
+        matches!(state.dialog,Some(tui::state::Dialog::Permission{permission,..}) if permission.agent_id==agent && permission.raw.is_object())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backend_reports_disconnect_and_reconnects() {
-    let h = Harness::new(&scenario("claude_turn"));
-    assert_success(&h.run(&["daemon", "start"]));
+async fn backend_reports_disconnect_and_reconnects_with_new_permission() {
+    let h = Harness::new(&scenario("claude_permission"));
+    let workspace = h.add_workspace();
+    h.wait_permission(&h.run_agent(&workspace, "before restart"));
+    let old = h.json(&["--json", "permit", "ls"])["permissions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (fx, mut rx) = h.start_backend();
     assert_eq!(
         next_event(&mut rx).await,
@@ -447,8 +468,15 @@ async fn backend_reports_disconnect_and_reconnects() {
     })
     .await;
     assert_eq!(up, ConnectionState::Connected);
+    h.wait_permission(&h.run_agent(&workspace, "after restart"));
+    // The fake provider reuses its wire ID. The daemon must reject the old ID.
+    assert!(!h.run(&["permit", "allow", &old]).status.success());
     fx.send(Effect::LoadSnapshot).expect("backend alive");
-    wait_for(&mut rx, snapshot_of).await;
+    let AppEvent::Snapshot { permissions, .. } = wait_for(&mut rx, snapshot_of).await else {
+        unreachable!()
+    };
+    assert_eq!(permissions.len(), 1);
+    assert_ne!(permissions[0].id.as_str(), old);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -917,7 +945,7 @@ async fn cancelled_question_shows_resolved_notice() {
         String::new(),
     );
     let mut state = AppState::default();
-    state.permissions.push(permission.clone());
+    state.permissions.push((&permission).into());
     state.dialog = Some(Dialog::permission(permission));
     if let Some(Dialog::Permission { sending, .. }) = &mut state.dialog {
         *sending = true;

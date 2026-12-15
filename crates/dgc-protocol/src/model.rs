@@ -258,6 +258,28 @@ pub struct PendingPermission {
     pub plan_file_path: Option<String>,
 }
 
+/// A list entry never carries a provider payload or actionable details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionSummary {
+    pub id: PermissionId,
+    pub agent_id: AgentId,
+    pub kind: PermissionKind,
+    pub summary: String,
+    pub created_at: String,
+}
+
+impl From<&PendingPermission> for PermissionSummary {
+    fn from(p: &PendingPermission) -> Self {
+        Self {
+            id: p.id.clone(),
+            agent_id: p.agent_id.clone(),
+            kind: p.kind,
+            summary: p.summary.clone(),
+            created_at: p.created_at.clone(),
+        }
+    }
+}
+
 impl PendingPermission {
     /// Build a request, enforcing the summary (4 KiB) and `raw` (64 KiB) limits.
     pub fn new(

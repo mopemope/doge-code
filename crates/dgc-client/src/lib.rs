@@ -14,11 +14,16 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use dgc_daemon::paths::{DaemonPaths, ensure_private_dir};
+use dgc_protocol::ids::{AgentId, PermissionId};
 use dgc_protocol::methods::{
     AGENT_LIST, AgentListParams, AgentListResult, HELLO, HelloParams, NOTIFY_SUBSCRIPTION_ENDED,
     SUBSCRIBE, SubscribeParams, SubscriptionEndedParams,
 };
-use dgc_protocol::model::Agent;
+use dgc_protocol::methods::{
+    PERMISSION_GET, PERMISSION_LIST, PermissionGetParams, PermissionListParams,
+    PermissionListResult,
+};
+use dgc_protocol::model::{Agent, PendingPermission, PermissionSummary};
 use dgc_protocol::rpc::{Notification, Request, Response, RpcError, VERSION_MISMATCH};
 use dgc_protocol::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION};
 use serde::Serialize;
@@ -320,6 +325,54 @@ pub async fn list_agents(
         }
         params.after = Some(next);
     }
+}
+
+pub async fn list_permissions(
+    client: &mut Client,
+    agent_id: Option<AgentId>,
+) -> Result<Vec<PermissionSummary>, ClientError> {
+    let mut params = PermissionListParams {
+        agent_id,
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    loop {
+        let page: PermissionListResult = client.call(PERMISSION_LIST, &params).await?;
+        let empty = page.permissions.is_empty();
+        for row in page.permissions {
+            if params.after.as_ref().is_some_and(|id| *id >= row.id)
+                || params
+                    .agent_id
+                    .as_ref()
+                    .is_some_and(|id| *id != row.agent_id)
+            {
+                return Err(ClientError::Protocol("invalid permission.list row".into()));
+            }
+            params.after = Some(row.id.clone());
+            rows.push(row);
+        }
+        let Some(next) = page.next else {
+            return Ok(rows);
+        };
+        if empty || params.after.as_ref() != Some(&next) {
+            return Err(ClientError::Protocol(
+                "invalid permission.list cursor".into(),
+            ));
+        }
+    }
+}
+
+pub async fn get_permission(
+    client: &mut Client,
+    id: &PermissionId,
+) -> Result<PendingPermission, ClientError> {
+    let detail: PendingPermission = client
+        .call(PERMISSION_GET, &PermissionGetParams { id: id.clone() })
+        .await?;
+    if detail.id != *id {
+        return Err(ClientError::Protocol("permission.get ID mismatch".into()));
+    }
+    Ok(detail)
 }
 
 fn daemon_log_path(paths: &DaemonPaths) -> PathBuf {
@@ -635,6 +688,31 @@ mod tests {
                     .expect("channel should close")
                     .is_none()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_list_follows_pages_and_rejects_a_repeated_cursor() {
+        for repeat in [false, true] {
+            let (_dir, paths) = fake_server(move |mut reader,mut write| async move {
+                let mut ids=[PermissionId::generate(),PermissionId::generate()];
+                ids.sort();
+                let row=|id:&PermissionId|json!({"id":id,"agent_id":AgentId::generate(),"kind":"command","summary":"test","created_at":""});
+                let first=read_request(&mut reader).await;
+                assert_eq!(first.method,PERMISSION_LIST);
+                send(&mut write,&Response::ok(first.id,json!({"permissions":[row(&ids[0])],"next":ids[0]}))).await;
+                let second=read_request(&mut reader).await;
+                assert_eq!(second.params["after"],json!(ids[0]));
+                let last=if repeat { &ids[0] } else { &ids[1] };
+                send(&mut write,&Response::ok(second.id,json!({"permissions":[row(last)]}))).await;
+            }).await;
+            let mut client = Client::connect(&paths).await.unwrap();
+            let result = list_permissions(&mut client, None).await;
+            if repeat {
+                assert!(matches!(result, Err(ClientError::Protocol(_))));
+            } else {
+                assert_eq!(result.unwrap().len(), 2);
+            }
         }
     }
 

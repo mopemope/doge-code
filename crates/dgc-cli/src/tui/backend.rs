@@ -33,11 +33,10 @@ use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
     AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_HANDOFF, AGENT_INTERRUPT, AGENT_RESUME,
     AGENT_SEND, AgentEventsParams, AgentListParams, HANDOFF_CHANGED, MAX_EVENTS_LIMIT,
-    NOTIFY_EVENT, NOTIFY_LAGGED, PERMISSION_LIST, PERMISSION_RESPOND, PROJECT_LIST,
-    PermissionListParams, SubscribeParams, WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WORKSPACE_LIST,
-    WorkspaceListParams,
+    NOTIFY_EVENT, NOTIFY_LAGGED, PERMISSION_RESPOND, PROJECT_LIST, SubscribeParams,
+    WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WORKSPACE_LIST, WorkspaceListParams,
 };
-use dgc_protocol::model::{PendingPermission, Project, Workspace};
+use dgc_protocol::model::{Project, Workspace};
 use dgc_protocol::rpc::{INVALID_STATE, NOT_FOUND, Notification};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -424,7 +423,8 @@ impl Backend {
                             }
                         }
                         (
-                            RequestTag::Respond { permission_id },
+                            RequestTag::Respond { permission_id }
+                            | RequestTag::PermissionDetail { permission_id },
                             CallError::Client(ClientError::Rpc(error)),
                         ) if error.code == NOT_FOUND => AppEvent::PermissionUnavailable {
                             id: permission_id.clone(),
@@ -576,16 +576,11 @@ impl Backend {
         let agents = self
             .bounded(limit, list_agents(client, AgentListParams::default()))
             .await?;
-        let mut permissions: Value = self
-            .bounded(
-                limit,
-                client.call(PERMISSION_LIST, &PermissionListParams::default()),
-            )
+        let permissions = self
+            .bounded(limit, dgc_client::list_permissions(client, None))
             .await?;
         let projects: Vec<Project> = serde_json::from_value(projects["projects"].take())?;
         let workspaces: Vec<Workspace> = serde_json::from_value(workspaces["workspaces"].take())?;
-        let permissions: Vec<PendingPermission> =
-            serde_json::from_value(permissions["permissions"].take())?;
         Ok(AppEvent::Snapshot {
             projects,
             workspaces,

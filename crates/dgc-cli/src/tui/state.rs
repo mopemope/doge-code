@@ -11,8 +11,8 @@ use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, PermissionId, ProjectId, WorkspaceId};
 use dgc_protocol::methods::{AgentHandoffParams, ProfileInfo};
 use dgc_protocol::model::{
-    Agent, AgentState, Isolation, PendingPermission, Project, ProviderKind, QuestionAnswer,
-    SendBehavior, Workspace, WorkspaceState,
+    Agent, AgentState, Isolation, PendingPermission, PermissionSummary, Project, ProviderKind,
+    QuestionAnswer, SendBehavior, Workspace, WorkspaceState,
 };
 
 use super::ConnectionState;
@@ -91,7 +91,7 @@ impl Tree {
     }
 
     /// Visible rows, top to bottom. `permissions` marks waiting agents.
-    pub fn rows(&self, permissions: &[PendingPermission]) -> Vec<Row> {
+    pub fn rows(&self, permissions: &[PermissionSummary]) -> Vec<Row> {
         let mut rows = Vec::new();
         for project in &self.projects {
             let open = !self
@@ -861,8 +861,10 @@ pub struct PermissionInput {
     pub(super) editor: LineEditor,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum PermissionNotice {
+    Loading(PermissionId),
+    LoadFailed,
     ResolvedElsewhere,
     DenialSent,
 }
@@ -996,7 +998,11 @@ pub struct AppState {
     pub dialog: Option<Dialog>,
     pub status: Status,
     /// Every pending permission request, across agents.
-    pub permissions: Vec<PendingPermission>,
+    pub permissions: Vec<PermissionSummary>,
+    /// Live events already carry detail. Snapshot rows need an explicit read.
+    pub(super) permission_details: HashMap<PermissionId, PendingPermission>,
+    /// Only a complete snapshot on this connection makes the count authoritative.
+    pub(super) permissions_ready: bool,
     /// Terminal size from the last `Resize` (columns, rows).
     pub size: (u16, u16),
     pub(super) focus_before_dialog: Focus,
@@ -1042,6 +1048,8 @@ impl Default for AppState {
                 error_ticks: 0,
             },
             permissions: Vec::new(),
+            permissions_ready: false,
+            permission_details: HashMap::new(),
             size: (80, 24),
             focus_before_dialog: Focus::Tree,
             dismissed: HashSet::new(),

@@ -9,8 +9,8 @@ use dgc_protocol::methods::{
     WorkspaceCreateParams,
 };
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, Isolation, PendingPermission, PermissionKind, QuestionAnswer,
-    SendBehavior, SendOutcome, Workspace,
+    Agent, AgentState, Decision, Isolation, PendingPermission, PermissionKind, PermissionSummary,
+    QuestionAnswer, SendBehavior, SendOutcome, Workspace,
 };
 use dgc_protocol::{MAX_ANSWER_BYTES, MAX_DENY_MESSAGE_BYTES};
 
@@ -42,6 +42,10 @@ pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 }
             }
             state.tree.replace(projects, workspaces, agents);
+            if !state.permissions_ready && !state.snapshot_refresh_again {
+                state.rearm_permission();
+                state.permissions_ready = true;
+            }
             state.permissions = permissions;
             // The snapshot may predate live permission events: apply them again.
             for change in std::mem::take(&mut state.permission_log) {
@@ -51,6 +55,9 @@ pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 }
             }
             let pending = &state.permissions;
+            state
+                .permission_details
+                .retain(|id, _| pending.iter().any(|p| &p.id == id));
             state
                 .dismissed
                 .retain(|id| pending.iter().any(|p| &p.id == id));
@@ -74,6 +81,7 @@ pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         AppEvent::HandoffChanged { generation } => refresh_handoff(state, generation, &mut fx),
         AppEvent::Connection(connection) => on_connection(state, connection, &mut fx),
         AppEvent::Lagged => {
+            state.permissions_ready = false;
             fx.push(Effect::Resubscribe);
             request_snapshot(state, &mut fx, true);
             catch_up_selected(state, &mut fx);
@@ -139,14 +147,21 @@ fn settle(state: &mut AppState, fx: &mut Vec<Effect>) {
             state.close_dialog();
         }
     }
-    open_pending_permission(state);
+    if let Some(Dialog::PermissionNotice(PermissionNotice::Loading(id))) = &state.dialog
+        && !state.permissions.iter().any(|p| &p.id == id)
+    {
+        state.open_dialog(Dialog::PermissionNotice(
+            PermissionNotice::ResolvedElsewhere,
+        ));
+    }
+    open_pending_permission(state, fx);
 }
 
 /// Open the dialog of the selected agent's next pending permission, but only
 /// from the tree with an empty input. It never opens over the input or over
 /// another dialog: keys typed there must not answer a request, and even here
 /// the dialog ignores a/s/d for its first ticks.
-fn open_pending_permission(state: &mut AppState) {
+fn open_pending_permission(state: &mut AppState, fx: &mut Vec<Effect>) {
     if state.focus != Focus::Tree {
         return;
     }
@@ -163,8 +178,28 @@ fn open_pending_permission(state: &mut AppState) {
         .find(|p| p.agent_id == agent_id && !state.dismissed.contains(&p.id))
         .cloned();
     if let Some(permission) = next {
-        state.open_dialog(Dialog::permission(permission));
+        review_permission(state, permission, fx);
     }
+}
+
+fn review_permission(state: &mut AppState, summary: PermissionSummary, fx: &mut Vec<Effect>) {
+    if let Some(detail) = state.permission_details.get(&summary.id)
+        && PermissionSummary::from(detail) == summary
+    {
+        state.open_dialog(Dialog::permission(detail.clone()));
+        return;
+    }
+    let id = summary.id;
+    state.open_dialog(Dialog::PermissionNotice(PermissionNotice::Loading(
+        id.clone(),
+    )));
+    fx.push(Effect::Call {
+        request: RequestTag::PermissionDetail {
+            permission_id: id.clone(),
+        },
+        method: dgc_protocol::methods::PERMISSION_GET,
+        params: serde_json::json!({"id":id}),
+    });
 }
 
 fn request_snapshot(state: &mut AppState, fx: &mut Vec<Effect>, refresh_after_pending: bool) {
@@ -194,6 +229,7 @@ fn catch_up_selected(state: &mut AppState, fx: &mut Vec<Effect>) {
 }
 
 fn on_connection(state: &mut AppState, connection: ConnectionState, fx: &mut Vec<Effect>) {
+    state.permissions_ready = false;
     let connected = connection == ConnectionState::Connected;
     state.status.connection = match connection {
         ConnectionState::Disconnected { reason } => ConnectionState::Disconnected {
@@ -290,7 +326,10 @@ fn track_rate_limit(state: &mut AppState, event: &AgentEvent) {
 
 fn add_permission(state: &mut AppState, permission: PendingPermission) {
     if !state.permissions.iter().any(|p| p.id == permission.id) {
-        state.permissions.push(permission);
+        state.permissions.push((&permission).into());
+        state
+            .permission_details
+            .insert(permission.id.clone(), permission);
     }
 }
 
@@ -302,6 +341,7 @@ fn remove_permission(state: &mut AppState, id: &PermissionId) {
             .push(PermissionChange::Resolved(id.clone()));
     }
     state.permissions.retain(|p| &p.id != id);
+    state.permission_details.remove(id);
     state.dismissed.remove(id);
 }
 
@@ -399,6 +439,14 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
             {
                 state.draft_mut(&agent_id).set_text(&text);
             }
+        }
+        RequestTag::PermissionDetail { permission_id } => {
+            if matches!(&state.dialog,Some(Dialog::PermissionNotice(PermissionNotice::Loading(id))) if *id==permission_id)
+            {
+                state.dismissed.insert(permission_id);
+                state.open_dialog(Dialog::PermissionNotice(PermissionNotice::LoadFailed));
+            }
+            return;
         }
         RequestTag::Respond { permission_id } => {
             finish_failed_permission_reply(state, &permission_id);
@@ -499,6 +547,23 @@ fn on_rpc_ok(
             // say it was accepted, or the user may send it again.
             if let Ok(outcome) = serde_json::from_value::<SendOutcome>(value["outcome"].clone()) {
                 state.set_notice(outcome_notice(outcome));
+            }
+        }
+        RequestTag::PermissionDetail { ref permission_id } => {
+            if !matches!(&state.dialog,Some(Dialog::PermissionNotice(PermissionNotice::Loading(id))) if id==permission_id)
+            {
+                return;
+            }
+            match serde_json::from_value::<PendingPermission>(value) {
+                Ok(detail)
+                    if detail.id == *permission_id
+                        && state
+                            .permissions
+                            .contains(&PermissionSummary::from(&detail)) =>
+                {
+                    state.open_dialog(Dialog::permission(detail));
+                }
+                _ => on_rpc_error(state, request, "invalid permission detail".into()),
             }
         }
         RequestTag::Respond { permission_id } => {
@@ -728,7 +793,7 @@ fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
             }
             None => state.set_error("select a project first".to_owned()),
         },
-        'p' => go_to_next_waiting_agent(state),
+        'p' => go_to_next_waiting_agent(state, fx),
         'R' => {
             if state.status.connection == ConnectionState::Connected {
                 request_snapshot(state, fx, false);
@@ -897,7 +962,7 @@ fn collapse_or_go_to_parent(state: &mut AppState) {
 
 /// `p`: move to the next agent with a pending permission request (wrapping)
 /// and show its dialog even if it was closed before.
-fn go_to_next_waiting_agent(state: &mut AppState) {
+fn go_to_next_waiting_agent(state: &mut AppState, fx: &mut Vec<Effect>) {
     let agents = state.tree.agents_in_order();
     let current = state
         .selected_agent_id()
@@ -910,7 +975,14 @@ fn go_to_next_waiting_agent(state: &mut AppState) {
         .find(|a| waiting(a))
         .map(|a| a.id.clone());
     let Some(agent_id) = next else {
-        state.set_error("no permission request is pending".to_owned());
+        state.set_error(
+            if state.permissions_ready {
+                "no permission request is pending"
+            } else {
+                "pending permissions unknown"
+            }
+            .to_owned(),
+        );
         return;
     };
     let permission = state
@@ -921,7 +993,7 @@ fn go_to_next_waiting_agent(state: &mut AppState) {
     state.tree.reveal(&NodeId::Agent(agent_id));
     if let Some(permission) = permission {
         state.dismissed.remove(&permission.id);
-        state.open_dialog(Dialog::permission(permission));
+        review_permission(state, permission, fx);
     }
 }
 
@@ -973,8 +1045,11 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
 fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match &state.dialog {
         Some(Dialog::Permission { .. }) => permission_key(state, &key, fx),
-        Some(Dialog::PermissionNotice(_)) => {
+        Some(Dialog::PermissionNotice(notice)) => {
             if key.key == Key::Esc && !key.ctrl && !key.alt {
+                if let PermissionNotice::Loading(id) = notice {
+                    state.dismissed.insert(id.clone());
+                }
                 state.close_dialog();
                 state.focus = Focus::Tree;
             }
@@ -1262,6 +1337,9 @@ fn send_permission(
     answers: Option<Vec<QuestionAnswer>>,
     message: Option<String>,
 ) {
+    if !state.permissions_ready {
+        return;
+    }
     if decision != Decision::Deny
         && !state
             .permission_layout(state.size)
@@ -1616,6 +1694,10 @@ mod tests {
 
         /// Snapshot with the same tree plus `permissions`.
         fn snapshot_with(&mut self, permissions: Vec<PendingPermission>) -> Vec<Effect> {
+            self.state
+                .permission_details
+                .extend(permissions.iter().map(|p| (p.id.clone(), p.clone())));
+            let permissions = permissions.iter().map(Into::into).collect();
             update(
                 &mut self.state,
                 AppEvent::Snapshot {
@@ -2065,6 +2147,80 @@ mod tests {
         assert_eq!(state.send_mode, SendBehavior::Queue);
         press_key(&mut state, Key::BackTab);
         assert_eq!(state.send_mode, SendBehavior::Interrupt);
+    }
+
+    #[test]
+    fn permission_summary_and_failed_or_mismatched_detail_never_enable_reply() {
+        for result in [
+            Err("read failed".to_owned()),
+            Ok(serde_json::json!({})),
+            Ok(serde_json::json!(permission(&AgentId::generate()))),
+        ] {
+            let mut f = Fixture::new();
+            let p = permission(&f.a1.id);
+            f.snapshot_with(vec![p]);
+            f.state.permission_details.clear();
+            let fx = f.select_a1();
+            let request = fx
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Call {
+                        request: tag @ RequestTag::PermissionDetail { .. },
+                        ..
+                    } => Some(tag),
+                    _ => None,
+                })
+                .expect("detail lookup");
+            for loaded in [false, true] {
+                if loaded {
+                    update(
+                        &mut f.state,
+                        AppEvent::RpcDone {
+                            request: request.clone(),
+                            result: result.clone(),
+                        },
+                    );
+                    assert!(matches!(
+                        f.state.dialog,
+                        Some(Dialog::PermissionNotice(PermissionNotice::LoadFailed))
+                    ));
+                }
+                tick(&mut f.state, usize::from(PERMISSION_ARM_TICKS));
+                for key in ['a', 's', 'd'] {
+                    assert!(press(&mut f.state, key).is_empty());
+                }
+                assert!(press_key(&mut f.state, Key::Enter).is_empty());
+                assert_eq!(f.state.permission_count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn permission_requires_fresh_snapshot_and_rearming_after_reconnect() {
+        let mut f = Fixture::new();
+        let p = permission(&f.a1.id);
+        f.snapshot_with(vec![p.clone()]);
+        f.select_a1();
+        arm(&mut f.state);
+        for connection in [
+            ConnectionState::Disconnected {
+                reason: "lost".into(),
+            },
+            ConnectionState::Connected,
+        ] {
+            update(&mut f.state, AppEvent::Connection(connection));
+            assert!(press(&mut f.state, 'a').is_empty());
+        }
+        f.snapshot_with(vec![p]);
+        assert!(press(&mut f.state, 'a').is_empty());
+        arm(&mut f.state);
+        assert!(matches!(
+            press(&mut f.state, 'a').as_slice(),
+            [Effect::Call {
+                method: PERMISSION_RESPOND,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -3164,13 +3320,16 @@ mod tests {
             String::new(),
         );
         let other = permission(&f.a2.id);
+        f.state
+            .permission_details
+            .insert(child_permission.id.clone(), child_permission.clone());
         update(
             &mut f.state,
             AppEvent::Snapshot {
                 projects: vec![f.project.clone()],
                 workspaces: vec![f.workspace.clone()],
                 agents: vec![f.a1.clone(), f.a2.clone(), child.clone()],
-                permissions: vec![other, child_permission.clone()],
+                permissions: vec![(&other).into(), (&child_permission).into()],
             },
         );
         f.select_a1();
@@ -3488,7 +3647,7 @@ mod tests {
                 projects: vec![f.project.clone()],
                 workspaces: vec![f.workspace.clone()],
                 agents: vec![f.a2.clone()],
-                permissions: vec![permission(&f.a2.id)],
+                permissions: vec![(&permission(&f.a2.id)).into()],
             },
         );
         assert_eq!(f.state.focus, Focus::Input);

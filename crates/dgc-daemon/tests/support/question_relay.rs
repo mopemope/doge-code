@@ -74,7 +74,9 @@ async fn pending(client: &mut Client, agent: &str) -> Value {
     let list = client
         .call_ok("permission.list", json!({"agent_id": agent}))
         .await;
-    list["permissions"][0].clone()
+    client
+        .call_ok("permission.get", json!({"id":list["permissions"][0]["id"]}))
+        .await
 }
 
 async fn invalid(client: &mut Client, id: &Value, fields: Value) -> Value {
@@ -356,14 +358,14 @@ async fn plan_deny_carries_message() {
 }
 
 #[tokio::test]
-async fn permission_list_fits_nine_large_plans() {
+async fn permission_list_pages_large_plans_across_deletion() {
     use dgc_protocol::{MAX_MESSAGE_BYTES, MAX_PLAN_BODY_BYTES};
 
     let body = "p".repeat(65_000);
     let full_body = "p".repeat(MAX_PLAN_BODY_BYTES);
     let path = "/WORKSPACE/plans/large.md";
     let (daemon, mut client, ws) = start_agents(&scenario(
-        (0..9)
+        (0..18)
             .map(|i| {
                 let plan = if i == 0 { &full_body } else { &body };
                 request(
@@ -374,7 +376,7 @@ async fn permission_list_fits_nine_large_plans() {
                     }),
                 )
             })
-            .chain((0..9).map(|_| deny("${ANY}", DEFAULT_DENY))),
+            .chain((0..18).map(|_| deny("${ANY}", DEFAULT_DENY))),
     ))
     .await;
     let agent = create_agent(&mut client, &ws).await;
@@ -384,19 +386,26 @@ async fn permission_list_fits_nine_large_plans() {
                 .call_ok("permission.list", json!({"agent_id": agent}))
                 .await;
             let entries = list["permissions"].as_array().expect("permission array");
-            if entries.len() == 9 {
+            if entries.len() == 18 {
                 break entries.clone();
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("nine plan requests");
-    let response = json!({"jsonrpc":"2.0", "id":1, "result":{"permissions": permissions}});
-    let bytes = serde_json::to_vec(&response).expect("response size").len();
-    assert!(bytes <= MAX_MESSAGE_BYTES, "nine plans use {bytes} bytes");
+    .expect("eighteen plan requests");
+    let first = client.call_ok("permission.list", json!({"limit":1})).await;
+    assert_eq!(first["permissions"], json!([permissions[0]]));
+    let cursor = &first["next"];
+    assert_eq!(cursor, &permissions[0]["id"]);
     let mut found_full_plan = false;
-    for permission in &permissions {
+    let mut total = 0;
+    for (index, summary) in permissions.iter().enumerate() {
+        assert!(summary.get("body").is_none() && summary.get("raw").is_none());
+        let permission = &client
+            .call_ok("permission.get", json!({"id":summary["id"]}))
+            .await;
+        total += serde_json::to_vec(permission).unwrap().len();
         let plan = permission["body"].as_str().expect("plan body");
         assert!(plan == body || plan == full_body);
         if plan.len() == MAX_PLAN_BODY_BYTES {
@@ -413,16 +422,27 @@ async fn permission_list_fits_nine_large_plans() {
             permission["raw"]["input"],
             json!({"planFilePath":path, "metadata":"keep"})
         );
-    }
-    assert!(found_full_plan);
-    for permission in permissions {
+
         client
             .call_ok(
                 "permission.respond",
                 json!({"id":permission["id"], "decision":"deny"}),
             )
             .await;
+        if index == 0 {
+            let rest = client
+                .call_ok("permission.list", json!({"after":cursor}))
+                .await;
+            assert_eq!(rest["permissions"], json!(&permissions[1..]));
+            for method in ["permission.get", "permission.respond"] {
+                let (reply, _) = client
+                    .call_collect(method, json!({"id":cursor,"decision":"allow"}))
+                    .await;
+                assert_eq!(error_code(&reply), i64::from(rpc::NOT_FOUND));
+            }
+        }
     }
+    assert!(found_full_plan && total > MAX_MESSAGE_BYTES);
     state(&mut client, &agent, "idle").await;
     daemon.stop().await.expect("clean stop");
 }
@@ -745,13 +765,13 @@ async fn pending_id(client: &mut Client, value: &str, pointer: &str) -> Value {
     tokio::time::timeout(WAIT, async {
         loop {
             let result = client.call_ok("permission.list", json!({})).await;
-            if let Some(row) = result["permissions"]
-                .as_array()
-                .expect("permission list")
-                .iter()
-                .find(|row| row.pointer(pointer).and_then(Value::as_str) == Some(value))
-            {
-                return row["id"].clone();
+            for row in result["permissions"].as_array().expect("permission list") {
+                let detail = client
+                    .call_ok("permission.get", json!({"id":row["id"]}))
+                    .await;
+                if detail.pointer(pointer).and_then(Value::as_str) == Some(value) {
+                    return row["id"].clone();
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

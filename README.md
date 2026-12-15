@@ -57,7 +57,7 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 7.
+or a purge in progress can take longer. This release uses socket protocol 8.
 Every command that connects to the daemon requires the restart when upgrading
 from an earlier protocol. The next command starts the new daemon.
 
@@ -394,6 +394,12 @@ is unavailable.
 `PERM_ID  AGENT_ID  KIND  SUMMARY` (oldest first). `dgc permit show ID` shows the
 request's details, including questions with POSIX shell quoting for choice
 labels and an example answer command, or the plan file path and text.
+With protocol 8, `permit ls --json` combines all pages into one
+`permissions` array of summaries (ID, agent ID, kind, summary and creation
+time). Use `permit show ID --json` for a single pending request's full fields.
+Both `allow` and `answer` fetch the details again before sending. If the lookup
+fails or the request has ended, the command fails without approving it.
+
 Plan text is limited to 64 KiB.
 If Claude sent no plan text, the request still accepts approval or denial.
 
@@ -413,7 +419,7 @@ If Claude sent no plan text, the request still accepts approval or denial.
 Requests stay pending until answered, cancelled by the provider, interrupted,
 or the daemon stops. A summary longer than 4 KiB is cut and ends with
 `…(truncated, N bytes total)`. The provider's payload is in
-`permit ls --json` (`raw`, up to 64 KiB; larger payloads are replaced by
+`permit show ID --json` (`raw`, up to 64 KiB; larger payloads are replaced by
 `{"truncated":true}`). Claude's questions and plan text appear in the
 structured `questions` and `body` fields. A Codex request for extra sandbox
 permissions (network access, file system paths) is listed with kind `other` and a
@@ -773,6 +779,16 @@ text stays with that removed agent and is not shown again.
 
 ### Permission dialog
 
+The status bar counts pending approvals, questions and plans separately.
+Each running TUI sends a terminal bell once per pending request ID, including
+requests found at startup. Reconnecting does not ring again for the same ID.
+Whether the bell sounds depends on the terminal settings.
+During a disconnect or reload after a lost connection, the count is unknown
+and replies are disabled until the list is current. The TUI loads details
+when you review a summary. While loading, only `Esc` closes the notice.
+If loading fails, press `Esc`, then `p` to retry. See the
+[terminal recording](docs/orchestrator/permission-inbox-screen.txt).
+
 A pending permission of the selected agent opens a dialog automatically when
 you are in the tree and the input is empty. While you type in the input it never
 opens by itself; the input title and the status bar show
@@ -782,7 +798,7 @@ request details. For Claude, Bash shows the command, file tools (Write, Edit,
 ...) show the path, and other tools show the first of `command`, `file_path`,
 `notebook_path` or `path`, or the input as compact JSON. For Codex it shows the
 command, a file change summary, or the requested permissions. The provider's
-payload is in `dgc permit ls --json` (`raw`, up to 64 KiB; larger payloads are
+payload is in `dgc permit show ID --json` (`raw`, up to 64 KiB; larger payloads are
 replaced by `{"truncated":true}`). Claude questions and plan text are carried
 in the structured `questions` and `body` fields. A `↪` in the left margin marks
 a wrapped continuation.
@@ -955,7 +971,7 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc to socket protocol 7. Every command
+- Restart the daemon after upgrading dgc to socket protocol 8. Every command
   that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment
