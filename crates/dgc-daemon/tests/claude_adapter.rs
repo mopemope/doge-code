@@ -28,8 +28,8 @@ use dgc_protocol::methods::{
     AgentCreateParams, AgentEventsParams, AgentSendParams, PermissionRespondParams,
 };
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, Resolution, SendBehavior,
-    SendOutcome, Workspace, WorkspaceState,
+    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, QuestionAnswer,
+    Resolution, SendBehavior, SendOutcome, Workspace, WorkspaceState,
 };
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -251,6 +251,123 @@ async fn until_permission(session: &mut Box<dyn ProviderSession>) -> Vec<Provide
             return events;
         }
     }
+}
+
+#[tokio::test]
+async fn recorded_2_1_347_plans_relay_the_body_of_each_request() {
+    let dir = tempdir().expect("tempdir");
+    let adapter = fake_adapter("recorded_2_1_347_plan_written_deny_message");
+    let mut session = start(
+        &adapter,
+        AgentSpec {
+            mode: Some("plan".into()),
+            ..spec(&dir, Some("haiku"), None)
+        },
+    )
+    .await;
+    session
+        .send_user("Prepare the plan")
+        .await
+        .expect("send user");
+
+    let recorded = include_str!("fixtures/claude/plan_written_deny_message.jsonl");
+    let (mut plans, mut reasons) = (Vec::new(), Vec::new());
+    for line in recorded.lines() {
+        let row: Value = serde_json::from_str(line).expect("recorded line");
+        let msg = &row["msg"];
+        if msg["type"] == "control_request" && msg["request"]["tool_name"] == "ExitPlanMode" {
+            plans.push(
+                msg["request"]["input"]["plan"]
+                    .as_str()
+                    .expect("recorded plan")
+                    .to_owned(),
+            );
+        }
+        if msg["type"] == "control_response" && msg["response"]["response"]["behavior"] == "deny" {
+            reasons.push(
+                msg["response"]["response"]["message"]
+                    .as_str()
+                    .expect("recorded reason")
+                    .to_owned(),
+            );
+        }
+    }
+    assert_eq!(plans.len(), 2);
+    assert_eq!(reasons.len(), plans.len());
+    assert_ne!(plans[0], plans[1], "the second plan includes the edit");
+    for (plan, reason) in plans.into_iter().zip(reasons) {
+        let events = until_permission(&mut session).await;
+        let Some(ProviderEvent::PermissionRequested {
+            provider_request_id,
+            kind: PermissionKind::Plan,
+            details,
+            ..
+        }) = events.last()
+        else {
+            panic!("expected a plan proposal");
+        };
+        assert_eq!(details.body.as_deref(), Some(plan.as_str()));
+        session
+            .respond_permission(
+                provider_request_id,
+                PermissionResponse {
+                    decision: Decision::Deny,
+                    answers: None,
+                    message: Some(reason),
+                },
+            )
+            .await
+            .expect("deny recorded proposal");
+    }
+    turn_events(&mut session).await;
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn recorded_2_1_347_multi_select_sends_an_array() {
+    let dir = tempdir().expect("tempdir");
+    let adapter = fake_adapter("recorded_2_1_347_ask_user_question_multi_array");
+    let mut session = start(&adapter, spec(&dir, Some("haiku"), None)).await;
+    session
+        .send_user("Ask the questions")
+        .await
+        .expect("send user");
+    let events = until_permission(&mut session).await;
+    let Some(ProviderEvent::PermissionRequested {
+        provider_request_id,
+        kind: PermissionKind::Question,
+        details,
+        ..
+    }) = events.last()
+    else {
+        panic!("expected a question request");
+    };
+    let questions = details.questions.as_deref().expect("recorded questions");
+    assert_eq!(questions.len(), 2);
+    assert!(questions[1].multi_select);
+    session
+        .respond_permission(
+            provider_request_id,
+            PermissionResponse {
+                decision: Decision::Allow,
+                answers: Some(vec![
+                    QuestionAnswer {
+                        labels: vec!["blue".into()],
+                        other: None,
+                    },
+                    QuestionAnswer {
+                        labels: vec!["mushrooms".into(), "olives".into()],
+                        other: None,
+                    },
+                ]),
+                message: None,
+            },
+        )
+        .await
+        .expect("answer recorded question");
+    // The fake expects the exact recorded array and only then completes the turn.
+    turn_events(&mut session).await;
+    session.shutdown().await.expect("shutdown");
 }
 
 fn session_started(id: &str) -> ProviderEvent {

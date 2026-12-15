@@ -698,6 +698,44 @@ async fn provider_withdraws_one_question_without_receiving_an_answer() {
     daemon.stop().await.expect("clean stop");
 }
 
+#[tokio::test]
+async fn duplicate_live_wire_id_revokes_both_requests() {
+    let (daemon, mut client, ws) = start_agents(&scenario([
+        request("same", "Bash", json!({"command":"echo first"})),
+        request("gate", "Bash", json!({"command":"echo gate"})),
+        deny("gate", DEFAULT_DENY),
+        request("same", "Bash", json!({"command":"echo duplicate"})),
+        deny("same", DEFAULT_DENY),
+        request("next", "Bash", json!({"command":"echo next"})),
+        deny("next", DEFAULT_DENY),
+    ]))
+    .await;
+    let agent = create_agent(&mut client, &ws).await;
+    let first = pending_id(&mut client, "echo first", "/raw/input/command").await;
+    let gate = pending_id(&mut client, "echo gate", "/raw/input/command").await;
+    client
+        .call_ok("permission.respond", json!({"id":gate,"decision":"deny"}))
+        .await;
+    let next = pending_id(&mut client, "echo next", "/raw/input/command").await;
+    let list = client.call_ok("permission.list", json!({})).await;
+    assert_eq!(
+        list["permissions"]
+            .as_array()
+            .expect("permission list")
+            .len(),
+        1
+    );
+    let (late_reply, _) = client
+        .call_collect("permission.respond", json!({"id":first,"decision":"allow"}))
+        .await;
+    assert_eq!(error_code(&late_reply), i64::from(rpc::NOT_FOUND));
+    client
+        .call_ok("permission.respond", json!({"id":next,"decision":"deny"}))
+        .await;
+    state(&mut client, &agent, "idle").await;
+    daemon.stop().await.expect("clean stop");
+}
+
 async fn pending_id(client: &mut Client, value: &str, pointer: &str) -> Value {
     tokio::time::timeout(WAIT, async {
         loop {

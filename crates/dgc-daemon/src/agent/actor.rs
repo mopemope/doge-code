@@ -751,22 +751,33 @@ fn validate_permission_response(
     {
         return Err("answers require a one-time question response");
     }
-    match (permission.kind, response.decision) {
-        (PermissionKind::Plan | PermissionKind::Question, Decision::AllowForSession) => {
-            return Err("questions and plans cannot be approved for the session");
-        }
-        (PermissionKind::Question, Decision::Allow) => {}
-        _ => return Ok(()),
+    let questions =
+        if permission.kind == PermissionKind::Question && response.decision != Decision::Deny {
+            Some(
+                permission
+                    .questions
+                    .as_deref()
+                    .ok_or("this question cannot be answered through dgc; deny it")?,
+            )
+        } else {
+            None
+        };
+    if response.decision == Decision::AllowForSession
+        && matches!(
+            permission.kind,
+            PermissionKind::Plan | PermissionKind::Question
+        )
+    {
+        return Err("questions and plans cannot be approved for the session");
     }
+    let Some(questions) = questions else {
+        return Ok(());
+    };
 
     let answers = response
         .answers
         .as_deref()
         .ok_or("this request is a question; answer it with dgc permit answer")?;
-    let questions = permission
-        .questions
-        .as_deref()
-        .ok_or("this request has unsupported questions and can only be denied")?;
     if answers.len() != questions.len() {
         return Err("provide one answer for each question");
     }

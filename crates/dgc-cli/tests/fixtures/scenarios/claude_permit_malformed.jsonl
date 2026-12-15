@@ -1,0 +1,10 @@
+// SYNTHETIC: malformed Claude question can only be denied.
+{"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{}}}}
+{"expect":{"type":"user"}}
+{"send":{"type":"system","subtype":"init","session_id":"claude_permit_question","permissionMode":"default"}}
+{"send":{"type":"control_request","request_id":"invalid-question","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}}}
+{"expect":{"type":"control_response","response":{"request_id":"invalid-question","response":{"behavior":"deny","message":"Denied by dgc user"}}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"session_id":"claude_permit_question"}}
+{"expect_eof":true}

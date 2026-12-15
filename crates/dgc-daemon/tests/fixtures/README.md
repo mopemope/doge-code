@@ -359,6 +359,10 @@ auto mode が使えるアカウントとモデル（記録時は `claude-haiku-5
 `current_permission_mode` と `system/init` の `permissionMode` は `"default"` だった。
 [Claude Agent SDK の応答形式](https://code.claude.com/docs/en/agent-sdk/user-input#response-format)
 
+`claude/scenarios/recorded_2_1_347_plan_written_deny_message.jsonl` と
+`claude/scenarios/recorded_2_1_347_ask_user_question_multi_array.jsonl` は、同名の実測フィクスチャから権限要求、
+応答、ツール結果を抜き出した偽プロバイダ用シナリオ。起動のハンドシェイクと終了には合成フレームを使う。
+
 ### その他の出力（無視してよいもの）
 
 `system/hook_started`、`system/hook_response`、`system/thinking_tokens`、`system/permission_denied`

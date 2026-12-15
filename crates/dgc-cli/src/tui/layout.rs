@@ -409,12 +409,12 @@ fn permission_rows(
                         width,
                     ));
                 }
-                let other = if answer.is_some_and(|value| value.other.is_some()) {
-                    'x'
-                } else {
-                    ' '
+                let other = answer.and_then(|value| value.other.as_deref());
+                let other_row = match other {
+                    Some(text) => format!("   [x] [o] Other: {}", escape_line(text)),
+                    None => "   [ ] [o] Other".to_owned(),
                 };
-                rows.extend(summary_rows(&format!("   [{other}] [o] Other"), width));
+                rows.extend(summary_rows(&other_row, width));
             }
             (rows, question_rows)
         }

@@ -179,7 +179,7 @@ dgc 側の状況は次のとおり。
 
 ## WP3: `AskUserQuestion` と `ExitPlanMode` を正しく中継する（P1）
 
-**状態:** 実装・文書更新済み。統括者による Claude 実機確認待ち。
+**状態:** 実装・文書更新と統括者による Claude 実機確認が完了。独立レビューの指摘を修正した。
 [WP3 の計画](2026-12-15-wp3-question-plan-relay.md)と[進捗](../../orchestrator/PROGRESS.md)に詳細を記録した。
 
 - プロトコル 7 で `AskUserQuestion` と `ExitPlanMode` を中継する。更新後はデーモンの再起動が必要。

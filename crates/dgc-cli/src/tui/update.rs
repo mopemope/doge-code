@@ -1122,7 +1122,9 @@ fn question_key(state: &mut AppState, key: &KeyInput, fx: &mut Vec<Effect>, can_
                 draft.option_cursor = Some(index);
                 if !question.multi_select {
                     answer.labels = vec![option.label.clone()];
-                    answer.other = None;
+                    if answer.other.take().is_some() {
+                        state.sync_permission_view(true);
+                    }
                 }
             }
         }
@@ -1183,6 +1185,7 @@ fn permission_input_key(state: &mut AppState, key: &KeyInput, fx: &mut Vec<Effec
     let Some(field) = input.as_mut() else {
         return;
     };
+    let mut changed_rows = false;
     if confirms {
         if *ticks_until_armed != 0 {
             return;
@@ -1197,18 +1200,18 @@ fn permission_input_key(state: &mut AppState, key: &KeyInput, fx: &mut Vec<Effec
                 let answer = &mut draft.answers[draft.current];
                 // Blank input clears a previous free-text answer. A
                 // single-select choice remains selected if nothing was added.
-                if text.trim().is_empty() {
-                    answer.other = None;
-                } else {
-                    answer.other = Some(text.to_owned());
-                    if permission
+                let saved = (!text.trim().is_empty()).then(|| text.to_owned());
+                if saved.is_some()
+                    && permission
                         .questions
                         .as_ref()
                         .is_some_and(|questions| !questions[draft.current].multi_select)
-                    {
-                        answer.labels.clear();
-                    }
+                {
+                    answer.labels.clear();
                 }
+                // Saved text changes wrapped rows and invalidates old reading progress.
+                changed_rows = answer.other != saved;
+                answer.other = saved;
             }
             PermissionInputKind::Reason => {
                 let reason = (!text.trim().is_empty()).then(|| text.to_owned());
@@ -1227,7 +1230,7 @@ fn permission_input_key(state: &mut AppState, key: &KeyInput, fx: &mut Vec<Effec
         return;
     }
     *input = None;
-    state.sync_permission_view(false);
+    state.sync_permission_view(changed_rows);
     state.rearm_permission();
 }
 
@@ -2437,6 +2440,152 @@ mod tests {
             json!({
                 "id": request.id, "decision": "deny"
             })
+        );
+    }
+
+    #[test]
+    fn permission_editor_enter_requires_arming_after_resize() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'm');
+        type_text(&mut f.state, "review again");
+        update(
+            &mut f.state,
+            AppEvent::Resize {
+                width: 125,
+                height: 40,
+            },
+        );
+        assert!(press_key(&mut f.state, Key::Enter).is_empty());
+        arm(&mut f.state);
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["message"],
+            "review again"
+        );
+    }
+
+    #[test]
+    fn permission_editor_enter_requires_visible_editor() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'm');
+        type_text(&mut f.state, "review again");
+        update(
+            &mut f.state,
+            AppEvent::Resize {
+                width: 32,
+                height: 7,
+            },
+        );
+        arm(&mut f.state);
+        assert!(press_key(&mut f.state, Key::Enter).is_empty());
+        update(
+            &mut f.state,
+            AppEvent::Resize {
+                width: 124,
+                height: 40,
+            },
+        );
+        arm(&mut f.state);
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["message"],
+            "review again"
+        );
+    }
+
+    #[test]
+    fn permission_editor_paste_is_ignored_with_response_in_flight() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'm');
+        paste(&mut f.state, "review again");
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["message"],
+            "review again"
+        );
+        assert!(paste(&mut f.state, " more").is_empty());
+        let Some(Dialog::Permission {
+            input: Some(input),
+            sending: true,
+            ..
+        }) = &f.state.dialog
+        else {
+            panic!("expected in-flight denial");
+        };
+        assert_eq!(input.editor.text(), "review again");
+    }
+
+    #[test]
+    fn single_select_digit_clears_other() {
+        let (mut f, request) = wp3_permission(PermissionKind::Question);
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'o');
+        type_text(&mut f.state, "lavender");
+        press_key(&mut f.state, Key::Enter);
+        arm(&mut f.state);
+        press(&mut f.state, '1');
+        press_key(&mut f.state, Key::Tab);
+        press(&mut f.state, '1');
+        press(&mut f.state, ' ');
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["answers"][0],
+            json!({"labels":["blue"]})
+        );
+    }
+
+    #[test]
+    fn single_select_other_clears_digit() {
+        let (mut f, request) = wp3_permission(PermissionKind::Question);
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, '1');
+        press(&mut f.state, 'o');
+        type_text(&mut f.state, "lavender");
+        press_key(&mut f.state, Key::Enter);
+        arm(&mut f.state);
+        press_key(&mut f.state, Key::Tab);
+        press(&mut f.state, '1');
+        press(&mut f.state, ' ');
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["answers"][0],
+            json!({"labels":[], "other":"lavender"})
+        );
+    }
+
+    #[test]
+    fn saved_other_adds_rows_that_must_be_read() {
+        let (mut f, request) = wp3_permission(PermissionKind::Question);
+        update(
+            &mut f.state,
+            AppEvent::Resize {
+                width: 124,
+                height: 20,
+            },
+        );
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'o');
+        paste(&mut f.state, &"saved value is visible ".repeat(151));
+        press_key(&mut f.state, Key::Enter);
+        arm(&mut f.state);
+        press_key(&mut f.state, Key::Tab);
+        press(&mut f.state, '1');
+        press(&mut f.state, ' ');
+        assert!(
+            press_key(&mut f.state, Key::Enter).is_empty(),
+            "unread saved text gates submission"
+        );
+        press_key(&mut f.state, Key::Home);
+        for _ in 0..20 {
+            press_key(&mut f.state, Key::PageDown);
+        }
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["decision"],
+            "allow"
         );
     }
 

@@ -564,6 +564,34 @@ fn permit_allow_on_question_points_to_answer() {
 }
 
 #[test]
+fn permit_answer_requires_contiguous_question_numbers() {
+    let (env, agent, request) = start_permission_relay("claude_permit_question");
+    let id = request["id"].as_str().expect("question ID");
+    let result = env.run(&["permit", "answer", id, "--choice", "1=x", "--choice", "3=y"]);
+    assert!(!result.status.success());
+    assert!(stderr(&result).contains("provide answers for each question, starting at question 1"));
+    assert_eq!(env.wait_permission(&agent)["id"], id);
+}
+
+#[test]
+fn permit_malformed_questions_explain_deny_only() {
+    let (env, agent, request) = start_permission_relay("claude_permit_malformed");
+    let id = request["id"].as_str().expect("question ID");
+    for command in [
+        vec!["allow", id],
+        vec!["allow", id, "--session"],
+        vec!["answer", id, "--choice", "1=blue"],
+    ] {
+        let result = env.run(&[&["permit"][..], &command].concat());
+        assert!(!result.status.success());
+        assert!(stderr(&result).contains("this question cannot be answered through dgc; deny it"));
+        assert_eq!(env.wait_permission(&agent)["id"], id);
+    }
+    assert_success(&env.run(&["permit", "deny", id]));
+    env.wait_state(&agent, "idle");
+}
+
+#[test]
 fn permit_deny_with_message() {
     let (env, agent, request) = start_permission_relay("claude_permit_plan");
     let id = request["id"].as_str().expect("plan ID");
@@ -594,11 +622,18 @@ fn permit_show_prints_questions_and_plan() {
         "{shown}"
     );
     assert!(
-        shown.contains("1. blue") && shown.contains(r"Cool\rcolor"),
+        shown.contains("1. \"blue\"") && shown.contains(r"Cool\rcolor"),
         "{shown}"
     );
     assert!(
-        shown.contains(r"2. red\x1b") && shown.contains(r"Warm\u{202e}color"),
+        shown.contains(r#"2. "red\x1b""#) && shown.contains(r"Warm\u{202e}color"),
+        "{shown}"
+    );
+    assert!(shown.contains("3. \"4\" — Numeric label"), "{shown}");
+    assert!(
+        shown.ends_with(&format!(
+            "answer with: dgc permit answer {question_id} --choice N=LABEL [--other N=TEXT]\n"
+        )),
         "{shown}"
     );
     assert!(!shown.contains(['\x1b', '\r', '\u{202e}']), "{shown:?}");

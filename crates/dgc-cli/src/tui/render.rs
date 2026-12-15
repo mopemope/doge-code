@@ -1767,6 +1767,55 @@ mod tests {
         }
     }
 
+    fn show_question_with_other(f: &mut Fx) {
+        use dgc_protocol::model::{PermissionKind, PermissionQuestion, QuestionOption};
+
+        let mut request = permission(&f.a1.id, "Answer the question");
+        request.kind = PermissionKind::Question;
+        request.questions = Some(vec![PermissionQuestion {
+            question: "Which color?".into(),
+            header: "Color".into(),
+            options: ["blue", "red"]
+                .into_iter()
+                .map(|label| QuestionOption {
+                    label: label.into(),
+                    description: "A color".into(),
+                })
+                .collect(),
+            multi_select: false,
+        }]);
+        show_wp3_request(f, request);
+    }
+
+    #[test]
+    fn question_other_row_is_visible_before_selection() {
+        let mut f = Fx::new();
+        show_question_with_other(&mut f);
+        let text = screen(&draw(&f.state, 120, 40));
+        assert!(text.contains("[ ] [o] Other"), "{text}");
+    }
+
+    #[test]
+    fn question_other_row_renders_saved_text_escaped_and_wrapped() {
+        let mut f = Fx::new();
+        show_question_with_other(&mut f);
+        press(&mut f.state, 'o');
+        update(
+            &mut f.state,
+            AppEvent::Paste(format!("green\u{202e} {} end marker", "darker ".repeat(18))),
+        );
+        press_key(&mut f.state, Key::Enter);
+        let buffer = draw(&f.state, 120, 40);
+        assert_no_control_chars(&buffer);
+        let text = screen(&buffer);
+        assert!(text.contains(r"[x] [o] Other: green\u{202e}"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.contains('↪') && line.contains("end marker")),
+            "{text}"
+        );
+    }
+
     #[test]
     fn plan_hides_s() {
         use dgc_protocol::model::PermissionKind;

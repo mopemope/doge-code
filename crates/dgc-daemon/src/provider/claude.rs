@@ -1595,6 +1595,21 @@ mod tests {
     use dgc_protocol::MAX_MESSAGE_BYTES;
 
     #[test]
+    fn stale_permission_cancellation_is_dropped_after_interrupt() {
+        let cancellation = || BufferedEvent {
+            generation: 1,
+            event: ProviderEvent::PermissionCancelled {
+                provider_request_id: "request".into(),
+            },
+        };
+        assert!(matches!(
+            cancellation().into_event(1),
+            Some(ProviderEvent::PermissionCancelled { .. })
+        ));
+        assert!(cancellation().into_event(2).is_none());
+    }
+
+    #[test]
     fn a_huge_assistant_text_is_split_into_bounded_events() {
         let text = "z".repeat(2 * 1024 * 1024);
         let message = serde_json::json!({

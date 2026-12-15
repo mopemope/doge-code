@@ -392,9 +392,9 @@ is unavailable.
 
 `dgc permit ls [--agent ID]` lists pending requests
 `PERM_ID  AGENT_ID  KIND  SUMMARY` (oldest first). `dgc permit show ID` shows the
-request's details, including any questions and numbered choices or the plan
-file path and text. Plan text is limited to 64 KiB. If Claude sent no plan text,
-the request still accepts approval or denial.
+request's details, including questions with quoted choice labels and an example
+answer command, or the plan file path and text. Plan text is limited to 64 KiB.
+If Claude sent no plan text, the request still accepts approval or denial.
 
 - `dgc permit answer ID --choice 1=blue --choice 2=a --choice 2=b --other 3="green, but darker"`
   answers a Claude question request. Use the 1-based question number and the
@@ -413,8 +413,9 @@ Requests stay pending until answered, cancelled by the provider, interrupted,
 or the daemon stops. A summary longer than 4 KiB is cut and ends with
 `…(truncated, N bytes total)`. The provider's payload is in
 `permit ls --json` (`raw`, up to 64 KiB; larger payloads are replaced by
-`{"truncated":true}`). A Codex request for extra sandbox permissions (network
-access, file system paths) is listed with kind `other` and a
+`{"truncated":true}`). Claude's questions and plan text appear in the
+structured `questions` and `body` fields. A Codex request for extra sandbox
+permissions (network access, file system paths) is listed with kind `other` and a
 `permissions: ...` summary; `allow` grants them for the turn,
 `allow --session` for the session, `deny` grants none.
 
@@ -782,8 +783,8 @@ request details. For Claude, Bash shows the command, file tools (Write, Edit,
 command, a file change summary, or the requested permissions. The provider's
 payload is in `dgc permit ls --json` (`raw`, up to 64 KiB; larger payloads are
 replaced by `{"truncated":true}`). Claude questions and plan text are carried
-in the structured `questions` and `body` fields. A `↪` in the left margin marks a wrapped
-continuation.
+in the structured `questions` and `body` fields. A `↪` in the left margin marks
+a wrapped continuation.
 
 | Request | Approval or answer | Review controls |
 |---|---|---|
@@ -797,8 +798,9 @@ top. `End` alone leaves skipped rows unread, and a window too small to show the
 request keeps approval and submission off.
 
 Use `d` to refuse. For Claude, `m` opens a one-line reason field. Press `Enter`
-there to deny with that reason. In Other, `Enter` saves the typed answer so you
-can review the remaining questions and submit separately. In either editor,
+there to deny with that reason. In Other, `Enter` saves the typed answer. The
+saved value appears in the question with its own wrapped rows and is included
+in the required review before submission. In either editor,
 `Esc` discards the edit and returns to the request. Outside an editor, `Esc`
 closes the dialog and leaves the request pending. Press `p` to reopen it.
 
