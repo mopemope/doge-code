@@ -19,7 +19,7 @@ use super::layout::handoff_layout;
 use super::state::{
     AgentField, AppState, Dialog, ERROR_TICKS, Focus, HandoffField, HandoffForm, NewAgentForm,
     NewWorkspaceForm, NodeId, PermissionChange, PermissionInput, PermissionInputKind,
-    SNAPSHOT_REFRESH_TICKS, STREAM_CAP, ScrollMotion, default_title,
+    PermissionNotice, SNAPSHOT_REFRESH_TICKS, STREAM_CAP, ScrollMotion, default_title,
 };
 use super::{AppEvent, ConnectionState, Effect, RequestTag};
 use crate::output::escape_line;
@@ -67,6 +67,14 @@ pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         } => on_history(state, &agent_id, &events, done, generation, &mut fx),
         AppEvent::RpcDone { request, result } => on_rpc_done(state, request, result, &mut fx),
         AppEvent::PermissionUnavailable { id } => {
+            if state
+                .dialog
+                .as_ref()
+                .and_then(Dialog::pending_reason_denial)
+                == Some(&id)
+            {
+                state.close_dialog();
+            }
             remove_permission(state, &id);
             state.set_notice("permission request is no longer pending");
         }
@@ -119,18 +127,23 @@ fn settle(state: &mut AppState, fx: &mut Vec<Effect>) {
             });
         }
     }
-    if let Some(Dialog::Permission {
-        permission,
-        sending,
-        ..
-    }) = &state.dialog
+    if let Some(
+        dialog @ Dialog::Permission {
+            permission,
+            sending,
+            ..
+        },
+    ) = &state.dialog
         && !state.permissions.iter().any(|p| p.id == permission.id)
     {
-        if *sending {
-            state.close_dialog();
-        } else {
+        if !*sending {
             // Keep focus while keystrokes for the vanished dialog may still arrive.
-            state.open_dialog(Dialog::PermissionResolved);
+            state.open_dialog(Dialog::PermissionNotice(
+                PermissionNotice::ResolvedElsewhere,
+            ));
+        } else if dialog.pending_reason_denial().is_none() {
+            // A reason submission keeps focus until its RPC result arrives.
+            state.close_dialog();
         }
     }
     open_pending_permission(state);
@@ -402,7 +415,11 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
             }) = &mut state.dialog
                 && permission.id == permission_id
             {
-                *sending = false;
+                if state.permissions.iter().any(|p| p.id == permission_id) {
+                    *sending = false;
+                } else {
+                    state.close_dialog();
+                }
             }
         }
         RequestTag::CreateAgent => {
@@ -490,7 +507,17 @@ fn on_rpc_ok(
                 state.set_notice(outcome_notice(outcome));
             }
         }
-        RequestTag::Respond { permission_id } => remove_permission(state, &permission_id),
+        RequestTag::Respond { permission_id } => {
+            if state
+                .dialog
+                .as_ref()
+                .and_then(Dialog::pending_reason_denial)
+                == Some(&permission_id)
+            {
+                state.open_dialog(Dialog::PermissionNotice(PermissionNotice::DenialSent));
+            }
+            remove_permission(state, &permission_id);
+        }
         RequestTag::CreateAgent => {
             // Only the form that submitted (still open) is closed, and only
             // then does the new agent take the cursor: after Esc the user
@@ -582,7 +609,7 @@ fn push_call(state: &mut AppState, fx: &mut Vec<Effect>, effect: Result<Effect, 
 fn on_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     if key.ctrl
         && key.key == Key::Char('c')
-        && !matches!(state.dialog, Some(Dialog::PermissionResolved))
+        && !matches!(state.dialog, Some(Dialog::PermissionNotice(_)))
     {
         fx.push(Effect::Quit);
         return;
@@ -613,7 +640,7 @@ fn on_paste(state: &mut AppState, text: &str) {
             }) => Some(&mut input.editor),
             Some(
                 Dialog::Permission { .. }
-                | Dialog::PermissionResolved
+                | Dialog::PermissionNotice(_)
                 | Dialog::ConfirmArchive { .. },
             )
             | None => None,
@@ -952,7 +979,7 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
 fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match &state.dialog {
         Some(Dialog::Permission { .. }) => permission_key(state, &key, fx),
-        Some(Dialog::PermissionResolved) => {
+        Some(Dialog::PermissionNotice(_)) => {
             if key.key == Key::Esc && !key.ctrl && !key.alt {
                 state.close_dialog();
                 state.focus = Focus::Tree;
@@ -2208,18 +2235,114 @@ mod tests {
     }
 
     #[test]
-    fn permission_resolution_of_own_in_flight_reply_opens_next_request() {
+    fn reason_denial_success_holds_keys_until_escape() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'm');
+        type_text(&mut f.state, "No");
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["message"],
+            "No"
+        );
+        update(
+            &mut f.state,
+            AppEvent::RpcDone {
+                request: RequestTag::Respond {
+                    permission_id: request.id.clone(),
+                },
+                result: Ok(json!({})),
+            },
+        );
+        for c in "xisting fixture".chars() {
+            assert!(press(&mut f.state, c).is_empty(), "editor key {c} escaped");
+        }
+        assert!(press_key(&mut f.state, Key::Enter).is_empty());
+        assert!(key(&mut f.state, KeyInput::ctrl('c')).is_empty());
+        assert!(paste(&mut f.state, "add a test").is_empty());
+        assert!(f.state.input.text().is_empty());
+        assert!(handoff_screen(&f.state).contains("Denial sent — press Esc"));
+        press_key(&mut f.state, Key::Esc);
+        assert!(f.state.dialog.is_none());
+        assert_eq!(f.state.focus, Focus::Tree);
+    }
+
+    #[test]
+    fn reason_denial_broadcast_cannot_open_the_next_request_before_rpc_success() {
         let (mut f, request) = wp3_permission(PermissionKind::Plan);
         let next = permission(&f.a1.id);
         f.snapshot_with(vec![request.clone(), next.clone()]);
         f.select_a1();
         arm(&mut f.state);
         press(&mut f.state, 'm');
-        type_text(&mut f.state, "retry");
         assert_eq!(
             wp3_response(press_key(&mut f.state, Key::Enter))["decision"],
             "deny"
         );
+        update(
+            &mut f.state,
+            AppEvent::AgentEvent(event(
+                &f.a1.id,
+                1,
+                EventKind::PermissionResolved {
+                    id: request.id.clone(),
+                    resolution: Resolution::Decided(Decision::Deny),
+                },
+            )),
+        );
+        assert_eq!(open_permission_id(&f.state), Some(request.id.clone()));
+        assert!(press(&mut f.state, 'd').is_empty());
+        update(
+            &mut f.state,
+            AppEvent::RpcDone {
+                request: RequestTag::Respond {
+                    permission_id: request.id,
+                },
+                result: Ok(json!({})),
+            },
+        );
+        arm(&mut f.state);
+        assert!(press(&mut f.state, 'd').is_empty());
+        press_key(&mut f.state, Key::Esc);
+        assert_eq!(open_permission_id(&f.state), Some(next.id));
+        assert!(press(&mut f.state, 'a').is_empty());
+    }
+
+    #[test]
+    fn reason_denial_failure_keeps_the_editor_and_reports_error() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'm');
+        type_text(&mut f.state, "retry this");
+        press_key(&mut f.state, Key::Enter);
+        update(
+            &mut f.state,
+            AppEvent::RpcDone {
+                request: RequestTag::Respond {
+                    permission_id: request.id,
+                },
+                result: Err("provider did not answer".into()),
+            },
+        );
+        assert_eq!(
+            f.state.status.error.as_deref(),
+            Some("provider did not answer")
+        );
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["message"],
+            "retry this"
+        );
+    }
+
+    #[test]
+    fn permission_resolution_of_own_in_flight_reply_opens_next_request() {
+        let (mut f, request) = wp3_permission(PermissionKind::Plan);
+        let next = permission(&f.a1.id);
+        f.snapshot_with(vec![request.clone(), next.clone()]);
+        f.select_a1();
+        arm(&mut f.state);
+        assert_eq!(wp3_response(press(&mut f.state, 'd'))["decision"], "deny");
         update(&mut f.state, resolved(&f.a1.id, 1, &request));
         assert_eq!(open_permission_id(&f.state), Some(next.id));
         assert!(press(&mut f.state, 'd').is_empty());
@@ -2589,6 +2712,94 @@ mod tests {
         );
     }
 
+    fn question_with_read_long_other() -> Fixture {
+        let (mut f, mut request) = wp3_permission(PermissionKind::Question);
+        request.questions.as_mut().expect("questions")[1].options[0].description =
+            "read this option ".repeat(130);
+        update(
+            &mut f.state,
+            AppEvent::Resize {
+                width: 124,
+                height: 30,
+            },
+        );
+        show_wp3_permission(&mut f, &request);
+        arm(&mut f.state);
+        press(&mut f.state, 'o');
+        paste(&mut f.state, &"long saved answer ".repeat(195));
+        press_key(&mut f.state, Key::Enter);
+        arm(&mut f.state);
+        press_key(&mut f.state, Key::Tab);
+        press(&mut f.state, '1');
+        press(&mut f.state, ' ');
+        press_key(&mut f.state, Key::BackTab);
+        read_question_to_end(&mut f.state);
+        assert!(matches!(
+            f.state.dialog,
+            Some(Dialog::Permission { seen_end: true, .. })
+        ));
+        f
+    }
+
+    fn read_question_to_end(state: &mut AppState) {
+        press_key(state, Key::Home);
+        for _ in 0..20 {
+            press_key(state, Key::PageDown);
+        }
+    }
+
+    fn assert_shorter_question_needs_reading(f: &mut Fixture, old_rows: usize) {
+        let layout = f
+            .state
+            .permission_layout(f.state.size)
+            .expect("permission layout");
+        assert!(layout.rows.len() < old_rows && layout.rows.len() > layout.visible_rows);
+        assert!(!layout.too_small);
+        assert!(matches!(
+            f.state.dialog,
+            Some(Dialog::Permission {
+                seen_end: false,
+                ..
+            })
+        ));
+        assert!(press_key(&mut f.state, Key::Enter).is_empty());
+        read_question_to_end(&mut f.state);
+        assert_eq!(
+            wp3_response(press_key(&mut f.state, Key::Enter))["decision"],
+            "allow"
+        );
+    }
+
+    #[test]
+    fn shorter_other_cleared_by_digit_requires_rereading() {
+        let mut f = question_with_read_long_other();
+        let rows = f
+            .state
+            .permission_layout(f.state.size)
+            .expect("permission layout")
+            .rows
+            .len();
+        press(&mut f.state, '1');
+        assert_shorter_question_needs_reading(&mut f, rows);
+    }
+
+    #[test]
+    fn shorter_other_replaced_in_editor_requires_rereading() {
+        let mut f = question_with_read_long_other();
+        let rows = f
+            .state
+            .permission_layout(f.state.size)
+            .expect("permission layout")
+            .rows
+            .len();
+        press(&mut f.state, 'o');
+        key(&mut f.state, KeyInput::ctrl('u'));
+        type_text(&mut f.state, "lavender");
+        press_key(&mut f.state, Key::Enter);
+        arm(&mut f.state);
+        assert_shorter_question_needs_reading(&mut f, rows);
+    }
+
     #[test]
     fn plan_body_needs_seen_end_for_a() {
         let (mut f, mut request) = wp3_permission(PermissionKind::Plan);
@@ -2702,7 +2913,12 @@ mod tests {
                 },
             )),
         );
-        assert!(matches!(f.state.dialog, Some(Dialog::PermissionResolved)));
+        assert!(matches!(
+            f.state.dialog,
+            Some(Dialog::PermissionNotice(
+                PermissionNotice::ResolvedElsewhere
+            ))
+        ));
         press_key(&mut f.state, Key::Esc);
         assert!(f.state.dialog.is_none());
         assert_eq!(f.state.focus, Focus::Tree);
@@ -2889,7 +3105,12 @@ mod tests {
         assert_eq!(open_permission_id(&f.state), Some(p1.id.clone()));
         // Acknowledge the resolution before P2 can open.
         update(&mut f.state, resolved(&f.a1.id, 1, &p1));
-        assert!(matches!(f.state.dialog, Some(Dialog::PermissionResolved)));
+        assert!(matches!(
+            f.state.dialog,
+            Some(Dialog::PermissionNotice(
+                PermissionNotice::ResolvedElsewhere
+            ))
+        ));
         press_key(&mut f.state, Key::Esc);
         assert_eq!(open_permission_id(&f.state), Some(p2.id.clone()));
         assert_eq!(

@@ -27,7 +27,7 @@ use super::layout::{
 };
 use super::state::{
     AgentField, AppState, Dialog, Focus, HandoffField, HandoffForm, NewAgentForm, NewWorkspaceForm,
-    NodeId, PermissionInput, PermissionInputKind, Row, WorkspaceField,
+    NodeId, PermissionInput, PermissionInputKind, PermissionNotice, Row, WorkspaceField,
 };
 use crate::output::{
     escape_line, kind_name, missing_parent_note, provider_name, short_id, state_name,
@@ -521,11 +521,16 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
                 &layout,
             )
         }
-        Dialog::PermissionResolved => DialogBody {
+        Dialog::PermissionNotice(notice) => DialogBody {
             title: "Permission resolved",
             border: Color::Yellow,
             lines: wrapped(
-                "This request was resolved elsewhere — press Esc",
+                match notice {
+                    PermissionNotice::ResolvedElsewhere => {
+                        "This request was resolved elsewhere — press Esc"
+                    }
+                    PermissionNotice::DenialSent => "Denial sent — press Esc",
+                },
                 inner_width,
                 Style::default(),
             ),

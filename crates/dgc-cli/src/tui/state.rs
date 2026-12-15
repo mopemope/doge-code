@@ -861,6 +861,12 @@ pub struct PermissionInput {
     pub(super) editor: LineEditor,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum PermissionNotice {
+    ResolvedElsewhere,
+    DenialSent,
+}
+
 #[derive(Debug, Clone)]
 pub enum Dialog {
     Permission {
@@ -881,7 +887,7 @@ pub enum Dialog {
         /// Kept in step by [`AppState::sync_permission_view`].
         seen_end: bool,
     },
-    PermissionResolved,
+    PermissionNotice(PermissionNotice),
     Handoff(HandoffForm),
     NewAgent(NewAgentForm),
     NewWorkspace(NewWorkspaceForm),
@@ -915,6 +921,22 @@ impl Dialog {
     /// Whether the arming delay has elapsed (always true for other dialogs).
     pub fn permission_armed(&self) -> bool {
         !matches!(self, Self::Permission { ticks_until_armed, .. } if *ticks_until_armed > 0)
+    }
+
+    pub(super) fn pending_reason_denial(&self) -> Option<&PermissionId> {
+        match self {
+            Self::Permission {
+                permission,
+                sending: true,
+                input:
+                    Some(PermissionInput {
+                        kind: PermissionInputKind::Reason,
+                        ..
+                    }),
+                ..
+            } => Some(&permission.id),
+            _ => None,
+        }
     }
 }
 
