@@ -447,6 +447,47 @@ pub fn permission_line(permission: &PendingPermission) -> String {
     )
 }
 
+/// Show the structured question or plan details under the permission summary.
+pub fn permission_details(permission: &PendingPermission) -> String {
+    let mut text = permission_line(permission);
+    if let Some(questions) = &permission.questions {
+        for (index, question) in questions.iter().enumerate() {
+            let mode = if question.multi_select {
+                " (multiple choices)"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "\nQ{}/{} [{}] {}{mode}",
+                index + 1,
+                questions.len(),
+                escape_line(&question.header),
+                escape_line(&question.question),
+            ));
+            for (number, option) in question.options.iter().enumerate() {
+                text.push_str(&format!(
+                    "\n  {}. {} — {}",
+                    number + 1,
+                    escape_line(&option.label),
+                    escape_line(&option.description),
+                ));
+            }
+        }
+    }
+    if let Some(path) = &permission.plan_file_path {
+        text.push_str("\nPlan file: ");
+        text.push_str(&escape_line(path));
+    }
+    if let Some(body) = &permission.body {
+        text.push('\n');
+        text.push_str(&escape_text(body));
+    }
+    if permission.body_truncated {
+        text.push_str("\nPlan text was truncated at the 64 KiB limit.");
+    }
+    text
+}
+
 /// One event as `[seq] <description>`. Continuation lines of multi-line text
 /// are indented by four spaces, so every event starts with `[`.
 pub fn event_line(event: &AgentEvent) -> String {

@@ -391,10 +391,26 @@ is unavailable.
 ### Permissions
 
 `dgc permit ls [--agent ID]` lists pending requests
-(`PERM_ID  AGENT_ID  KIND  SUMMARY`, oldest first); `dgc permit allow ID
-[--session]` and `dgc permit deny ID` answer one. Requests stay pending until
-answered, interrupted, or the daemon stops. A summary longer than 4 KiB is cut
-and ends with `…(truncated, N bytes total)`; the provider's payload is in
+`PERM_ID  AGENT_ID  KIND  SUMMARY` (oldest first). `dgc permit show ID` shows the
+request's details, including any questions and numbered choices or the plan
+file path and text. Plan text is limited to 64 KiB. If Claude sent no plan text,
+the request still accepts approval or denial.
+
+- `dgc permit answer ID --choice 1=blue --choice 2=a --choice 2=b --other 3="green, but darker"`
+  answers a Claude question request. Use the 1-based question number and the
+  exact choice label. Each question needs an answer. Repeat `--choice` for a
+  multi-select question. `--other` can accompany choices on a multi-select
+  question or serve as the sole answer to either kind of question.
+- `dgc permit allow ID [--session]` approves an ordinary request or plan.
+  Session approval applies to ordinary requests where the provider supports
+  it. Questions require `dgc permit answer`. An unrecognized question format
+  can only be denied.
+- `dgc permit deny ID [--message TEXT]` refuses a request. Only Claude requests
+  accept an optional reason, which Claude receives as the tool error text.
+
+Requests stay pending until answered, cancelled by the provider, interrupted,
+or the daemon stops. A summary longer than 4 KiB is cut and ends with
+`…(truncated, N bytes total)`. The provider's payload is in
 `permit ls --json` (`raw`, up to 64 KiB; larger payloads are replaced by
 `{"truncated":true}`). A Codex request for extra sandbox permissions (network
 access, file system paths) is listed with kind `other` and a

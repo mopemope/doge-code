@@ -507,6 +507,157 @@ fn permit_allow_unblocks_agent() {
     assert!(logs.contains("] assistant: done"), "{logs}");
 }
 
+fn start_permission_relay(fixture: &str) -> (AgentEnv, String, Value) {
+    let env = AgentEnv::new(fixture, Some("codex_untrusted")).with_workspace(None);
+    let launched = env.run_agent("claude", &["Request permission"]);
+    assert_success(&launched);
+    let agent = created_id(&launched);
+    let request = env.wait_permission(&agent);
+    (env, agent, request)
+}
+
+#[test]
+fn permit_answer_sends_choices_and_other() {
+    let (env, agent, request) = start_permission_relay("claude_permit_question");
+    let id = request["id"].as_str().expect("question ID");
+
+    for invalid in [
+        vec!["--choice", "0=hidden-answer"],
+        vec!["--choice", "private-unparsed-answer"],
+        vec!["--choice", "999999999=hidden-answer"],
+        vec!["--other", "1=hidden-answer", "--other", "1=hidden-answer"],
+        vec![],
+    ] {
+        let rejected = env.run(&[&["permit", "answer", id][..], &invalid].concat());
+        assert!(!rejected.status.success(), "{}", stdout(&rejected));
+        assert!(!stderr(&rejected).contains("hidden-answer"));
+        assert!(!stderr(&rejected).contains("private-unparsed-answer"));
+        assert_eq!(env.wait_permission(&agent)["id"], id);
+    }
+    let answered = env.run(&[
+        "permit",
+        "answer",
+        id,
+        "--choice",
+        "1=blue",
+        "--choice",
+        "2=a",
+        "--choice",
+        "2=b",
+        "--other",
+        "3=green=dark",
+    ]);
+    assert_success(&answered);
+    env.wait_state(&agent, "idle");
+}
+
+#[test]
+fn permit_allow_on_question_points_to_answer() {
+    let (env, agent, request) = start_permission_relay("claude_permit_question");
+    let id = request["id"].as_str().expect("question ID");
+    let rejected = env.run(&["permit", "allow", id]);
+    assert!(!rejected.status.success(), "{}", stdout(&rejected));
+    assert!(
+        stderr(&rejected).contains("this request is a question; answer it with dgc permit answer")
+    );
+    assert_eq!(env.wait_permission(&agent)["id"], id);
+}
+
+#[test]
+fn permit_deny_with_message() {
+    let (env, agent, request) = start_permission_relay("claude_permit_plan");
+    let id = request["id"].as_str().expect("plan ID");
+    let denied = env.run(&[
+        "permit",
+        "deny",
+        id,
+        "--message",
+        "Keep the old file.\nAdd a test.",
+    ]);
+    assert_success(&denied);
+    let legacy = env.wait_permission(&agent);
+    assert_ne!(legacy["id"], id);
+    assert!(legacy.get("body").is_none(), "{legacy}");
+    assert_success(&env.run(&["permit", "allow", legacy["id"].as_str().expect("plan ID")]));
+    env.wait_state(&agent, "idle");
+}
+
+#[test]
+fn permit_show_prints_questions_and_plan() {
+    let (questions, _, question) = start_permission_relay("claude_permit_question");
+    let question_id = question["id"].as_str().expect("question ID");
+    let shown = questions.run(&["permit", "show", question_id]);
+    assert_success(&shown);
+    let shown = stdout(&shown);
+    assert!(
+        shown.contains(r"Q1/3 [Color] Choose a color.\nThe label is meaningful."),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("1. blue") && shown.contains(r"Cool\rcolor"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(r"2. red\x1b") && shown.contains(r"Warm\u{202e}color"),
+        "{shown}"
+    );
+    assert!(!shown.contains(['\x1b', '\r', '\u{202e}']), "{shown:?}");
+
+    let (plans, agent, plan) = start_permission_relay("claude_permit_plan");
+    let plan_id = plan["id"].as_str().expect("plan ID");
+    let shown = plans.run(&["permit", "show", plan_id]);
+    assert_success(&shown);
+    let shown = stdout(&shown);
+    assert!(
+        shown.contains(
+            "Plan file: plans/hello.md\\n\\u{202e}\nWrite hello.txt\nTest\\tresult\\x1b[2J\\u{202e}"
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains(['\x1b', '\t', '\u{202e}']), "{shown:?}");
+
+    let machine = plans.run(&["--json", "permit", "show", plan_id]);
+    assert!(!stdout(&machine).contains(['\x1b', '\u{202e}']));
+    assert_eq!(json(&machine), plan);
+
+    assert_success(&plans.run(&[
+        "permit",
+        "deny",
+        plan_id,
+        "--message",
+        "Keep the old file.\nAdd a test.",
+    ]));
+    let legacy = plans.wait_permission(&agent);
+    let legacy_id = legacy["id"].as_str().expect("legacy plan ID");
+    let shown = plans.run(&["permit", "show", legacy_id]);
+    assert_success(&shown);
+    assert!(stdout(&shown).contains("Claude sent no plan text"));
+
+    let resolved = plans.run(&["permit", "show", plan_id]);
+    assert!(!resolved.status.success());
+    assert!(stderr(&resolved).contains("permission not found"));
+}
+
+#[test]
+fn permit_ls_marks_questions_and_plans() {
+    for (fixture, kind) in [
+        ("claude_permit_question", "question"),
+        ("claude_permit_plan", "plan"),
+    ] {
+        let (env, agent, request) = start_permission_relay(fixture);
+        let listed = env.run(&["permit", "ls", "--agent", &agent]);
+        assert_success(&listed);
+        let listed = stdout(&listed);
+        assert_eq!(listed.lines().count(), 1, "{listed}");
+        assert_eq!(listed.split_whitespace().nth(2), Some(kind), "{listed}");
+        assert!(listed.starts_with(request["id"].as_str().expect("permission ID")));
+
+        let machine = env.run(&["--json", "permit", "ls", "--agent", &agent]);
+        assert!(!stdout(&machine).contains('\u{202e}'));
+        assert_eq!(json(&machine)["permissions"][0], request);
+    }
+}
+
 #[test]
 fn send_queue_then_drain() {
     let a = AgentEnv::new("claude_queue", None).with_workspace(None);

@@ -1,0 +1,10 @@
+// SYNTHETIC: three Claude questions with a single-select, multi-select, and free-text answer.
+{"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{}}}}
+{"expect":{"type":"user"}}
+{"send":{"type":"system","subtype":"init","session_id":"claude_permit_question","permissionMode":"default"}}
+{"send":{"type":"control_request","request_id":"question","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Choose a color.\nThe label is meaningful.","header":"Color","multiSelect":false,"options":[{"label":"blue","description":"Cool\rcolor"},{"label":"red\u001b","description":"Warm\u202ecolor"}]},{"question":"Pick toppings.","header":"Toppings","multiSelect":true,"options":[{"label":"a","description":"First"},{"label":"b","description":"Second"}]},{"question":"Describe your choice.","header":"Style","multiSelect":false,"options":[{"label":"bright","description":"Vivid"},{"label":"dark","description":"Muted"}]}]}}}}
+{"expect":{"type":"control_response","response":{"subtype":"success","request_id":"question","response":{"behavior":"allow","updatedInput":{"questions":[{"question":"Choose a color.\nThe label is meaningful.","header":"Color","multiSelect":false,"options":[{"label":"blue","description":"Cool\rcolor"},{"label":"red\u001b","description":"Warm\u202ecolor"}]},{"question":"Pick toppings.","header":"Toppings","multiSelect":true,"options":[{"label":"a","description":"First"},{"label":"b","description":"Second"}]},{"question":"Describe your choice.","header":"Style","multiSelect":false,"options":[{"label":"bright","description":"Vivid"},{"label":"dark","description":"Muted"}]}],"answers":{"Choose a color.\nThe label is meaningful.":"blue","Pick toppings.":["a","b"],"Describe your choice.":"green=dark"}}}}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"session_id":"claude_permit_question"}}
+{"expect_eof":true}
