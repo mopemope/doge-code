@@ -718,9 +718,10 @@ loads profiles when it opens. On the profile field, `Tab` and `Shift-Tab` cycle
 through `(none)` and the profiles by name. Choosing a profile fills provider,
 model and mode. The `[mcp]` mark on the profile indicates that it also enables
 MCP for the new agent. You can edit provider, model and mode before creating
-the agent. Choosing `(none)` resets the fields and disables MCP. Clearing model
-or mode uses the provider default, and the form warns in red whenever the
-effective mode auto-approves. The new-agent form needs a prompt, and a worktree
+the agent. Choosing `(none)` resets the fields and disables MCP. A blank model
+uses the provider's default model. A blank mode uses dgc's default for that
+provider (`manual` for Claude). The form warns in red when the effective mode
+auto-approves. The new-agent form needs a prompt, and a worktree
 workspace needs a branch. Failures stay in the form. A created agent or
 workspace is selected only if its form is still open when the daemon answers;
 after `Esc` it is still created, but the cursor stays where you left it.
@@ -751,8 +752,9 @@ first agent's text; going back restores it. `Tab` changes the mode (the active
 one is highlighted in the input title), `PgUp`/`PgDn` scroll, `Esc` goes back to
 the tree. Pasting (bracketed paste) inserts the text into the input or the
 focused form field as one line: line breaks and tabs become spaces, so a paste
-never sends, never changes the mode and never submits a form. A paste in the
-tree, the permission dialog or the archive confirmation is ignored. The modes
+never sends, never changes the mode and never submits a form. A permission
+dialog accepts paste only in its Other or denial reason field. The tree and
+archive confirmation ignore paste. The modes
 are the `dgc send` behaviors: `queue` (default; sent when the current turn
 ends), `steer` and `interrupt`. Claude agents cannot steer, so there `steer`
 interrupts and then sends, which also discards the queue. A successful send
@@ -772,33 +774,35 @@ A pending permission of the selected agent opens a dialog automatically when
 you are in the tree and the input is empty. While you type in the input it never
 opens by itself; the input title and the status bar show
 `permission waiting — Esc then p to review` instead (`p` opens it, also from a
-non-empty input after `Esc`). The dialog shows the agent, the kind and dgc's
-one-line summary of the request, not the raw request payload. For Claude, Bash
-shows the command, file tools (Write, Edit, ...) show only the path and never
-the content to be written, and other tools show the first of `command`,
-`file_path`, `notebook_path` or `path`, else the input as compact JSON. For
-Codex it is the command, a summary of the file change, or of the requested
-permissions. The provider's payload is in `dgc permit ls --json` (`raw`, up to
-64 KiB; larger payloads are replaced by `{"truncated":true}`). Long summaries
-wrap; a `↪` in the left margin marks a wrapped continuation, not a new line.
-Rules, all there so a keystroke you typed for something else cannot approve a
-summary you did not read (reading the summary is not the same as reading
-everything the agent will do, for example the content of a file it writes):
+non-empty input after `Esc`). The dialog shows the agent, request kind and
+request details. For Claude, Bash shows the command, file tools (Write, Edit,
+...) show the path, and other tools show the first of `command`, `file_path`,
+`notebook_path` or `path`, or the input as compact JSON. For Codex it shows the
+command, a file change summary, or the requested permissions. The provider's
+payload is in `dgc permit ls --json` (`raw`, up to 64 KiB; larger payloads are
+replaced by `{"truncated":true}`). A `↪` in the left margin marks a wrapped
+continuation.
 
-- `a` (allow once), `s` (allow for the session) and `d` (deny) are ignored for
-  0.5-0.75 s after the dialog opens, after it switches to another request, and
-  after the terminal is resized ("keys enabled shortly").
-- `a` and `s` work only after the whole summary has been on screen: scroll from
-  the top with `↑` `↓` / `PgDn` until the footer stops saying `scroll to the
-  end to enable [a]/[s]`. Jumping with `End` does not count unless the rows
-  between were visible too. A window too small to show the request keeps `a`
-  and `s` off.
-- `d` is available once the keys are enabled. `Esc` always closes the dialog
-  without answering: the request stays pending and `p` reopens it.
-- A summary that dgc had to shorten (the daemon cuts summaries at 4 KiB) shows
-  `this request was shortened by dgc — the full command is not shown`. That is
-  one case where the summary is incomplete; allow only if you are content to
-  approve something you cannot see in full.
+| Request | Approval or answer | Review controls |
+|---|---|---|
+| Claude question | `Enter` submits after every question has an answer. | `1`–`9` selects a single answer or moves the cursor in a multiple-choice question. `Space` toggles that choice. `Tab` / `Shift-Tab` moves between questions. `o` opens Other. |
+| Claude plan | `a` approves this plan. | The escaped plan path, when present, appears before the body. A missing body shows `Claude sent no plan text`. A body capped at 64 KiB ends with a truncation notice. |
+| Other request | `a` allows once. `s` allows for the session where supported. | The daemon marks summaries it capped at 4 KiB. |
+
+Use `↑` `↓` or `PgUp` / `PgDn` to scroll. Approval and question submission
+require every row of the request to have been visible contiguously from the
+top. `End` alone leaves skipped rows unread, and a window too small to show the
+request keeps approval and submission off.
+
+Use `d` to refuse. For Claude, `m` opens a one-line reason field. Press `Enter`
+there to deny with that reason. In Other, `Enter` saves the typed answer so you
+can review the remaining questions and submit separately. In either editor,
+`Esc` discards the edit and returns to the request. Outside an editor, `Esc`
+closes the dialog and leaves the request pending. Press `p` to reopen it.
+
+Permission controls arm after 0.5–0.75 seconds on opening a dialog, switching
+requests, resizing the terminal, or closing an editor. The dialog displays
+"keys enabled shortly" during this delay.
 
 ### Disconnects
 

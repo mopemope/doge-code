@@ -2,16 +2,17 @@
 //! [`super::update`].
 //!
 //! The permission dialog has to be laid out identically when it is drawn and
-//! when a/s are judged: `allow` and `allow for session` are accepted only
-//! after the user has scrolled through the whole summary, so "what is
-//! visible" must be one computation ([`permission_layout`]).
+//! when an approval is judged: the user must scroll through the entire
+//! request, so visibility must be one computation ([`permission_layout`]).
 
+use dgc_protocol::model::{PendingPermission, PermissionKind};
 use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use crate::output::escape_text;
+use super::state::{PermissionInput, PermissionInputKind, QuestionDraft};
+use crate::output::{escape_line, escape_text};
 
 /// A terminal narrower than this gets a 16-column tree.
 pub const NARROW: u16 = 50;
@@ -144,14 +145,45 @@ pub const PERMISSION_HEADER_ROWS: usize = 3;
 /// Widest the permission dialog gets.
 pub const DIALOG_MAX_WIDTH: u16 = 72;
 
-/// The answers, left to right; `[a]` and `[s]` need a fully read summary.
-pub const LEGEND: [&str; 4] = ["[a]llow", "[s]ession", "[d]eny", "[Esc] close"];
 pub const SHORTENED_WARNING: &str =
     "this request was shortened by dgc \u{2014} the full command is not shown";
 pub const TOO_SMALL: &str = "window too small \u{2014} enlarge or [d]eny";
 
-pub fn scroll_indicator(first: usize, last: usize, total: usize) -> String {
-    format!("rows {first}\u{2013}{last} of {total} \u{2014} scroll to the end to enable [a]/[s]")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionKey {
+    Allow,
+    Session,
+    Answer,
+    Deny,
+    Reason,
+    Close,
+    Number,
+    Toggle,
+    Question,
+    Other,
+    SaveOther,
+    SendDenial,
+    CancelInput,
+}
+
+impl PermissionKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Allow => "[a]llow",
+            Self::Session => "[s]ession",
+            Self::Answer => "[Enter] answer",
+            Self::Deny => "[d]eny",
+            Self::Reason => "[m] reason",
+            Self::Close => "[Esc] close",
+            Self::Number => "[1-9] choose",
+            Self::Toggle => "[Space] toggle",
+            Self::Question => "[Tab] next",
+            Self::Other => "[o] other",
+            Self::SaveOther => "[Enter] set other",
+            Self::SendDenial => "[Enter] send denial",
+            Self::CancelInput => "[Esc] cancel",
+        }
+    }
 }
 
 /// One wrapped row of the summary.
@@ -240,7 +272,10 @@ pub struct PermissionLayout {
     /// Columns of summary text per row (one column goes to the `↪` gutter).
     pub text_width: usize,
     /// The legend items per row.
-    pub legend_rows: Vec<Vec<usize>>,
+    pub legend_rows: Vec<Vec<PermissionKey>>,
+    /// Wrapped row where each question begins.
+    pub question_rows: Vec<usize>,
+    scroll_action: Option<&'static str>,
     /// Rows reserved for the scroll indicator (0 when everything fits).
     pub scroll_rows: usize,
     /// The summary carries the protocol's truncation marker; rows reserved
@@ -253,12 +288,11 @@ pub fn is_shortened(summary: &str) -> bool {
     summary.ends_with("bytes total)") && summary.contains("\u{2026}(truncated, ")
 }
 
-/// Lay the legend items out in rows of at most `width` columns.
-pub fn legend_rows(width: usize) -> Vec<Vec<usize>> {
-    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+fn legend_rows(width: usize, keys: &[PermissionKey]) -> Vec<Vec<PermissionKey>> {
+    let mut rows = vec![Vec::new()];
     let mut used = 0;
-    for (index, item) in LEGEND.iter().enumerate() {
-        let w = text_width(item);
+    for &key in keys {
+        let w = text_width(key.label());
         let current_empty = rows.last().is_some_and(Vec::is_empty);
         if !current_empty && used + 2 + w > width {
             rows.push(Vec::new());
@@ -269,58 +303,207 @@ pub fn legend_rows(width: usize) -> Vec<Vec<usize>> {
         }
         used += w;
         if let Some(row) = rows.last_mut() {
-            row.push(index);
+            row.push(key);
         }
     }
     rows
 }
 
-/// The permission dialog's geometry for a `size` terminal.
-///
-/// The header and the footer (armed hint, scroll indicator, shortened
-/// warning, legend) are reserved first; the summary gets what is left. The
-/// reservation does not depend on the dialog's armed or scroll state, so the
-/// visible row count only changes with the terminal size or the summary.
-pub fn permission_layout(size: (u16, u16), summary: &str) -> PermissionLayout {
+fn permission_keys(
+    permission: &PendingPermission,
+    input: Option<&PermissionInput>,
+    can_explain: bool,
+) -> Vec<PermissionKey> {
+    use PermissionKey::*;
+    if let Some(input) = input {
+        let enter = match input.kind {
+            PermissionInputKind::Other => SaveOther,
+            PermissionInputKind::Reason => SendDenial,
+        };
+        return vec![enter, CancelInput];
+    }
+
+    let mut keys = match permission.kind {
+        PermissionKind::Plan => vec![Allow],
+        PermissionKind::Question => {
+            let mut choices = Vec::new();
+            if let Some(questions) = permission
+                .questions
+                .as_ref()
+                .filter(|items| !items.is_empty())
+            {
+                choices.extend([Answer, Number]);
+                if questions.iter().any(|question| question.multi_select) {
+                    choices.push(Toggle);
+                }
+                if questions.len() > 1 {
+                    choices.push(Question);
+                }
+                choices.push(Other);
+            }
+            choices
+        }
+        _ => vec![Allow, Session],
+    };
+    keys.push(Deny);
+    if can_explain {
+        keys.push(Reason);
+    }
+    keys.push(Close);
+    keys
+}
+
+/// Option markers occupy the same columns as their unselected forms. A key
+/// press must never rewrap the request and change what counts as read.
+fn permission_rows(
+    permission: &PendingPermission,
+    draft: &QuestionDraft,
+    width: usize,
+) -> (Vec<SummaryRow>, Vec<usize>) {
+    match permission.kind {
+        PermissionKind::Question
+            if permission.questions.as_ref().is_some_and(|q| !q.is_empty()) =>
+        {
+            let mut rows = Vec::new();
+            let mut question_rows = Vec::new();
+            let questions = permission.questions.as_deref().unwrap_or_default();
+            for (index, question) in questions.iter().enumerate() {
+                question_rows.push(rows.len());
+                let active = index == draft.current;
+                let marker = if active { '>' } else { ' ' };
+                let multi = if question.multi_select {
+                    " (multiple choices)"
+                } else {
+                    ""
+                };
+                rows.extend(summary_rows(
+                    &format!(
+                        "{marker} Q{}/{} [{}] {}{multi}",
+                        index + 1,
+                        questions.len(),
+                        escape_line(&question.header),
+                        escape_line(&question.question),
+                    ),
+                    width,
+                ));
+                let answer = draft.answers.get(index);
+                for (number, option) in question.options.iter().enumerate() {
+                    let cursor = if active && draft.option_cursor == Some(number) {
+                        '>'
+                    } else {
+                        ' '
+                    };
+                    let selected =
+                        if answer.is_some_and(|value| value.labels.contains(&option.label)) {
+                            'x'
+                        } else {
+                            ' '
+                        };
+                    rows.extend(summary_rows(
+                        &format!(
+                            "  {cursor}[{selected}] {}. {} — {}",
+                            number + 1,
+                            escape_line(&option.label),
+                            escape_line(&option.description),
+                        ),
+                        width,
+                    ));
+                }
+                let other = if answer.is_some_and(|value| value.other.is_some()) {
+                    'x'
+                } else {
+                    ' '
+                };
+                rows.extend(summary_rows(&format!("   [{other}] [o] Other"), width));
+            }
+            (rows, question_rows)
+        }
+        PermissionKind::Plan => {
+            let mut rows = Vec::new();
+            if let Some(path) = &permission.plan_file_path {
+                rows.extend(summary_rows(
+                    &format!("Plan file: {}", escape_line(path)),
+                    width,
+                ));
+            }
+            let body = permission
+                .body
+                .as_deref()
+                .unwrap_or("Claude sent no plan text");
+            rows.extend(summary_rows(body, width));
+            if permission.body_truncated {
+                rows.extend(summary_rows(
+                    "Plan text was truncated at the 64 KiB limit.",
+                    width,
+                ));
+            }
+            (rows, Vec::new())
+        }
+        _ => {
+            let summary = if permission.summary.is_empty() {
+                "(no summary)"
+            } else {
+                &permission.summary
+            };
+            (summary_rows(summary, width), Vec::new())
+        }
+    }
+}
+
+/// Reserve headers and footers first, including the editor when open. The
+/// remainder is the portion of the request both drawn and counted as seen.
+pub(super) fn permission_layout(
+    size: (u16, u16),
+    permission: &PendingPermission,
+    draft: &QuestionDraft,
+    input: Option<&PermissionInput>,
+    can_explain: bool,
+) -> PermissionLayout {
     let (_, pane, _) = panes(Rect::new(0, 0, size.0, size.1));
     let dialog_width = pane.width.min(DIALOG_MAX_WIDTH);
     let inner_width = usize::from(dialog_width.saturating_sub(2));
     let max_inner_height = usize::from(pane.height.saturating_sub(2));
-    // Every row is drawn as a one-column gutter plus its text.
     let text_cols = inner_width.saturating_sub(1);
-    let summary = if summary.is_empty() {
-        "(no summary)"
-    } else {
-        summary
-    };
-    let rows = summary_rows(summary, inner_width);
+    let (rows, question_rows) = permission_rows(permission, draft, inner_width);
 
-    let legend_rows = legend_rows(inner_width);
-    let shortened_rows = if is_shortened(summary) {
+    let keys = permission_keys(permission, input, can_explain);
+    let scroll_action = if keys.contains(&PermissionKey::Session) {
+        Some("[a]/[s]")
+    } else if keys.contains(&PermissionKey::Allow) {
+        Some("[a]")
+    } else if keys.contains(&PermissionKey::Answer) {
+        Some("[Enter]")
+    } else {
+        None
+    };
+    let legend_rows = legend_rows(inner_width, &keys);
+    let shortened_rows = if is_shortened(&permission.summary)
+        && !matches!(
+            permission.kind,
+            PermissionKind::Question | PermissionKind::Plan
+        ) {
         wrap_text(SHORTENED_WARNING, inner_width).len()
     } else {
         0
     };
-    // One row for the "keys enabled shortly" hint.
-    let footer = 1 + legend_rows.len() + shortened_rows;
+    let footer = 1 + legend_rows.len() + shortened_rows + usize::from(input.is_some());
     let available = max_inner_height.saturating_sub(PERMISSION_HEADER_ROWS + footer);
-    // Only rows that are drawn whole count as shown: a row wider than the
-    // space (a very narrow pane, or a grapheme wider than the pane) would be
-    // cut by ratatui, so the dialog then refuses to offer allow.
-    let widest_legend_item = LEGEND
+    // A row wider than the pane, even a single grapheme, cannot count as
+    // visible because ratatui would cut it.
+    let widest_key = keys
         .iter()
-        .map(|item| text_width(item))
+        .map(|key| text_width(key.label()))
         .max()
         .unwrap_or(0);
     let usable = pane.width >= 3
         && pane.height >= 3
-        && inner_width > widest_legend_item
+        && inner_width > widest_key
         && rows.iter().all(|r| text_width(&r.text) <= text_cols);
     let (visible_rows, overflows, scroll_rows) = if usable && rows.len() <= available {
         (rows.len(), false, 0)
     } else {
         let n = rows.len();
-        let scroll_rows = wrap_text(&scroll_indicator(n, n, n), inner_width).len();
+        let scroll_rows = wrap_text(&scroll_indicator(n, n, n, scroll_action), inner_width).len();
         let visible = if usable {
             available.saturating_sub(scroll_rows)
         } else {
@@ -338,12 +521,26 @@ pub fn permission_layout(size: (u16, u16), summary: &str) -> PermissionLayout {
         max_inner_height,
         text_width: text_cols,
         legend_rows,
+        question_rows,
+        scroll_action,
         scroll_rows,
         shortened_rows,
     }
 }
 
+fn scroll_indicator(first: usize, last: usize, total: usize, action: Option<&str>) -> String {
+    let range = format!("rows {first}\u{2013}{last} of {total}");
+    match action {
+        Some(key) => format!("{range} \u{2014} scroll to the end to enable {key}"),
+        None => range,
+    }
+}
+
 impl PermissionLayout {
+    pub fn scroll_indicator(&self, first: usize, last: usize) -> String {
+        scroll_indicator(first, last, self.rows.len(), self.scroll_action)
+    }
+
     /// The most the summary can be scrolled.
     pub fn max_scroll(&self) -> usize {
         self.rows.len().saturating_sub(self.visible_rows)
@@ -353,6 +550,20 @@ impl PermissionLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dgc_protocol::ids::{AgentId, PermissionId};
+
+    fn permission_layout(size: (u16, u16), summary: &str) -> PermissionLayout {
+        let mut request = PendingPermission::new(
+            PermissionId::generate(),
+            AgentId::generate(),
+            PermissionKind::Command,
+            String::new(),
+            serde_json::Value::Null,
+            String::new(),
+        );
+        request.summary = summary.to_owned();
+        super::permission_layout(size, &request, &QuestionDraft::default(), None, false)
+    }
 
     #[test]
     fn tree_width_follows_the_layout_rules() {

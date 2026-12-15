@@ -115,17 +115,26 @@ request; changing one needs an explicit decision in PROGRESS.
 
 - The dialog never opens by itself in Input focus or over another dialog; only
   in the tree with an empty input, or by `p`.
-- `a`/`s`/`d` are ignored for `PERMISSION_ARM_TICKS` after it opens, switches
-  request, or the terminal is resized.
-- `a`/`s` require `seen_end`: every summary row was on screen, read
-  contiguously from the top; `End` alone does not count. A window too small
-  for the layout keeps them off. Render and update share `permission_layout`.
-- Wrapped continuation rows carry the `↪` gutter; a literal `↪` in the summary
+- Permission controls are ignored for `PERMISSION_ARM_TICKS` after the dialog
+  opens, switches request, or the terminal is resized. Closing a permission
+  editor also restarts arming.
+- An approval requires `seen_end`: every request row was on screen,
+  contiguously from the top. `End` alone does not count. A window too small
+  for the layout keeps approval off. Render and update share `permission_layout`.
+- A question uses `Enter` to submit only after every question has an answer.
+  It never accepts `a` or `s`. A plan uses `a` for approval and never accepts
+  `s`. `d` denies an armed request.
+- The Other editor's `Enter` saves the answer locally. The reason editor is
+  available for Claude requests, and its `Enter` sends only a denial.
+  `Esc` closes the active editor without applying its changes. While an
+  editor is active, editing keys do not reach the permission controls.
+- Wrapped continuation rows carry the `↪` gutter; a literal `↪` in the request
   is escaped. Widths are measured per grapheme with ratatui's cell width.
-- Summaries and agent names are escaped before display.
-- Drafts belong to the agent they were typed for and are sent only to it.
-- Bracketed paste goes only into a text field as one line; it never reaches
-  the tree, the permission dialog or the archive confirmation.
+- Agent names, summaries, question headers, labels and descriptions, plan
+  bodies, and plan paths are escaped before display.
+- Drafts belong to their original agent or permission and are sent only to it.
+- Bracketed paste enters only the active text field as one line, including
+  Other and reason editors. It never acts as a dialog key.
 
 ## Provider adapters
 

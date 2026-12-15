@@ -4,11 +4,10 @@
 //! `ConnectionState::Disconnected` reasons, dialog errors and the archive
 //! dialog's title are escaped when they are stored in the state and are drawn
 //! as they are. Everything else the daemon supplies is escaped here: agent
-//! titles in headers (`escape_line`), the pending permission's summary
-//! (`escape_text`, newlines kept as line breaks) and editor text
-//! (`escape_line`). Ids are validated by the protocol types and kinds, states
-//! and providers are fixed names. The permission's `raw` payload is not shown:
-//! the summary is the text the user answers.
+//! titles and editor text (`escape_line`), plus the permission's summary,
+//! questions and plan (in the shared layout). Ids are validated by protocol
+//! types and kinds, states and providers are fixed names. Raw payloads are
+//! never rendered.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -22,13 +21,13 @@ use dgc_protocol::model::{AgentState, Isolation, PendingPermission, ProviderKind
 use super::ConnectionState;
 use super::input::LineEditor;
 use super::layout::{
-    AUTO_APPROVE_WARNING, DIALOG_MAX_WIDTH, HANDOFF_KEYS, LEGEND, NARROW, PermissionLayout,
-    SHORTENED_WARNING, SummaryRow, TOO_SMALL, handoff_layout, panes, permission_layout,
-    scroll_indicator, tail_cols, text_width, truncate_cols, wrap_line, wrap_text,
+    AUTO_APPROVE_WARNING, DIALOG_MAX_WIDTH, HANDOFF_KEYS, NARROW, PermissionKey, PermissionLayout,
+    SHORTENED_WARNING, SummaryRow, TOO_SMALL, handoff_layout, panes, tail_cols, text_width,
+    truncate_cols, wrap_line, wrap_text,
 };
 use super::state::{
     AgentField, AppState, Dialog, Focus, HandoffField, HandoffForm, NewAgentForm, NewWorkspaceForm,
-    NodeId, Row, WorkspaceField,
+    NodeId, PermissionInput, PermissionInputKind, Row, WorkspaceField,
 };
 use crate::output::{
     escape_line, kind_name, missing_parent_note, provider_name, short_id, state_name,
@@ -498,13 +497,14 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
     let body = match dialog {
         Dialog::Permission {
             permission,
+            draft,
+            input,
             sending,
             scroll,
             seen_end,
             ..
         } => {
-            // The same layout `update` used to judge a/s, for this terminal.
-            let layout = permission_layout((area.width, area.height), &permission.summary);
+            let layout = state.permission_layout((area.width, area.height))?;
             width = layout.dialog_width;
             max_inner_height = layout.max_inner_height;
             permission_body(
@@ -515,6 +515,8 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
                     armed: dialog.permission_armed(),
                     scroll: *scroll,
                     seen_end: *seen_end,
+                    answered: draft.complete(),
+                    input: input.as_ref(),
                 },
                 &layout,
             )
@@ -559,33 +561,22 @@ fn wrapped(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
 }
 
 /// What the dialog state says about the permission being shown.
-struct PermissionView {
+struct PermissionView<'a> {
     sending: bool,
     armed: bool,
     scroll: usize,
     seen_end: bool,
+    answered: bool,
+    input: Option<&'a PermissionInput>,
 }
 
-fn legend_lines(layout: &PermissionLayout, view: &PermissionView) -> Vec<Line<'static>> {
+fn legend_lines(layout: &PermissionLayout, view: &PermissionView<'_>) -> Vec<Line<'static>> {
     if view.sending {
         return vec![Line::styled(
             "sending answer\u{2026}",
             Style::default().fg(WARN),
         )];
     }
-    let enabled = Style::default().add_modifier(Modifier::BOLD);
-    let disabled = dim();
-    let allow = if view.armed && view.seen_end {
-        enabled
-    } else {
-        disabled
-    };
-    let styles = [
-        allow,
-        allow,
-        if view.armed { enabled } else { disabled },
-        Style::default(),
-    ];
     layout
         .legend_rows
         .iter()
@@ -595,7 +586,16 @@ fn legend_lines(layout: &PermissionLayout, view: &PermissionView) -> Vec<Line<'s
                 if i > 0 {
                     spans.push(Span::raw("  "));
                 }
-                spans.push(Span::styled(LEGEND[item], styles[item]));
+                let enabled = match item {
+                    PermissionKey::Allow | PermissionKey::Session => view.armed && view.seen_end,
+                    PermissionKey::Answer => view.armed && view.seen_end && view.answered,
+                    PermissionKey::Close | PermissionKey::CancelInput => true,
+                    _ => view.armed,
+                };
+                spans.push(Span::styled(
+                    item.label(),
+                    if enabled { bold() } else { dim() },
+                ));
             }
             Line::from(spans)
         })
@@ -605,7 +605,7 @@ fn legend_lines(layout: &PermissionLayout, view: &PermissionView) -> Vec<Line<'s
 fn permission_body(
     state: &AppState,
     permission: &PendingPermission,
-    view: &PermissionView,
+    view: &PermissionView<'_>,
     layout: &PermissionLayout,
 ) -> DialogBody {
     let width = layout.inner_width;
@@ -619,7 +619,11 @@ fn permission_body(
         // Nothing of the summary fits next to the legend: say so, keep the
         // way to refuse, and never offer allow.
         lines.extend(wrapped(
-            TOO_SMALL,
+            if view.input.is_some() {
+                "window too small — enlarge or [Esc] cancel editing"
+            } else {
+                TOO_SMALL
+            },
             width,
             Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
         ));
@@ -671,7 +675,7 @@ fn permission_body(
             )
         } else {
             (
-                scroll_indicator(scroll + 1, end, layout.rows.len()),
+                layout.scroll_indicator(scroll + 1, end),
                 Style::default().fg(WARN),
             )
         };
@@ -684,12 +688,28 @@ fn permission_body(
             Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
         ));
     }
+    let cursor = view
+        .input
+        .map(|input| {
+            let label = match input.kind {
+                PermissionInputKind::Other => "Other: ",
+                PermissionInputKind::Reason => "Reason: ",
+            };
+            let (value, col) = editor_view(&input.editor, width.saturating_sub(text_width(label)));
+            let row = lines.len();
+            lines.push(Line::from(vec![
+                Span::styled(label, bold()),
+                Span::raw(value),
+            ]));
+            (row, text_width(label) + col)
+        })
+        .filter(|_| !view.sending);
     lines.extend(legend_lines(layout, view));
     DialogBody {
         title: " Permission ",
         border: WARN,
         lines,
-        cursor: None,
+        cursor,
     }
 }
 
@@ -1725,6 +1745,87 @@ mod tests {
     fn read_to_the_end(state: &mut AppState) {
         for _ in 0..200 {
             press_key(state, Key::PageDown);
+        }
+    }
+
+    fn show_wp3_request(f: &mut Fx, request: PendingPermission) {
+        resize(&mut f.state, 120, 40);
+        f.state.permissions = vec![request.clone()];
+        f.state.open_dialog(Dialog::permission(request));
+        for _ in 0..PERMISSION_ARM_TICKS {
+            update(&mut f.state, AppEvent::Tick);
+        }
+    }
+
+    #[test]
+    fn plan_hides_s() {
+        use dgc_protocol::model::PermissionKind;
+
+        let mut f = Fx::new();
+        let mut request = permission(&f.a1.id, "Review plan");
+        request.kind = PermissionKind::Plan;
+        show_wp3_request(&mut f, request);
+        let text = screen(&draw(&f.state, 120, 40));
+        assert!(!text.contains("[s]ession"), "{text}");
+        assert!(text.contains("Claude sent no plan text"), "{text}");
+        assert!(!responds(&press(&mut f.state, 's')));
+        assert!(responds(&press(&mut f.state, 'a')));
+    }
+
+    #[test]
+    fn long_plan_shows_truncation_notice() {
+        use dgc_protocol::model::PermissionKind;
+
+        let mut f = Fx::new();
+        let mut request = permission(&f.a1.id, "Review plan");
+        request.kind = PermissionKind::Plan;
+        request.plan_file_path = Some("plans/hello\nworld\u{202e}.md".into());
+        request.body = Some(format!("{}\nlast body line\u{1b}", numbered_rows(80)));
+        request.body_truncated = true;
+        show_wp3_request(&mut f, request);
+        let start = draw(&f.state, 120, 40);
+        assert_no_control_chars(&start);
+        assert!(screen(&start).contains("plans/hello\\nworld\\u{202e}.md"));
+        assert!(!screen(&start).contains("Plan text was truncated"));
+        read_to_the_end(&mut f.state);
+        let buffer = draw(&f.state, 120, 40);
+        assert_no_control_chars(&buffer);
+        let end = screen(&buffer);
+        let body = end.find("last body line\\x1b").expect("escaped body");
+        let warning = end
+            .find("Plan text was truncated")
+            .expect("truncation notice");
+        assert!(body < warning, "{end}");
+        assert!(responds(&press(&mut f.state, 'a')));
+    }
+
+    #[test]
+    fn question_render_escapes_header_and_labels() {
+        use dgc_protocol::model::{PermissionKind, PermissionQuestion, QuestionOption};
+
+        let mut f = Fx::new();
+        let mut request = permission(&f.a1.id, "Answer the questions");
+        request.kind = PermissionKind::Question;
+        request.questions = Some(vec![PermissionQuestion {
+            header: "Color\u{1b}\u{202e}".into(),
+            question: "Which color?\nNo new row".into(),
+            options: vec![QuestionOption {
+                label: "blue\u{1b}\u{202e}".into(),
+                description: "Sky\u{1b}\u{202e}".into(),
+            }],
+            multi_select: false,
+        }]);
+        show_wp3_request(&mut f, request);
+        let buffer = draw(&f.state, 120, 40);
+        assert_no_control_chars(&buffer);
+        let text = screen(&buffer);
+        for escaped in [
+            "Color\\x1b\\u{202e}",
+            "Which color?\\nNo new row",
+            "blue\\x1b\\u{202e}",
+            "Sky\\x1b\\u{202e}",
+        ] {
+            assert!(text.contains(escaped), "missing {escaped}:\n{text}");
         }
     }
 

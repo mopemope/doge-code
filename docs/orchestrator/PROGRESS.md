@@ -36,7 +36,7 @@
     - 2026-12-14 の独立レビュー対応。Linux では後継デーモンを旧 cgroup の外へ移してから回収する。回収できない cgroup の接続制限と記録を次の起動へ引き継ぐ。稼働中の元デーモンと別ブートの記録を守り、世代ファイルを圧縮する。macOS と FreeBSD のビルド条件を修正した。
     - 2026-12-14 の再レビュー対応。現状態ルートの記録にある cgroup だけを移動・回収・接続分類の対象にした。Linux のプロセスグループ停止を修正し、凍結中の個別停止を実機で確認した。TUI のテストに明示的な起動ポリシーを渡す。
     - 2026-12-14 の最終確認で重要な指摘なし。WP2 は [PR #201](https://github.com/mopemope/doge-code/pull/201) で 2026-12-13 に develop へマージされた（`d5fc4ff`、macOS を含む CI 7 ジョブ成功）。
-  - WP3（`AskUserQuestion` と `ExitPlanMode` の中継）は Task 1〜4 完了。[WP3 の計画](../superpowers/plans/2026-12-15-wp3-question-plan-relay.md)。Claude の起動と再開に、指定モードがなければ `--permission-mode manual` を渡す。ソケットプロトコル 7 で Claude の質問・計画と回答・理由付き拒否を中継する。CLI では `permit show` で内容を確認し、`permit answer` で質問に回答し、`permit deny --message` で理由を付けて拒否できる。次は TUI を実装する。
+  - WP3（`AskUserQuestion` と `ExitPlanMode` の中継）は Task 1〜5 完了。[WP3 の計画](../superpowers/plans/2026-12-15-wp3-question-plan-relay.md)。Claude の起動と再開に、指定モードがなければ `--permission-mode manual` を渡す。ソケットプロトコル 7 で Claude の質問・計画と回答・理由付き拒否を中継する。CLI では `permit show` で内容を確認し、`permit answer` で質問に回答し、`permit deny --message` で理由を付けて拒否できる。TUI では権限ダイアログで質問への回答、計画の閲覧・承認、理由付き拒否ができる。次は Task 6 の文書更新と統括者による実機確認。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -171,7 +171,7 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
-- 2026-12-15（WP3、ユーザーの選択）: Claude の `AskUserQuestion` には TUI の権限ダイアログで回答する。数字キーで選び、複数選択は数字キーで選択肢に移って Space で切り替える。`o` で「その他」の 1 行入力を開く。Enter で送信し、送信できるのは全問に回答済みで、arming が済み、質問を最後まで読んだ（`seen_end`）ときだけ。質問では `a`/`s` を使わず、`d` は拒否。入力欄を閉じると arming をやり直す。これは「TUI permission safety」の変更で、AGENTS.md の同節を WP3 で更新する。
+- 2026-12-15（WP3、ユーザーの選択）: Claude の `AskUserQuestion` には TUI の権限ダイアログで回答する。数字キーで選び、複数選択は数字キーで選択肢に移って Space で切り替える。`o` で「その他」の 1 行入力を開く。Enter で送信し、送信できるのは全問に回答済みで、arming が済み、質問を最後まで読んだ（`seen_end`）ときだけ。質問では `a`/`s` を使わず、`d` は拒否。入力欄を閉じると arming をやり直す。理由の入力欄からは Enter で拒否だけを送る。どちらの欄も貼り付けは 1 行にし、Esc は編集中の変更を破棄する。AGENTS.md の「TUI permission safety」に反映した。
 - 2026-12-15（WP1 の持ち越し、ユーザーの選択）: `--mode` もプロファイルのモードもない Claude の起動と再開では、`--permission-mode manual` を渡す。リポジトリやユーザー設定の `defaultMode` は dgc 経由では適用しない。allow ルールは従来どおり Claude が適用する。
 - 2026-12-14（WP2、再レビューの R1）: 状態ルートの現在・繰越記録にある cgroup だけを、移動・回収・接続分類の対象にする。移動先は最も外側にある記録済み cgroup の直接の親。未記録の世代 cgroup は越えず、デーモンと新しい世代 cgroup をその配下に置く。名前は `dgc-` と小文字16進32桁が一致するときだけ世代 cgroup として扱う。
 - 2026-12-14（WP2、再レビューの R5・N9）: macOS のブート照合は `kern.bootsessionuuid` を使い、取得できない場合や旧時刻形式では PID と開始時刻で照合する。macOS 実機では未検証。Linux で凍結された混在グループは確認済み同一 UID の PID に凍結中の SIGKILL を送ってから解除する。凍結確認に失敗した混在グループは引き継ぐ。

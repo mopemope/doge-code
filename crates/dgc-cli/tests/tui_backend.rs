@@ -888,6 +888,60 @@ async fn backend_waits_a_second_before_reconnecting_after_a_lost_snapshot() {
 }
 
 #[tokio::test]
+async fn cancelled_question_closes_dialog() {
+    use dgc_protocol::model::{PendingPermission, PermissionKind};
+    use dgc_protocol::rpc::NOT_FOUND;
+    use tui::state::{Dialog, Focus};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = DaemonPaths::under(dir.path());
+    // A cancellation notification may follow the error for a reply already
+    // in flight. The typed RPC error is the only evidence delivered here.
+    let server = fake_daemon(&paths, |method| match method {
+        PERMISSION_RESPOND => Some(Err(RpcError::new(NOT_FOUND, "permission not found"))),
+        _ => Some(Ok(json!({}))),
+    });
+    let (fx, mut rx) = Backend::start_with_policy(paths, no_exe(), AutostartPolicy::Allowed);
+    assert_eq!(
+        next_event(&mut rx).await,
+        AppEvent::Connection(ConnectionState::Connected)
+    );
+    let permission_id = PermissionId::generate();
+    let permission = PendingPermission::new(
+        permission_id.clone(),
+        AgentId::generate(),
+        PermissionKind::Question,
+        "Question already sent to the TUI".into(),
+        Value::Null,
+        String::new(),
+    );
+    let mut state = AppState::default();
+    state.permissions.push(permission.clone());
+    state.dialog = Some(Dialog::permission(permission));
+    state.focus = Focus::Dialog;
+    fx.send(Effect::Call {
+        request: RequestTag::Respond {
+            permission_id: permission_id.clone(),
+        },
+        method: PERMISSION_RESPOND,
+        params: json!({
+            "id": permission_id, "decision": "allow", "answers": [{"labels": ["blue"]}]
+        }),
+    })
+    .expect("backend alive");
+    tui::update::update(&mut state, next_event(&mut rx).await);
+    assert!(
+        state.dialog.is_none(),
+        "the withdrawn question still has a dialog"
+    );
+    assert!(
+        state.permissions.is_empty(),
+        "the withdrawn question is still pending"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn backend_gives_up_on_a_daemon_that_does_not_answer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = DaemonPaths::under(dir.path());
