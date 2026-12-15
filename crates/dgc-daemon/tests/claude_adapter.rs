@@ -18,7 +18,8 @@ use dgc_daemon::provider::claude::{
     CONTROL_WAIT_BACKLOG_LIMIT, ClaudeAdapter, EVENT_BACKLOG_LIMIT, EVENT_CHANNEL_CAPACITY,
 };
 use dgc_daemon::provider::{
-    AgentSpec, BoxFut, McpLaunch, ProviderAdapter, ProviderError, ProviderEvent, ProviderSession,
+    AgentSpec, BoxFut, McpLaunch, PermissionResponse, ProviderAdapter, ProviderError,
+    ProviderEvent, ProviderSession,
 };
 use dgc_daemon::store::Store;
 use dgc_protocol::event::{AgentEvent, EventKind};
@@ -27,8 +28,8 @@ use dgc_protocol::methods::{
     AgentCreateParams, AgentEventsParams, AgentSendParams, PermissionRespondParams,
 };
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, Resolution, SendBehavior,
-    SendOutcome, Workspace, WorkspaceState,
+    Agent, AgentState, Decision, Isolation, PermissionKind, ProviderKind, QuestionAnswer,
+    Resolution, SendBehavior, SendOutcome, Workspace, WorkspaceState,
 };
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -91,7 +92,12 @@ const ORIGINAL_ARGS: &[&str] = &[
 ];
 const PLAN_MODE_ARGS: &[&str] = &["--settings", r#"{"useAutoModeDuringPlan":false}"#];
 
-async fn launch_args(dir: &TempDir, mode: Option<&str>, mcp: Option<McpLaunch>) -> Vec<String> {
+async fn launch_args(
+    dir: &TempDir,
+    mode: Option<&str>,
+    resume: Option<&str>,
+    mcp: Option<McpLaunch>,
+) -> Vec<String> {
     let capture = dir.path().join("claude.argv");
     let (program, prefix) = capture_args(&capture, &scenario("simple_turn"));
     let adapter = ClaudeAdapter::with_program(program, prefix);
@@ -100,7 +106,7 @@ async fn launch_args(dir: &TempDir, mode: Option<&str>, mcp: Option<McpLaunch>) 
         AgentSpec {
             mcp,
             mode: mode.map(str::to_owned),
-            ..spec(dir, Some("haiku"), None)
+            ..spec(dir, Some("haiku"), resume)
         },
     )
     .await;
@@ -108,16 +114,45 @@ async fn launch_args(dir: &TempDir, mode: Option<&str>, mcp: Option<McpLaunch>) 
     read_args(&capture)
 }
 
+fn permission_mode_arg(argv: &[String]) -> Option<&str> {
+    argv.windows(2)
+        .find(|args| args[0] == "--permission-mode")
+        .map(|args| args[1].as_str())
+}
+
+#[tokio::test]
+async fn claude_launch_without_mode_passes_manual() {
+    let dir = tempdir().expect("tempdir");
+    let fresh = launch_args(&dir, None, None, None).await;
+    let resumed = launch_args(&dir, None, Some(RESUME_SESSION), None).await;
+    assert!(fresh.iter().all(|arg| arg != "--resume"));
+    assert!(
+        resumed
+            .windows(2)
+            .any(|args| args == ["--resume", RESUME_SESSION])
+    );
+    assert_eq!(
+        [permission_mode_arg(&fresh), permission_mode_arg(&resumed)],
+        [Some("manual"); 2]
+    );
+}
+
+#[tokio::test]
+async fn claude_launch_keeps_explicit_mode() {
+    let dir = tempdir().expect("tempdir");
+    for mode in ["acceptEdits", "plan"] {
+        for resume in [None, Some(RESUME_SESSION)] {
+            let argv = launch_args(&dir, Some(mode), resume, None).await;
+            assert_eq!(permission_mode_arg(&argv), Some(mode), "{argv:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn claude_launch_disables_auto_mode_during_plan() {
     let dir = tempdir().expect("tempdir");
     for mode in [None, Some("plan")] {
-        let argv = launch_args(&dir, mode, None).await;
-        let permission_mode = argv
-            .windows(2)
-            .find(|args| args[0] == "--permission-mode")
-            .map(|args| args[1].as_str());
-        assert_eq!(permission_mode, mode, "{argv:?}");
+        let argv = launch_args(&dir, mode, None, None).await;
         assert_eq!(&argv[argv.len() - PLAN_MODE_ARGS.len()..], PLAN_MODE_ARGS);
     }
 }
@@ -134,6 +169,7 @@ async fn claude_launch_args_include_mcp_config_only_when_enabled() {
     let argv = launch_args(
         &dir,
         Some("manual"),
+        None,
         Some(McpLaunch {
             command: command.clone(),
             args: args.clone(),
@@ -162,7 +198,7 @@ async fn claude_launch_args_include_mcp_config_only_when_enabled() {
 async fn agents_without_mcp_get_base_args_and_plan_settings() {
     let dir = tempdir().expect("tempdir");
     assert_eq!(
-        launch_args(&dir, Some("manual"), None).await,
+        launch_args(&dir, Some("manual"), None, None).await,
         [ORIGINAL_ARGS, PLAN_MODE_ARGS].concat()
     );
 }
@@ -215,6 +251,123 @@ async fn until_permission(session: &mut Box<dyn ProviderSession>) -> Vec<Provide
             return events;
         }
     }
+}
+
+#[tokio::test]
+async fn recorded_2_1_347_plans_relay_the_body_of_each_request() {
+    let dir = tempdir().expect("tempdir");
+    let adapter = fake_adapter("recorded_2_1_347_plan_written_deny_message");
+    let mut session = start(
+        &adapter,
+        AgentSpec {
+            mode: Some("plan".into()),
+            ..spec(&dir, Some("haiku"), None)
+        },
+    )
+    .await;
+    session
+        .send_user("Prepare the plan")
+        .await
+        .expect("send user");
+
+    let recorded = include_str!("fixtures/claude/plan_written_deny_message.jsonl");
+    let (mut plans, mut reasons) = (Vec::new(), Vec::new());
+    for line in recorded.lines() {
+        let row: Value = serde_json::from_str(line).expect("recorded line");
+        let msg = &row["msg"];
+        if msg["type"] == "control_request" && msg["request"]["tool_name"] == "ExitPlanMode" {
+            plans.push(
+                msg["request"]["input"]["plan"]
+                    .as_str()
+                    .expect("recorded plan")
+                    .to_owned(),
+            );
+        }
+        if msg["type"] == "control_response" && msg["response"]["response"]["behavior"] == "deny" {
+            reasons.push(
+                msg["response"]["response"]["message"]
+                    .as_str()
+                    .expect("recorded reason")
+                    .to_owned(),
+            );
+        }
+    }
+    assert_eq!(plans.len(), 2);
+    assert_eq!(reasons.len(), plans.len());
+    assert_ne!(plans[0], plans[1], "the second plan includes the edit");
+    for (plan, reason) in plans.into_iter().zip(reasons) {
+        let events = until_permission(&mut session).await;
+        let Some(ProviderEvent::PermissionRequested {
+            provider_request_id,
+            kind: PermissionKind::Plan,
+            details,
+            ..
+        }) = events.last()
+        else {
+            panic!("expected a plan proposal");
+        };
+        assert_eq!(details.body.as_deref(), Some(plan.as_str()));
+        session
+            .respond_permission(
+                provider_request_id,
+                PermissionResponse {
+                    decision: Decision::Deny,
+                    answers: None,
+                    message: Some(reason),
+                },
+            )
+            .await
+            .expect("deny recorded proposal");
+    }
+    turn_events(&mut session).await;
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn recorded_2_1_347_multi_select_sends_an_array() {
+    let dir = tempdir().expect("tempdir");
+    let adapter = fake_adapter("recorded_2_1_347_ask_user_question_multi_array");
+    let mut session = start(&adapter, spec(&dir, Some("haiku"), None)).await;
+    session
+        .send_user("Ask the questions")
+        .await
+        .expect("send user");
+    let events = until_permission(&mut session).await;
+    let Some(ProviderEvent::PermissionRequested {
+        provider_request_id,
+        kind: PermissionKind::Question,
+        details,
+        ..
+    }) = events.last()
+    else {
+        panic!("expected a question request");
+    };
+    let questions = details.questions.as_deref().expect("recorded questions");
+    assert_eq!(questions.len(), 2);
+    assert!(questions[1].multi_select);
+    session
+        .respond_permission(
+            provider_request_id,
+            PermissionResponse {
+                decision: Decision::Allow,
+                answers: Some(vec![
+                    QuestionAnswer {
+                        labels: vec!["blue".into()],
+                        other: None,
+                    },
+                    QuestionAnswer {
+                        labels: vec!["mushrooms".into(), "olives".into()],
+                        other: None,
+                    },
+                ]),
+                message: None,
+            },
+        )
+        .await
+        .expect("answer recorded question");
+    // The fake expects the exact recorded array and only then completes the turn.
+    turn_events(&mut session).await;
+    session.shutdown().await.expect("shutdown");
 }
 
 fn session_started(id: &str) -> ProviderEvent {
@@ -460,18 +613,19 @@ async fn claude_permission_allow() {
         kind,
         summary,
         raw,
+        ..
     } = &events[2]
     else {
         panic!("expected PermissionRequested, got {:?}", events[2]);
     };
-    assert_eq!(provider_request_id, "fea6759a-ad91-49ba-b9b6-b55ac5acaf7c");
+    assert!(session.permission_is_pending(provider_request_id));
     assert_eq!(*kind, PermissionKind::Command);
     assert!(summary.contains("touch hello.txt"), "{summary}");
     assert_eq!(raw["tool_name"], "Bash");
 
     // The scenario expects `allow` with the original input as updatedInput.
     session
-        .respond_permission(provider_request_id, Decision::Allow)
+        .respond_permission(provider_request_id, Decision::Allow.into())
         .await
         .expect("respond");
     let events = turn_events(&mut session).await;
@@ -515,7 +669,7 @@ async fn claude_permission_deny() {
     };
     assert_eq!(*kind, PermissionKind::Command);
     session
-        .respond_permission(provider_request_id, Decision::Deny)
+        .respond_permission(provider_request_id, Decision::Deny.into())
         .await
         .expect("respond");
     let events = turn_events(&mut session).await;
@@ -527,10 +681,10 @@ async fn claude_permission_deny() {
     );
     assert_eq!(events[1], text("denied"));
     assert!(matches!(events[2], ProviderEvent::TurnCompleted { .. }));
-    // An unknown request id is a protocol error, and nothing is written.
+    // An unknown request id is rejected without writing to the CLI.
     assert!(
         session
-            .respond_permission("no-such-request", Decision::Allow)
+            .respond_permission("no-such-request", Decision::Allow.into())
             .await
             .is_err()
     );
@@ -654,24 +808,24 @@ async fn claude_interrupt_denies_pending_permission() {
         .expect("send_user");
     let events = until_permission(&mut session).await;
     assert_no_rate_limited(&events);
-    assert!(
-        matches!(
-            events.last(),
-            Some(ProviderEvent::PermissionRequested { .. })
-        ),
-        "{events:?}"
-    );
+    let Some(ProviderEvent::PermissionRequested {
+        provider_request_id,
+        ..
+    }) = events.last()
+    else {
+        panic!("expected pending permission: {events:?}");
+    };
     timeout(EVENT_WAIT, session.interrupt())
         .await
         .expect("interrupt did not finish")
         .expect("interrupt");
     // The request was cancelled: answering it now is an error.
-    assert!(
+    assert!(matches!(
         session
-            .respond_permission("fea6759a-ad91-49ba-b9b6-b55ac5acaf7c", Decision::Allow)
-            .await
-            .is_err()
-    );
+            .respond_permission(provider_request_id, Decision::Allow.into())
+            .await,
+        Err(ProviderError::PermissionNotFound)
+    ));
     session
         .send_user("Reply with exactly the word: ok")
         .await
@@ -1396,12 +1550,15 @@ impl ProviderAdapter for PermissionDuringInterruptAdapter {
     ) -> BoxFut<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
         Box::pin(async move {
             let session = self.0.start(spec).await?;
-            Ok(Box::new(PermissionDuringInterruptSession(session)) as Box<dyn ProviderSession>)
+            Ok(Box::new(PermissionDuringInterruptSession(
+                session,
+                std::sync::OnceLock::new(),
+            )) as Box<dyn ProviderSession>)
         })
     }
 }
 
-struct PermissionDuringInterruptSession(Box<dyn ProviderSession>);
+struct PermissionDuringInterruptSession(Box<dyn ProviderSession>, std::sync::OnceLock<String>);
 
 impl ProviderSession for PermissionDuringInterruptSession {
     fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
@@ -1417,7 +1574,12 @@ impl ProviderSession for PermissionDuringInterruptSession {
             // The actor is already inside interrupt. The deny releases the
             // second request, which must be queued before Claude's interrupt
             // drains the pending permission map.
-            self.0.respond_permission("visible", Decision::Deny).await?;
+            self.0
+                .respond_permission(
+                    self.1.get().expect("visible request"),
+                    Decision::Deny.into(),
+                )
+                .await?;
             wait_for_event_buffer(self.0.as_mut(), 1).await;
             self.0.interrupt().await
         })
@@ -1428,15 +1590,16 @@ impl ProviderSession for PermissionDuringInterruptSession {
     }
 
     fn permission_is_pending(&self, request_id: &str) -> bool {
+        let _ = self.1.get_or_init(|| request_id.to_owned());
         self.0.permission_is_pending(request_id)
     }
 
     fn respond_permission<'a>(
         &'a mut self,
         request_id: &'a str,
-        decision: Decision,
+        response: PermissionResponse,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
-        self.0.respond_permission(request_id, decision)
+        self.0.respond_permission(request_id, response)
     }
 
     fn events(&mut self) -> &mut mpsc::Receiver<ProviderEvent> {
@@ -2017,6 +2180,8 @@ async fn claude_records_permission_mode_change() {
         .respond_permission(PermissionRespondParams {
             id: permission.id.clone(),
             decision: Decision::Deny,
+            answers: None,
+            message: None,
         })
         .await
         .expect("deny Bash");

@@ -1,0 +1,12 @@
+// SYNTHETIC: plan review, denial with a reason, and approval of a request without plan text.
+{"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{}}}}
+{"expect":{"type":"user"}}
+{"send":{"type":"system","subtype":"init","session_id":"claude_permit_plan","permissionMode":"default"}}
+{"send":{"type":"control_request","request_id":"plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"planFilePath":"plans/hello.md\n\u202e","plan":"Write hello.txt\nTest\tresult\u001b[2J\u202e"}}}}
+{"expect":{"type":"control_response","response":{"subtype":"success","request_id":"plan","response":{"behavior":"deny","message":"Keep the old file.\nAdd a test."}}}}
+{"send":{"type":"control_request","request_id":"legacy_plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{}}}}
+{"expect":{"type":"control_response","response":{"subtype":"success","request_id":"legacy_plan","response":{"behavior":"allow","updatedInput":{}}}}}
+{"send":{"type":"result","subtype":"success","is_error":false,"session_id":"claude_permit_plan"}}
+{"expect_eof":true}

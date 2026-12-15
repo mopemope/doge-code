@@ -38,7 +38,7 @@ use dgc_protocol::methods::{
     WorkspaceListParams,
 };
 use dgc_protocol::model::{PendingPermission, Project, Workspace};
-use dgc_protocol::rpc::{INVALID_STATE, Notification};
+use dgc_protocol::rpc::{INVALID_STATE, NOT_FOUND, Notification};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -423,6 +423,12 @@ impl Backend {
                                 generation: *generation,
                             }
                         }
+                        (
+                            RequestTag::Respond { permission_id },
+                            CallError::Client(ClientError::Rpc(error)),
+                        ) if error.code == NOT_FOUND => AppEvent::PermissionUnavailable {
+                            id: permission_id.clone(),
+                        },
                         _ => AppEvent::RpcDone {
                             request,
                             result: Err(err.to_string()),

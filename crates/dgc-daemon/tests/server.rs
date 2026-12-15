@@ -616,6 +616,11 @@ async fn start_agents_with_profiles(scenario: &str, profiles: &str) -> (Running,
         .join("project");
     std::fs::create_dir(&project_dir).expect("mkdir project");
     let daemon = start_with(dir, config).await;
+    let (client, ws) = connect_with_workspace(&daemon, &project_dir).await;
+    (daemon, client, ws)
+}
+
+async fn connect_with_workspace(daemon: &Running, project_dir: &Path) -> (Client, String) {
     let mut client = Client::connect(&daemon.paths.socket).await;
     client.hello().await;
     let project = client
@@ -628,7 +633,7 @@ async fn start_agents_with_profiles(scenario: &str, profiles: &str) -> (Running,
         )
         .await;
     let ws = workspace["id"].as_str().expect("workspace id").to_owned();
-    (daemon, client, ws)
+    (client, ws)
 }
 
 #[tokio::test]
@@ -1137,12 +1142,18 @@ async fn wait_for_socket_reports_a_failed_daemon_start() {
 #[tokio::test]
 async fn old_protocol_hello_is_refused() {
     let daemon = start().await;
-    let mut client = Client::connect(&daemon.paths.socket).await;
-    let response = client
-        .request(1, "hello", json!({"protocol_version": 3, "client": "test"}))
-        .await;
-    assert_eq!(error_code(&response), i64::from(rpc::VERSION_MISMATCH));
-    client.assert_closed_silently().await;
+    for version in [3, 6] {
+        let mut client = Client::connect(&daemon.paths.socket).await;
+        let response = client
+            .request(
+                1,
+                "hello",
+                json!({"protocol_version": version, "client": "test"}),
+            )
+            .await;
+        assert_eq!(error_code(&response), i64::from(rpc::VERSION_MISMATCH));
+        client.assert_closed_silently().await;
+    }
     daemon.stop().await.expect("clean stop");
 }
 
@@ -1948,3 +1959,6 @@ async fn startup_restores_purge_trash_for_unarchived_record() {
 async fn startup_restores_purge_trash_for_parent_of_live_descendant() {
     check_startup_restores_purge_trash("archived", true).await;
 }
+
+#[path = "support/question_relay.rs"]
+mod question_relay;

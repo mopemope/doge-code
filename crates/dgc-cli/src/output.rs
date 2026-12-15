@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use dgc_daemon::schedule::localtime::format_local;
 use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::AgentId;
+use dgc_protocol::is_bidi_control;
 use dgc_protocol::methods::{
     ContainmentMode, DaemonStatus, ProviderStatus, ScheduleListEntry, ScriptState, ScriptStatus,
     WorkspaceArchiveResult,
@@ -102,15 +103,6 @@ pub fn script_line(script: &ScriptStatus) -> String {
     }
 }
 
-/// Unicode bidirectional formatting characters (embeddings, overrides,
-/// isolates and marks) that can visually reorder a line.
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 /// One compact JSON line.
 pub fn daemon_status_json(status: &DaemonStatus) -> serde_json::Result<String> {
     serde_json::to_string(status)
@@ -200,6 +192,8 @@ pub fn kind_name(kind: PermissionKind) -> &'static str {
         PermissionKind::FileChange => "file_change",
         PermissionKind::Tool => "tool",
         PermissionKind::Other => "other",
+        PermissionKind::Question => "question",
+        PermissionKind::Plan => "plan",
     }
 }
 
@@ -451,6 +445,51 @@ pub fn permission_line(permission: &PendingPermission) -> String {
         kind_name(permission.kind),
         escape_line(&permission.summary)
     )
+}
+
+/// Show the structured question or plan details under the permission summary.
+pub fn permission_details(permission: &PendingPermission) -> String {
+    let mut text = permission_line(permission);
+    if let Some(questions) = &permission.questions {
+        for (index, question) in questions.iter().enumerate() {
+            let mode = if question.multi_select {
+                " (multiple choices)"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "\nQ{}/{} [{}] {}{mode}",
+                index + 1,
+                questions.len(),
+                escape_line(&question.header),
+                escape_line(&question.question),
+            ));
+            for (number, option) in question.options.iter().enumerate() {
+                let label = escape_line(&option.label).replace('\'', r"'\''");
+                text.push_str(&format!(
+                    "\n  {}. '{label}' — {}",
+                    number + 1,
+                    escape_line(&option.description),
+                ));
+            }
+        }
+        text.push_str(&format!(
+            "\nanswer with: dgc permit answer {} --choice N='LABEL' [--other N='TEXT']",
+            permission.id
+        ));
+    }
+    if let Some(path) = &permission.plan_file_path {
+        text.push_str("\nPlan file: ");
+        text.push_str(&escape_line(path));
+    }
+    if let Some(body) = &permission.body {
+        text.push('\n');
+        text.push_str(&escape_text(body));
+    }
+    if permission.body_truncated {
+        text.push_str("\nPlan text was truncated at the 64 KiB limit.");
+    }
+    text
 }
 
 /// One event as `[seq] <description>`. Continuation lines of multi-line text

@@ -110,6 +110,10 @@ pub enum AppEvent {
         request: RequestTag,
         result: Result<serde_json::Value, String>,
     },
+    /// A response raced with withdrawal of this permission.
+    PermissionUnavailable {
+        id: PermissionId,
+    },
     /// The daemon refused to launch with a stale handoff preview.
     HandoffChanged {
         generation: u64,

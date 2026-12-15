@@ -10,6 +10,7 @@
   / [不足機能の実装計画（2026-12-12）](../superpowers/plans/2026-12-12-orchestrator-gap-roadmap.md)
   / [WP5](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)
   / [WP2](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)
+  / [WP3](../superpowers/plans/2026-12-15-wp3-question-plan-relay.md)
   （M2 以降の計画は、前のマイルストーン完了時に作成する）
 
 ## 運用ルール
@@ -26,7 +27,7 @@
   - P0 として 2 件を見つけた。Claude の `plan` モードでは、auto mode の分類器が計画中のコマンドを承認し、権限中継を通らない（公式ドキュメントとコードで確認）。異常終了後に生き残った監督下のプロセスは、新しいデーモンを自動起動でき、その接続はユーザー扱いになる（実測）。
   - ユーザーは推奨順（WP1 → WP5 → WP2）と WP1 の方式 A を選んだ（決定事項 2026-12-12）。
   - WP1 は Task 1〜4 と独立レビューへの対応まで完了。すべての Claude 起動で plan 中の分類器承認を無効にする。明示した plan と `EnterPlanMode` 経由の plan を dgc 経由の実機で確認し、検証済みの Claude バージョンを 2.1.346 に更新した。権限モードの履歴は、設定で決まった初回モード、再開時のモード、未知のモードも表示する。計画書と WP1 は [PR #199](https://github.com/mopemope/doge-code/pull/199) で 2026-12-12 に develop へマージされた（`377be1a`、CI 7 ジョブ成功）。
-  - WP1 の残る決定は、`--mode` 省略時に dgc が明示的な `--permission-mode` を渡すか。現行の起動ではリポジトリの `permissions.defaultMode: acceptEdits` が適用されうる。dgc は観測したモードを警告する。
+  - WP1 の残る決定（`--mode` 省略時に明示的な `--permission-mode` を渡すか）は、2026-12-15 にユーザーが「manual を渡す」を選び、WP3 の Task 2 で実装した。
   - WP5（タイトル長の上限、記録の削除、一覧のページング）は Task 1〜4 完了。タイトル・ラベル上限、一覧ページング、ユーザー専用の明示 purge、保持期間を実装した。プロトコル 6 の適用にはデーモンの再起動が必要。[WP5 の計画](../superpowers/plans/2026-12-12-wp5-agent-purge-list-paging.md)。保持期間による自動削除は既定で無効（計画で決定）。独立レビュー対応を完了した。purge を対象ごとの排他と応答予算に変更し、成功したスケジュール実行の任意アーカイブ、一覧の遅延読み込み、起動時のバックグラウンド処理、購読終了を実装した。
     - 2026-12-13 の再レビュー対応を完了。中断したスケジュール実行は調査用に残す。purge の退避と記録削除の順序をディレクトリ同期で永続化し、起動時の復元をテストした。`dgc purge --dry-run` の人間向け出力を `would purge ID` と `N would be purged, M skipped (dry run)` に変え、削除したと読めないようにした。
     - WP5 の macOS CI で 28,000 件の purge が応答待ちの 10 秒を超えた。ディレクトリ同期を最大 256 件にまとめ、負荷テストの 2 つの purge 呼び出しには 120 秒の待ち時間を設定した。
@@ -34,6 +35,8 @@
   - WP2（異常終了後の生存プロセスの収容）に着手した。[WP2 の計画](../superpowers/plans/2026-12-13-wp2-survivor-containment.md)。ユーザーは収容方式に「cgroup＋記録で段階的」を選んだ（決定事項 2026-12-13）。Task 1 完了。監督下の子への目印と自動起動時の環境整理を実装した。Task 2 完了。ソケットの bind 前に世代記録を照合して前世代を止め、確認済みの生存プロバイダがいれば resume を拒否する。Task 3 完了。Linux の委譲済み cgroup で子の移動、前世代の停止、残存 cgroup の接続制限を確認した。Task 4 完了。README・開発ガイドを更新し、実地確認でループの自動起動を防ぎ、後継デーモンの受付前に停止することを確認した。
     - 2026-12-14 の独立レビュー対応。Linux では後継デーモンを旧 cgroup の外へ移してから回収する。回収できない cgroup の接続制限と記録を次の起動へ引き継ぐ。稼働中の元デーモンと別ブートの記録を守り、世代ファイルを圧縮する。macOS と FreeBSD のビルド条件を修正した。
     - 2026-12-14 の再レビュー対応。現状態ルートの記録にある cgroup だけを移動・回収・接続分類の対象にした。Linux のプロセスグループ停止を修正し、凍結中の個別停止を実機で確認した。TUI のテストに明示的な起動ポリシーを渡す。
+    - 2026-12-14 の最終確認で重要な指摘なし。WP2 は [PR #201](https://github.com/mopemope/doge-code/pull/201) で 2026-12-13 に develop へマージされた（`d5fc4ff`、macOS を含む CI 7 ジョブ成功）。
+  - WP3（`AskUserQuestion` と `ExitPlanMode` の中継）は Task 1〜5 完了。[WP3 の計画](../superpowers/plans/2026-12-15-wp3-question-plan-relay.md)。Claude の起動と再開に、指定モードがなければ `--permission-mode manual` を渡す。ソケットプロトコル 7 で Claude の質問・計画と回答・理由付き拒否を中継する。CLI では `permit show` で内容を確認し、`permit answer` で質問に回答し、`permit deny --message` で理由を付けて拒否できる。TUI では権限ダイアログで質問への回答、計画の閲覧・承認、理由付き拒否ができる。Task 6 の文書と統括者の実機確認は完了。独立レビューの指摘を修正し、他所で解消された要求の通知、権限ペイロードの重複除去、回答案内と拒否理由の扱い、実測 wire の再生テストを追加した。再レビューでは理由欄からの拒否完了通知、「その他」の再読チェック、構造化できないデータの保持、CLI のラベルの引用に対応した。最終確認では応答失敗時に消えた要求にも、Esc を待つ通知を適用した。`permission.list` の応答予算は[改善候補](improvements.md#低)に記録した。プロトコル 7 への更新後はデーモンの再起動が必要。
 - 監督プロセスからの Unix ソケット認可を導入した。2026-12-07 に実 Codex 0.174.0 の `workspace-write` 配下からの承認応答が `FORBIDDEN` になること、実 Claude 2.1.337 と実 Codex の MCP `create_agent` が親子として認可されることを確認した。macOS のコンパイルとテストは PR の CI で確認する。[ソケット認可の検証記録](#監督プロセスからのソケット認可)
 - フェーズ A の M0〜M6 は実装済み。M6 の [PR #189](https://github.com/mopemope/doge-code/pull/189) は 2026-11-28 に develop へマージされた（`540b652`）。同 PR の macOS ジョブを含む 7 チェックは成功。
 - マージ後の修正: 通常のエージェント作成・スケジュール登録・引き継ぎプレビューで、プロファイル解決後のモデル名を同じ規則で検証する。従来は不正なモデルでもスケジュールを保存でき、引き継ぎはプレビューに成功して実行時に失敗した。
@@ -168,6 +171,10 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
+- 2026-12-15（WP3、独立レビューの I1 への対応。統括者が決定）: 表示中の権限要求が他所で解消された場合は、ダイアログを `This request was resolved elsewhere — press Esc` の通知に置き換える。通知中は Esc 以外のキーと貼り付けをすべて受け流し、次の要求は自動で開かない。Esc でツリーに戻り、次の要求には通常の空入力と arming の規則を適用する。このダイアログの理由欄から送信した拒否が成功した場合も、同じ入力制御で `Denial sent — press Esc` を表示する（再レビュー m1、統括者が決定）。`a`、`d`、質問への Enter で送信した応答が成功した場合は通知を出さない。応答を待つダイアログで送信が失敗し、要求がすでに消えている場合も、他所で解消された旨の通知を表示する（最終確認 m1、統括者が決定）。要求が保留中ならエラーを表示し、同じダイアログで再試行できる。
+- 2026-12-15（WP3、Task 1 の記録から決定）: `ExitPlanMode` の本文は各要求の `input.plan` から取り、`Edit` 後の再提出もその要求の本文を表示する。`planFilePath` は escape して本文の前に 1 行で表示する。本文がないか文字列でない場合は `body: None` とし、`Claude sent no plan text` を表示して承認・拒否を受け付ける。本文は 64 KiB を上限に UTF-8 の文字境界で切り、画面に切り詰めを示す。複数選択は配列で返し、自由入力があれば末尾に加える。拒否の理由はそのまま渡し、省略時は既存の固定文を使う。Claude の `manual` 起動時は wire で報告される `default` と照合する。
+- 2026-12-15（WP3、ユーザーの選択）: Claude の `AskUserQuestion` には TUI の権限ダイアログで回答する。数字キーで選び、複数選択は数字キーで選択肢に移って Space で切り替える。`o` で「その他」の 1 行入力を開く。Enter で送信し、送信できるのは全問に回答済みで、arming が済み、質問を最後まで読んだ（`seen_end`）ときだけ。質問では `a`/`s` を使わず、`d` は拒否。入力欄を閉じると arming をやり直す。理由の入力欄からは Enter で拒否だけを送る。どちらの欄も貼り付けは 1 行にし、Esc は編集中の変更を破棄する。AGENTS.md の「TUI permission safety」に反映した。
+- 2026-12-15（WP1 の持ち越し、ユーザーの選択）: `--mode` もプロファイルのモードもない Claude の起動と再開では、`--permission-mode manual` を渡す。リポジトリやユーザー設定の `defaultMode` は dgc 経由では適用しない。allow ルールは従来どおり Claude が適用する。
 - 2026-12-14（WP2、再レビューの R1）: 状態ルートの現在・繰越記録にある cgroup だけを、移動・回収・接続分類の対象にする。移動先は最も外側にある記録済み cgroup の直接の親。未記録の世代 cgroup は越えず、デーモンと新しい世代 cgroup をその配下に置く。名前は `dgc-` と小文字16進32桁が一致するときだけ世代 cgroup として扱う。
 - 2026-12-14（WP2、再レビューの R5・N9）: macOS のブート照合は `kern.bootsessionuuid` を使い、取得できない場合や旧時刻形式では PID と開始時刻で照合する。macOS 実機では未検証。Linux で凍結された混在グループは確認済み同一 UID の PID に凍結中の SIGKILL を送ってから解除する。凍結確認に失敗した混在グループは引き継ぐ。
 
@@ -865,6 +872,21 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-15 WP3 Task 6 実機確認（統括者、Claude Code 2.1.347、`--model haiku` の 3 セッション、一時状態ルートと使い捨てリポジトリ、プロトコル 7 のデバッグ版）。
+  - **CLI の質問:** `--mode` なしで起動した Claude の引数に `--permission-mode manual` が入った。`permit show` で 2 問（単一選択と複数選択）を表示した。`permit allow` は `this request is a question; answer it with dgc permit answer` で失敗した。大文字小文字の違うラベル（`blue`）は `select unique labels from the question's options` で拒否され、要求は残った。`permit answer --choice 1=Blue --choice 2=Mushrooms --choice 2=Olives` の回答がエージェントに届き、そのまま返答された。
+  - **TUI の質問:** 回答前の Enter は無視された。数字キー、Tab、Space で選び、`o` で入力した「その他」の文字列（`a` を含む）は承認にならず、Enter で送信した回答（自由入力を含む）がエージェントに届いた。
+  - **計画:** `--mode plan` で計画ファイルを書いた後の `ExitPlanMode` を、TUI で計画ファイルのパスと全文を表示して確認し、`m` の理由付きで却下した。理由は `tool error` としてエージェントに届き、計画を直した 2 回目の要求では `permit show` に修正後の全文が表示された。2 回目は `permit deny --message` で却下し、`hello.txt` は作成されなかった。
+  - 確認後にエージェントをアーカイブし、デーモン、tmux、一時ディレクトリを片付けた。プロセスは残っていない。
+- 2026-12-15 WP3 独立レビュー対応（Linux、Rust 1.99.0）。`bash scripts/verify.sh test tui::` 328 件、`test permit_` 9 件、`test recorded_2_1_347` 2 件が成功。D3、D4、C1、T2〜T7 の 9 変更を個別に適用し、対応テストの失敗を確認して戻した。最終検証の `rust` は 1043 件成功、`guidance`、`tui-deps`、`msrv` も成功。通知ダイアログを偽プロバイダで再現し、`tmux capture-pane` で保存した。実プロバイダによる確認は上の Task 6 実機確認を参照。
+- 2026-12-15 WP3 再レビュー対応（Linux、Rust 1.99.0）。理由欄からの拒否後に残ったキーが流れる問題、未構造化の質問・計画データの欠落、POSIX シェルの引用を修正前のテストで再現した。「その他」を数字で置き換えた場合と再保存した場合の再読リセットを個別に無効化し、対応する 2 テストがそれぞれ失敗することを確認して戻した。`bash scripts/verify.sh test tui::` 338 件、`test question_relay` 17 件、`test permit_` 10 件、`rust`（fmt・Clippy・1054 件）、`guidance`（ログ検査を含む）、`tui-deps`、`msrv` が成功。偽プロバイダと一時状態ルートで拒否直後の通知を `tmux capture-pane` に保存し、続けて入力しても次の要求が保留され、Esc で開くことを確認した。
+- 2026-12-15 WP3 最終確認 m1（Linux、Rust 1.99.0）。理由付き拒否の応答が失敗した後に、次の要求へのセッション許可やツリーの割り込み・送信が発生することを修正前に再現した。ブロードキャストなしの `NOT_FOUND` も失敗し、修正後は 4 テストすべて成功。送信中フラグを解除しない変異 Mc で対応テストが失敗することを確認して戻した。`bash scripts/verify.sh test failed_permission_reply` は 8 件、`test cancelled_question_shows_resolved_notice` は 1 件、`rust` は 1062 件、`guidance`、`tui-deps`、`msrv` が成功。一時デーモンと偽プロバイダで `NOT_FOUND` を再現し、Esc まで次の要求が保留される画面を `tmux capture-pane` に保存した。
+
+- 2026-12-15 WP3 Task 2〜5 と Task 6 の文書確認（Linux、Rust 1.99.0）。
+  - TDD の実装後は `bash scripts/verify.sh test claude_` が 52 件、`test question_relay` が 14 件、`test permit_` が 7 件、`test tui::` が 306 件、`test cancelled_question_closes_dialog` が 1 件成功。質問の無効な形式、長い計画、回答中のキャンセル、Codex の回答と理由の拒否を偽プロバイダで確認した。
+  - 最終検証は `cargo fmt --all`、`bash scripts/verify.sh rust`（fmt・警告なしの Clippy・Rust 1013 件成功、失敗 0、ignored 3）、`guidance`（ガイド、機微情報ログ検査、Python 40 件）、`tui-deps`、`msrv`（Rust 1.94.0 の locked check）が成功。実プロバイダのない `PATH` でも `test question_relay` と `test permit_` の成功を再確認した。
+  - 一時 `DGC_STATE_ROOT` と偽プロバイダで `dgc tui` を起動し、`tmux capture-pane` により `wp3-question-dialog.txt`（複数選択とその他入力欄）と `wp3-plan-dialog.txt`（計画ファイルのパスと本文）を取得した。撮影用の tmux サーバー、デーモン、偽プロバイダを停止した。
+  - 実モデルの応答は未検証。序盤の既存テストは選択していない側の実 CLI に `--version` を問い合わせる起動経路を通ったため、後半は実 CLI を `PATH` から外した。Task 6 の実プロバイダによる確認は統括者が行う。macOS の動作確認は未実施。
 
 - 2026-12-14 WP2 最終確認（Linux、Rust 1.99.0）。独立レビュー 3 回目で重要な指摘なし。レビュアーの `foreign2.sh` を修正済みのデバッグ版で再実行し、別状態ルートのデーモン B が A の世代 cgroup に残り、A の SIGKILL と再起動の後に終了した（`alive=no`）。`bypass.sh` では後継が記録済みの旧 cgroup の外へ移り、脱出したプロセスが終了した。実行後にプロセスと `dgc-*` cgroup は残らなかった。`bash scripts/verify.sh rust`（fmt・Clippy・969 件）、`guidance`、`tui-deps`、`msrv` が成功。軽微な指摘のうち、世代ファイルの削除・破損時の扱いと、凍結できない混在 cgroup の扱いを README に記載し、配線テストの不足を improvements の低に記録した。macOS と実プロバイダでの実行は未実施。
 

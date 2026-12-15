@@ -27,6 +27,8 @@
 - 既存保留で優先度を上げるもの: `Client::call` 全体タイムアウトなし（M1 Task 6、`dgc mcp` に影響）、git タイムアウトが子孫を kill しない（Task 7）、lag 後のアイドル購読（Task 13）、biased select（Task 8）、systemd の cgroup 停止の注記（Task 14）。
 
 ## 低
+- WP3 の TUI（2026-12-15 の最終レビュー）: `finish_failed_permission_reply` の要求 ID の照合（`tui/update.rs`）を外しても全テストが通る。外すと、前の要求への遅れた失敗が、送信中の別のダイアログの `sending` を戻す（同じ要求への二重送信になりうるが、誤承認にはならない）。また、再接続で応答の返事だけが失われると、自分の応答が適用されていても `This request was resolved elsewhere` と表示される。
+- WP3 の再レビュー m4。`permission.list` には応答のバイト予算がない。`Write` など `raw` が 64 KiB 近い要求が約 16 件保留になると、応答が 1 MiB のメッセージ上限を超え、TUI のスナップショットと `permit ls` / `permit show` が失敗する。`agent.rs` の `pending_permissions` にバイト予算を設ける。
 - WP2 の配線を守るテストが足りない（2026-12-14 の最終レビュー）。次の変異は全テストを通過した: TUI の `Backend::start` を自動起動許可に固定する、`stop()` の凍結中 SIGKILL 経路を無視する、`killpg` の判定結果を無視する（常に使う、使わない）、プロセスの再走査を外す、凍結できない混在グループにも個別シグナルを送る。いずれも現行の実装は正しいことを実機で確認済み。
 - 凍結できない混在 cgroup の警告は、資格情報の異なるプロセス数だけを数え、停止しなかった同 UID のプロセスを数えない。
 - Purge はスナップショット取得が 4 回競合すると、フォールバックで全件を `live` ロック内で読み取る。

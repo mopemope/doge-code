@@ -11,13 +11,13 @@ use dgc_protocol::event::{AgentEvent, EventKind};
 use dgc_protocol::ids::{AgentId, PermissionId, ProjectId, WorkspaceId};
 use dgc_protocol::methods::{AgentHandoffParams, ProfileInfo};
 use dgc_protocol::model::{
-    Agent, AgentState, Isolation, PendingPermission, Project, ProviderKind, SendBehavior,
-    Workspace, WorkspaceState,
+    Agent, AgentState, Isolation, PendingPermission, Project, ProviderKind, QuestionAnswer,
+    SendBehavior, Workspace, WorkspaceState,
 };
 
 use super::ConnectionState;
 use super::input::LineEditor;
-use super::layout::permission_layout;
+use super::layout::{PermissionLayout, permission_layout};
 use crate::output::{AgentTreeEntry, agent_tree, escape_line, event_line};
 
 /// Most lines the stream keeps; older ones are dropped.
@@ -832,25 +832,62 @@ impl RateLimitState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct QuestionDraft {
+    pub(super) current: usize,
+    pub(super) option_cursor: Option<usize>,
+    pub(super) answers: Vec<QuestionAnswer>,
+}
+
+impl QuestionDraft {
+    pub(super) fn complete(&self) -> bool {
+        !self.answers.is_empty()
+            && self
+                .answers
+                .iter()
+                .all(|answer| !answer.labels.is_empty() || answer.other.is_some())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PermissionInputKind {
+    Other,
+    Reason,
+}
+
+#[derive(Debug, Clone)]
+pub struct PermissionInput {
+    pub(super) kind: PermissionInputKind,
+    pub(super) editor: LineEditor,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PermissionNotice {
+    ResolvedElsewhere,
+    DenialSent,
+}
+
 #[derive(Debug, Clone)]
 pub enum Dialog {
     Permission {
         permission: PendingPermission,
+        draft: QuestionDraft,
+        input: Option<PermissionInput>,
         /// `permission.respond` is in flight.
         sending: bool,
-        /// Ticks left before a/s/d are accepted ([`PERMISSION_ARM_TICKS`] when
-        /// the dialog opens); the dialog shows "keys enabled shortly" until 0.
+        /// Ticks left before the permission controls are active.
+        /// The dialog shows "keys enabled shortly" until 0.
         ticks_until_armed: u8,
         /// First summary row on screen.
         scroll: usize,
         /// Summary rows `0..seen_rows` have been on screen (contiguously
         /// from the top, at the current terminal size).
         seen_rows: usize,
-        /// The whole summary has been on screen: a and s are accepted only
-        /// then (d and Esc never need it). Kept in step by
-        /// [`AppState::sync_permission_view`].
+        /// All request rows have been on screen. Approval needs this.
+        /// Kept in step by [`AppState::sync_permission_view`].
         seen_end: bool,
     },
+    PermissionNotice(PermissionNotice),
     Handoff(HandoffForm),
     NewAgent(NewAgentForm),
     NewWorkspace(NewWorkspaceForm),
@@ -864,8 +901,15 @@ pub enum Dialog {
 impl Dialog {
     /// A permission dialog showing `permission`, its keys not yet enabled.
     pub fn permission(permission: PendingPermission) -> Self {
+        let answers =
+            vec![QuestionAnswer::default(); permission.questions.as_ref().map_or(0, Vec::len)];
         Self::Permission {
             permission,
+            draft: QuestionDraft {
+                answers,
+                ..QuestionDraft::default()
+            },
+            input: None,
             sending: false,
             ticks_until_armed: PERMISSION_ARM_TICKS,
             scroll: 0,
@@ -874,9 +918,25 @@ impl Dialog {
         }
     }
 
-    /// Whether a/s/d are accepted (always true for other dialogs).
+    /// Whether the arming delay has elapsed (always true for other dialogs).
     pub fn permission_armed(&self) -> bool {
         !matches!(self, Self::Permission { ticks_until_armed, .. } if *ticks_until_armed > 0)
+    }
+
+    pub(super) fn pending_reason_denial(&self) -> Option<&PermissionId> {
+        match self {
+            Self::Permission {
+                permission,
+                sending: true,
+                input:
+                    Some(PermissionInput {
+                        kind: PermissionInputKind::Reason,
+                        ..
+                    }),
+                ..
+            } => Some(&permission.id),
+            _ => None,
+        }
     }
 }
 
@@ -909,7 +969,7 @@ pub const SNAPSHOT_REFRESH_TICKS: u32 = 20;
 pub const ERROR_TICKS: u32 = 10;
 
 /// Ticks after a permission dialog opens (or its permission changes) during
-/// which a/s/d are ignored, so a key meant for something else cannot answer.
+/// which answer and refusal keys are ignored so an earlier key cannot answer.
 /// The dialog can open just before a tick, so only two of the three are
 /// full 250 ms periods: at least 500 ms.
 pub const PERMISSION_ARM_TICKS: u8 = 3;
@@ -1144,6 +1204,31 @@ impl AppState {
         self.sync_permission_view(true);
     }
 
+    pub(super) fn permission_can_explain_denial(&self, permission: &PendingPermission) -> bool {
+        self.tree
+            .agent(&permission.agent_id)
+            .is_some_and(|agent| agent.provider == ProviderKind::Claude)
+    }
+
+    pub(super) fn permission_layout(&self, size: (u16, u16)) -> Option<PermissionLayout> {
+        let Dialog::Permission {
+            permission,
+            draft,
+            input,
+            ..
+        } = self.dialog.as_ref()?
+        else {
+            return None;
+        };
+        Some(permission_layout(
+            size,
+            permission,
+            draft,
+            input.as_ref(),
+            self.permission_can_explain_denial(permission),
+        ))
+    }
+
     /// Recompute what a permission dialog shows after it opened, was
     /// scrolled or the terminal changed size. `reset` starts reading over
     /// (the rows themselves change when the width does).
@@ -1152,9 +1237,10 @@ impl AppState {
     /// by scrolling from the top: jumping to the end does not count, since
     /// the rows in between were never visible.
     pub(super) fn sync_permission_view(&mut self, reset: bool) {
-        let size = self.size;
+        let Some(layout) = self.permission_layout(self.size) else {
+            return;
+        };
         let Some(Dialog::Permission {
-            permission,
             scroll,
             seen_rows,
             seen_end,
@@ -1163,7 +1249,6 @@ impl AppState {
         else {
             return;
         };
-        let layout = permission_layout(size, &permission.summary);
         if reset {
             *scroll = 0;
             *seen_rows = 0;
@@ -1175,7 +1260,7 @@ impl AppState {
         *seen_end = layout.visible_rows > 0 && *seen_rows >= layout.rows.len();
     }
 
-    /// Ignore a/s/d again for [`PERMISSION_ARM_TICKS`] ticks.
+    /// Delay permission controls again for [`PERMISSION_ARM_TICKS`] ticks.
     pub(super) fn rearm_permission(&mut self) {
         if let Some(Dialog::Permission {
             ticks_until_armed, ..
@@ -1187,14 +1272,12 @@ impl AppState {
 
     /// Scroll the permission dialog's summary.
     pub(super) fn scroll_permission(&mut self, motion: ScrollMotion) {
-        let size = self.size;
-        let Some(Dialog::Permission {
-            permission, scroll, ..
-        }) = &mut self.dialog
-        else {
+        let Some(layout) = self.permission_layout(self.size) else {
             return;
         };
-        let layout = permission_layout(size, &permission.summary);
+        let Some(Dialog::Permission { scroll, .. }) = &mut self.dialog else {
+            return;
+        };
         let page = layout.visible_rows.max(1);
         let max = layout.max_scroll();
         *scroll = match motion {
@@ -1204,6 +1287,20 @@ impl AppState {
             ScrollMotion::Home => 0,
             ScrollMotion::End => max,
         };
+        self.sync_permission_view(false);
+    }
+
+    /// Keep the question selected by Tab on screen. Gaps are still unread.
+    pub(super) fn reveal_question(&mut self) {
+        let Some(layout) = self.permission_layout(self.size) else {
+            return;
+        };
+        if let Some(Dialog::Permission { draft, scroll, .. }) = &mut self.dialog
+            && let Some(&row) = layout.question_rows.get(draft.current)
+            && (row < *scroll || row >= *scroll + layout.visible_rows)
+        {
+            *scroll = row;
+        }
         self.sync_permission_view(false);
     }
 

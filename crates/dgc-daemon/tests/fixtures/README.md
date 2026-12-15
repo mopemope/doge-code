@@ -327,6 +327,42 @@ auto mode が使えるアカウントとモデル（記録時は `claude-haiku-5
 `ExitPlanMode` の input は `{}` で、allow 後の `tool_use_result` は `{"plan":null,"isAgent":false,"filePath":"/home/USER/.claude/plans/<slug>.md"}`。
 計画本文は input に含まれない。`AskUserQuestion` の回答は `updatedInput.answers`（質問文 → 選んだラベル）で渡す。
 
+### Plan と質問（2.1.347）
+
+2026-12-15 に [WP3 Task 1](../../../../docs/superpowers/plans/2026-12-15-wp3-question-plan-relay.md) の記録を取得した。
+全プロセスに `--model haiku` を指定した。最初の plan 試行では `system/init.model` が `claude-haiku-5-5` でも、
+`assistant.message.model` と `result.modelUsage` は `claude-sonnet-5-5` を示した。plan の再記録では
+インライン設定に `"availableModels":["haiku"]` を足し、収録した 5 本はすべて応答も `claude-haiku-5-5` だった。
+[Claude Code のモデル設定](https://code.claude.com/docs/en/model-config#opusplan-model-setting)
+
+| ファイル | 起動時の権限モード | 観測結果 |
+|---|---|---|
+| `claude/plan_written_deny_message.jsonl` | `plan` | `plansDirectory:"plans"`、`useAutoModeDuringPlan:false`。計画ファイルへの `Write` と `Edit` は `can_use_tool` なしで成功。2 回の `ExitPlanMode` は `input.plan` と `input.planFilePath` を含み、2 回目の `plan` は編集後の全文。 |
+| `claude/ask_user_question_multi_array.jsonl` | `manual` | 2 問目を `["mushrooms","olives"]` で回答。`tool_use_result.answers` は配列を保持し、`tool_result.content` では `"mushrooms,olives"` と表示。 |
+| `claude/ask_user_question_multi_joined.jsonl` | `manual` | 2 問目を `"mushrooms, olives"` で回答。`tool_use_result.answers` と `tool_result.content` に空白を含む文字列が残った。 |
+| `claude/ask_user_question_other.jsonl` | `manual` | 選択肢にない `"green, but darker"` が回答としてそのまま届き、モデルは dark green と返答。 |
+| `claude/ask_user_question_deny_message.jsonl` | `manual` | 拒否理由が `is_error:true` の `tool_result.content` にそのまま届いた。モデルは依頼どおり既定の色として blue を選んだ。 |
+
+計画の `Write` は `assistant` の `tool_use.input.content` と成功時の `tool_use_result.content` に全文を載せた。
+`Edit` は `tool_use.input` に置換前後の文字列、`tool_use_result` に編集前の `originalFile` と `structuredPatch` を載せた。
+`ExitPlanMode` の `assistant.message.content[].input` と `can_use_tool.request.input` は同じ `plan` と `planFilePath` を持つ。
+同じ `assistant` 行の `wire_tool_inputs[tool_use_id]` は `{}` だった。
+計画ファイルは `/WORKSPACE/plans/` に作成された。本文を載せた `system` 通知や `assistant` のテキストブロックはなかった。
+`deny.message` は `tool_result.content` にそのまま入り、`tool_use_result` は `Error: ` を先頭に付けた文字列になった。
+最初の理由を受けて Claude は確認手順を `cat hello.txt` に変えた。2 回目も却下し、`tool_result` が届いてから `interrupt` で終了した。
+
+承認画面の本文には、各 `ExitPlanMode` の `can_use_tool.request.input.plan` を使う。編集が入っても次の要求からその時点の全文を取得できる。
+既定の計画ディレクトリでの追加試行は省いた。
+
+複数選択は配列と `", "` で連結した文字列のどちらも受理された。アダプタからは選んだラベルを配列で渡せば、
+`tool_use_result.answers` に個々のラベルが残る。`--permission-mode manual` の 4 本とも、`initialize` 応答の
+`current_permission_mode` と `system/init` の `permissionMode` は `"default"` だった。
+[Claude Agent SDK の応答形式](https://code.claude.com/docs/en/agent-sdk/user-input#response-format)
+
+`claude/scenarios/recorded_2_1_347_plan_written_deny_message.jsonl` と
+`claude/scenarios/recorded_2_1_347_ask_user_question_multi_array.jsonl` は、同名の実測フィクスチャから権限要求、
+応答、ツール結果を抜き出した偽プロバイダ用シナリオ。起動のハンドシェイクと終了には合成フレームを使う。
+
 ### その他の出力（無視してよいもの）
 
 `system/hook_started`、`system/hook_response`、`system/thinking_tokens`、`system/permission_denied`

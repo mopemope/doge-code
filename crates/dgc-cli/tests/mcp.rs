@@ -470,7 +470,7 @@ fn create_without_mode_pins_child_modes_claude_argv() {
     assert_success(&launched);
     let root_record: Value = serde_json::from_str(&stdout(&launched)).expect("root record");
     let root = root_record["id"].clone();
-    assert_eq!(permission_mode(&root), None);
+    assert_eq!(permission_mode(&root).as_deref(), Some("manual"));
     assert_eq!(daemon.get(&root)["mode"], Value::Null);
 
     let child = daemon.agent(Some(&root), false);
