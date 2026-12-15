@@ -55,8 +55,8 @@
 |---|---|---|---|---|---|
 | 1 | WP1 | P0 | Claude `plan` モードの分類器承認を止め、モードの遷移を追跡する | 方式 | はい |
 | 2 | WP5 | P2 | タイトル長の上限、記録の削除、一覧のページング（improvements 高 1、実装済み） | 決定済み（保持期間は既定無効） | いいえ |
-| 3 | WP2 | P0 | 異常終了後の生存プロセス（improvements 高 3 と今回の新しい知見） | cgroup＋記録で段階的（実装済み） | はい |
-| 4 | WP3 | P1 | `AskUserQuestion` と `ExitPlanMode` の正しい中継 | TUI の権限ダイアログ | はい |
+| 3 | WP2 | P0 | 異常終了後の生存プロセス（improvements 高 3 と今回の新しい知見） | cgroup＋記録で段階的（完了、PR #201） | はい |
+| 4 | WP3 | P1 | `AskUserQuestion` と `ExitPlanMode` の正しい中継 | 決定済み（ダイアログで回答） | はい |
 | 5 | WP4 | P1 | 権限表示の正確さ（ネットワーク承認、解消済みの要求、セッション許可の実効性） | なし | はい |
 | 6 | WP6 | P2 | 権限待ち・完了の通知と未読表示（improvements 高 4） | 通知方式 | いいえ |
 | 7 | WP7 | P2 | デーモンの効率と失敗の可視化（待機時 CPU、前方ページ、ディスク） | なし | いいえ |
@@ -153,7 +153,7 @@ dgc 側の状況は次のとおり。
 
 タスク単位の計画: [WP2 の計画](2026-12-13-wp2-survivor-containment.md)。収容方式はユーザーが 2026-12-13 に「cgroup＋記録で段階的」を選んだ。
 
-**状態** 2026-12-13 実装済み。Linux の委譲済み cgroup v2 で実地確認を行った。生存ループからの自動起動は 0 件。端末から起動した後継デーモンが、ソケットの bind 前にループを止めた。運用上の限界は [README](../../../README.md#security-properties-and-limits)、検証は [PROGRESS](../../orchestrator/PROGRESS.md#検証記録) を参照。
+**状態** 2026-12-13 実装済み、[PR #201](https://github.com/mopemope/doge-code/pull/201) で develop へマージ（`d5fc4ff`）。Linux の委譲済み cgroup v2 で実地確認を行った。生存ループからの自動起動は 0 件。端末から起動した後継デーモンが、ソケットの bind 前にループを止めた。運用上の限界は [README](../../../README.md#security-properties-and-limits)、検証は [PROGRESS](../../orchestrator/PROGRESS.md#検証記録) を参照。
 
 **問題（対策前の実測）**
 - SIGKILL の後、スクリプトの `sleep`、監視ループ、ターン中のプロバイダは systemd --user に引き取られて生き続けた。
@@ -178,6 +178,8 @@ dgc 側の状況は次のとおり。
 ---
 
 ## WP3: `AskUserQuestion` と `ExitPlanMode` を正しく中継する（P1）
+
+タスク単位の計画: [WP3 の計画](2026-12-15-wp3-question-plan-relay.md)。TUI はユーザーが 2026-12-15 に「ダイアログで回答」を選んだ。暫定段階は設けず、本対応から実装する。
 
 **問題**
 - **AskUserQuestion**
