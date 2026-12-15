@@ -103,7 +103,7 @@ use super::{
 };
 use crate::process::{ChildIo, ChildProcess, ChildSpec, LineEvent, TailBuffer};
 
-/// `--permission-mode` choices listed by Claude Code 2.1.334 and 2.1.346 `--help`.
+/// `--permission-mode` choices listed by Claude Code 2.1.334, 2.1.346, and 2.1.347 `--help`.
 const MODES: [&str; 6] = [
     "acceptEdits",
     "auto",
