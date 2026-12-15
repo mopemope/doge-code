@@ -1,0 +1,73 @@
+Linux, 112x22, tmux capture-pane, synthetic Claude plan (dgc-fake-provider)
+
+Pending plan
+┌ dgc ──────────────────────────┐┌ stream ─────────────────────────────────────────────────────────────────────┐
+│▾ demo                         ││select an agent (↑↓, Enter) to see its stream                                │
+│  ▾ ws local                   ││                                                                             │
+│    ! claude Review proposed c…││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               │└─────────────────────────────────────────────────────────────────────────────┘
+│                               │┌ send: queue│steer│interrupt ────────────────────────────────────────────────┐
+│                               ││> press i to type to the selected agent                                      │
+└───────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 1  │  ↑↓ move  Enter open  i type  n agent  w wo
+
+Review with p
+┌ dgc ──────────────────────────┐┌ agt_…4522f9 claude waiting_permission Review proposed changes ──────────────┐
+│▾ demo                         ││[1] state: starting                                                          │
+│  ▾ ws local                   ││[2] user (queue): Review proposed changes                                    │
+│    ! claude Review proposed c…││[3] turn started                                                             │
+│                               ││[4] state: running                                                           │
+│                               ││[5┌ Permission ──────────────────────────────────────────────────────────┐   │
+│                               ││Ex│agent: agt_…4522f9  claude  Review proposed changes                   │   │
+│                               ││[6│                                                                      │   │
+│                               ││  │kind: plan                                                            │   │
+│                               ││  │ Plan file: plans/hello.md\n\u{202e}                                  │   │
+│                               ││  │ Write hello.txt                                                      │   │
+│                               ││  │ Test\tresult\x1b[2J\u{202e}                                          │   │
+│                               ││  │                                                                      │   │
+│                               ││  │[a]llow  [d]eny  [m] reason  [Esc] close                              │   │
+│                               ││  └──────────────────────────────────────────────────────────────────────┘   │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               │└─────────────────────────────────────────────────────────────────────────────┘
+│                               │┌ send: queue│steer│interrupt ────────────────────────────────────────────────┐
+│                               ││> press i to type to the selected agent                                      │
+└───────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 1
+
+Denied with a reason in another terminal. A new plan is pending.
+┌ dgc ──────────────────────────┐┌ agt_…4522f9 claude waiting_permission Review proposed changes ──────────────┐
+│▾ demo                         ││[1] state: starting                                                          │
+│  ▾ ws local                   ││[2] user (queue): Review proposed changes                                    │
+│    ! claude Review proposed c…││[3] turn started                                                             │
+│                               ││[4] state: running                                                           │
+│                               ││[5] permission requested perm_01a27c032fe77012a5fe0aa85af31700 (plan):       │
+│                               ││ExitPlanMode: review the plan                                                │
+│                               ││[6] state: waiting_permission                                                │
+│                               ││[7] permission resolved perm_01a27c032fe77012a5fe0aa85af31700: deny          │
+│                               ││[8┌Permission resolved───────────────────────────────────────────────────┐   │
+│                               ││[9│This request was resolved elsewhere — press Esc                       │   │
+│                               ││Ex└──────────────────────────────────────────────────────────────────────┘   │
+│                               ││[10] state: waiting_permission                                               │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               │└─────────────────────────────────────────────────────────────────────────────┘
+│                               │┌ send: queue│steer│interrupt ────────────────────────────────────────────────┐
+│                               ││> press i to type to the selected agent                                      │
+└───────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 1

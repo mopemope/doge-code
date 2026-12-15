@@ -7,13 +7,14 @@ use std::sync::Arc;
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
     AgentCreateParams, AgentEventsQuery, AgentHandoffParams, AgentIdParams, AgentListParams,
-    AgentListResult, AgentPurgeParams, AgentSendParams, PermissionListParams,
-    PermissionRespondParams, ProfileListResult, ProjectAddParams, ProjectRemoveParams,
-    ScheduleCreateParams, ScheduleIdParams, ScheduleListParams, ScheduleListResult,
-    ScriptListParams, ScriptLogsParams, ScriptNameParams, ScriptTrustParams, SubscribeParams,
-    UnsubscribeParams, WorkspaceArchiveParams, WorkspaceCreateParams, WorkspaceListParams,
+    AgentListResult, AgentPurgeParams, AgentSendParams, PermissionGetParams, PermissionListParams,
+    PermissionListResult, PermissionRespondParams, ProfileListResult, ProjectAddParams,
+    ProjectRemoveParams, ScheduleCreateParams, ScheduleIdParams, ScheduleListParams,
+    ScheduleListResult, ScriptListParams, ScriptLogsParams, ScriptNameParams, ScriptTrustParams,
+    SubscribeParams, UnsubscribeParams, WorkspaceArchiveParams, WorkspaceCreateParams,
+    WorkspaceListParams,
 };
-use dgc_protocol::model::{Agent, AgentState};
+use dgc_protocol::model::{Agent, AgentState, PermissionSummary};
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, NOT_FOUND, RpcError};
 use dgc_protocol::{
     AGENT_LIST_PAGE_BYTES, DEFAULT_AGENT_LIST_LIMIT, MAX_AGENT_DEPTH, MAX_AGENT_LIST_LIMIT,
@@ -371,9 +372,50 @@ pub fn agent_events(agents: &AgentManager, params: Value) -> Result<Value, RpcEr
     Ok(json!({ "events": events }))
 }
 
+const PERMISSION_PAGE_BYTES: usize = 256 * 1024;
+const PERMISSION_PAGE_LIMIT: u32 = 128;
+
+fn permission_page(rows: Vec<PermissionSummary>, limit: usize) -> Result<Value, RpcError> {
+    // Reserve space for the result object and fixed-length next ID.
+    let mut bytes = 128;
+    let mut permissions: Vec<PermissionSummary> = Vec::new();
+    let mut next = None;
+    for row in rows {
+        bytes += serde_json::to_vec(&row)
+            .map_err(|_| RpcError::new(INTERNAL, "cannot encode permission"))?
+            .len()
+            + 1;
+        if permissions.len() == limit || bytes > PERMISSION_PAGE_BYTES {
+            let last = permissions
+                .last()
+                .ok_or_else(|| RpcError::new(INTERNAL, "permission summary too large"))?;
+            next = Some(last.id.clone());
+            break;
+        }
+        permissions.push(row);
+    }
+    encode(&PermissionListResult { permissions, next })
+}
+
+pub fn permission_get(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
+    let params: PermissionGetParams = parse(params)?;
+    encode(
+        &agents
+            .pending_permission(&params.id)
+            .ok_or_else(|| RpcError::new(NOT_FOUND, "permission not found"))?,
+    )
+}
+
 pub fn permission_list(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
     let params: PermissionListParams = parse(params)?;
-    Ok(json!({ "permissions": agents.pending_permissions(params.agent_id) }))
+    let limit = params
+        .limit
+        .unwrap_or(PERMISSION_PAGE_LIMIT)
+        .min(PERMISSION_PAGE_LIMIT) as usize;
+    if limit == 0 {
+        return Err(RpcError::new(INVALID_PARAMS, "limit must be positive"));
+    }
+    permission_page(agents.permission_summaries(&params, limit + 1), limit)
 }
 
 pub async fn permission_respond(agents: &AgentManager, params: Value) -> Result<Value, RpcError> {
@@ -471,6 +513,24 @@ mod tests {
         .expect("fixture agent");
         store.put_agent(&agent).expect("store agent");
         agent.id
+    }
+
+    #[test]
+    fn permission_list_counts_escaped_bytes_and_cursor() {
+        let rows = (0..100)
+            .map(|_| PermissionSummary {
+                id: dgc_protocol::ids::PermissionId::generate(),
+                agent_id: AgentId::generate(),
+                kind: dgc_protocol::model::PermissionKind::Command,
+                summary: "\u{1}".repeat(4096),
+                created_at: String::new(),
+            })
+            .collect();
+        let page = permission_page(rows, 128).unwrap();
+        let entries = page["permissions"].as_array().unwrap();
+        assert!(!entries.is_empty() && entries.len() < 12);
+        assert_eq!(page["next"], entries.last().unwrap()["id"]);
+        assert!(serde_json::to_vec(&page).unwrap().len() <= PERMISSION_PAGE_BYTES);
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub fn truncate_title(title: &str) -> String {
 }
 
 /// Major version of the daemon socket protocol. Clients and daemon must agree.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 pub const MAX_ANSWER_BYTES: usize = 4_096;
 pub const MAX_DENY_MESSAGE_BYTES: usize = 16_384;
@@ -211,8 +211,8 @@ mod question_relay {
     use serde_json::json;
 
     #[test]
-    fn protocol_7_roundtrips_question_relay() {
-        assert_eq!(super::PROTOCOL_VERSION, 7);
+    fn protocol_8_roundtrips_question_relay() {
+        assert_eq!(super::PROTOCOL_VERSION, 8);
         let response = json!({
             "id":"perm_00000000000000000000000000000001",
             "decision":"allow", "answers":[{"labels":["red"],"other":"magenta"}]

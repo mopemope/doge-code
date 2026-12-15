@@ -21,7 +21,7 @@ impl From<RpcMethod> for Access {
         match method {
             Hello | DaemonStatus | ProjectList | WorkspaceList | ProfileList | AgentList
             | AgentGet | AgentEvents | ScheduleList | ScheduleGet | ScriptLogs | PermissionList
-            | Subscribe | Unsubscribe => Self::Read,
+            | PermissionGet | Subscribe | Unsubscribe => Self::Read,
             AgentCreate | AgentSend | AgentInterrupt | AgentArchive => Self::Descendant,
             DaemonShutdown | ProjectAdd | ProjectRemove | WorkspaceCreate | WorkspaceArchive
             | AgentHandoff | AgentPurge | AgentResume | ScheduleCreate | SchedulePause

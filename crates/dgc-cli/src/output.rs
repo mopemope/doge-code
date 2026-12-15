@@ -11,9 +11,9 @@ use dgc_protocol::methods::{
     WorkspaceArchiveResult,
 };
 use dgc_protocol::model::{
-    Agent, AgentState, Decision, Isolation, PendingPermission, PermissionKind, Project,
-    ProviderKind, Resolution, RunOutcome, Schedule, ScheduleRun, ScheduleState, ScheduleTarget,
-    SendBehavior, SendOutcome, Workspace, WorkspaceState,
+    Agent, AgentState, Decision, Isolation, PendingPermission, PermissionKind, PermissionSummary,
+    Project, ProviderKind, Resolution, RunOutcome, Schedule, ScheduleRun, ScheduleState,
+    ScheduleTarget, SendBehavior, SendOutcome, Workspace, WorkspaceState,
 };
 
 /// `text` with every control character except `\n` written as a visible
@@ -437,7 +437,7 @@ pub fn schedule_run_line(run: &ScheduleRun) -> String {
 }
 
 /// `<permission id>  <agent id>  <kind>  <summary>`
-pub fn permission_line(permission: &PendingPermission) -> String {
+pub fn permission_line(permission: &PermissionSummary) -> String {
     format!(
         "{}  {}  {}  {}",
         permission.id,
@@ -449,7 +449,7 @@ pub fn permission_line(permission: &PendingPermission) -> String {
 
 /// Show the structured question or plan details under the permission summary.
 pub fn permission_details(permission: &PendingPermission) -> String {
-    let mut text = permission_line(permission);
+    let mut text = permission_line(&permission.into());
     if let Some(questions) = &permission.questions {
         for (index, question) in questions.iter().enumerate() {
             let mode = if question.multi_select {
@@ -641,7 +641,7 @@ mod tests {
             serde_json::Value::Null,
             String::new(),
         );
-        let line = permission_line(&permission);
+        let line = permission_line(&(&permission).into());
         assert!(
             line.ends_with("Bash: \\rrm -rf ~\\x1b[2K\\nperm_fake  line\\x7f\\u{9b}\\u{202e}"),
             "{line:?}"

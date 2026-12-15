@@ -271,6 +271,8 @@ fn save_queue(path: &Path, items: &VecDeque<QueueItem>) -> Result<(), AgentError
 }
 
 struct PendingEntry {
+    // Unique for the lifetime of a provider session, including across resume.
+    generation: Arc<()>,
     permission: PendingPermission,
     provider_request_id: String,
 }
@@ -385,7 +387,7 @@ struct Shared {
     // through create_in_workspace, including schedules and handoffs.
     create_generation: AtomicU64,
     logs: Mutex<LogCache>,
-    permissions: Mutex<HashMap<PermissionId, PendingEntry>>,
+    permissions: Mutex<BTreeMap<PermissionId, PendingEntry>>,
     /// Actor tasks by agent. Lock order: `live` before `actors`.
     actors: Mutex<HashMap<AgentId, AbortHandle>>,
     /// Set by `shutdown_all`; actors cancelled after it are stopped, not failed.
@@ -874,7 +876,7 @@ impl AgentManager {
                 live: Mutex::new(HashMap::new()),
                 create_generation: AtomicU64::new(0),
                 logs: Mutex::new(LogCache::default()),
-                permissions: Mutex::new(HashMap::new()),
+                permissions: Mutex::new(BTreeMap::new()),
                 actors: Mutex::new(HashMap::new()),
                 shutting_down: AtomicBool::new(false),
             }),
@@ -1778,9 +1780,31 @@ impl AgentManager {
         }
     }
 
+    pub(crate) fn permission_summaries(
+        &self,
+        params: &dgc_protocol::methods::PermissionListParams,
+        count: usize,
+    ) -> Vec<dgc_protocol::model::PermissionSummary> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = params.after.as_ref().map_or(Unbounded, Excluded);
+        lock(&self.shared.permissions)
+            .range((start, Unbounded))
+            .map(|(_, entry)| &entry.permission)
+            .filter(|p| params.agent_id.as_ref().is_none_or(|id| *id == p.agent_id))
+            .take(count)
+            .map(Into::into)
+            .collect()
+    }
+
+    pub(crate) fn pending_permission(&self, id: &PermissionId) -> Option<PendingPermission> {
+        lock(&self.shared.permissions)
+            .get(id)
+            .map(|entry| entry.permission.clone())
+    }
+
     /// Unresolved permission requests, oldest first, optionally of one agent.
     pub fn pending_permissions(&self, agent: Option<AgentId>) -> Vec<PendingPermission> {
-        let mut pending: Vec<PendingPermission> = lock(&self.shared.permissions)
+        lock(&self.shared.permissions)
             .values()
             .filter(|entry| {
                 agent
@@ -1788,9 +1812,7 @@ impl AgentManager {
                     .is_none_or(|id| *id == entry.permission.agent_id)
             })
             .map(|entry| entry.permission.clone())
-            .collect();
-        pending.sort_by(|a, b| a.id.cmp(&b.id));
-        pending
+            .collect()
     }
 
     /// Receiver of every agent's events. `agent` is advisory: the receiver

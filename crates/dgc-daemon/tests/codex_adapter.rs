@@ -1636,6 +1636,8 @@ async fn codex_interrupt_error_drops_buffered_cancelled_approval() {
     .expect("approval after the interrupt error");
     let pending = handlers::permission_list(&h.manager, json!({"agent_id": agent.id}))
         .expect("permission.list");
+    let detail =
+        handlers::permission_get(&h.manager, json!({"id":fresh.id})).expect("permission.get");
     handlers::permission_respond(&h.manager, json!({"id": fresh.id, "decision": "deny"}))
         .await
         .expect("deny the new approval");
@@ -1644,7 +1646,11 @@ async fn codex_interrupt_error_drops_buffered_cancelled_approval() {
 
     let error = interrupted.expect_err("the turn was still active");
     assert!(error.message.contains("-32603"), "{error:?}");
-    assert_eq!(pending, json!({"permissions": [fresh]}));
+    assert_eq!(
+        pending,
+        json!({"permissions": [dgc_protocol::model::PermissionSummary::from(&fresh)]})
+    );
+    assert_eq!(detail, json!(fresh));
     let events = h.events(&agent.id);
     assert_eq!(
         events

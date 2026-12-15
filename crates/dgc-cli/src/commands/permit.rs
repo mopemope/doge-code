@@ -5,10 +5,8 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use dgc_protocol::ids::{AgentId, PermissionId};
-use dgc_protocol::methods::{
-    PERMISSION_LIST, PERMISSION_RESPOND, PermissionListParams, PermissionRespondParams,
-};
-use dgc_protocol::model::{Decision, PendingPermission, QuestionAnswer};
+use dgc_protocol::methods::{PERMISSION_RESPOND, PermissionRespondParams};
+use dgc_protocol::model::{Decision, QuestionAnswer};
 use serde_json::Value;
 
 use super::agent::print_done;
@@ -57,14 +55,11 @@ pub async fn run(command: PermitCommand, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let (id, decision, answers, message) = match command {
         PermitCommand::Ls { agent } => {
-            let result: Value = client
-                .call(PERMISSION_LIST, &PermissionListParams { agent_id: agent })
-                .await?;
+            let pending = dgc_client::list_permissions(&mut client, agent).await?;
             if json {
+                let result = serde_json::json!({"permissions":pending});
                 write_line!("{}", output::escape_json_line(&result.to_string()))?;
             } else {
-                let pending: Vec<PendingPermission> =
-                    serde_json::from_value(result["permissions"].clone())?;
                 for permission in &pending {
                     write_line!("{}", output::permission_line(permission))?;
                 }
@@ -72,15 +67,7 @@ pub async fn run(command: PermitCommand, json: bool) -> CliResult<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         PermitCommand::Show { id } => {
-            let mut result: Value = client
-                .call(PERMISSION_LIST, &PermissionListParams::default())
-                .await?;
-            let permissions: Vec<PendingPermission> =
-                serde_json::from_value(result["permissions"].take())?;
-            let permission = permissions
-                .iter()
-                .find(|permission| permission.id == id)
-                .ok_or("permission not found")?;
+            let permission = &dgc_client::get_permission(&mut client, &id).await?;
             if json {
                 write_line!(
                     "{}",
@@ -101,6 +88,10 @@ pub async fn run(command: PermitCommand, json: bool) -> CliResult<ExitCode> {
         PermitCommand::Allow { id, session: true } => (id, Decision::AllowForSession, None, None),
         PermitCommand::Deny { id, message } => (id, Decision::Deny, None, message),
     };
+    // A stale ID or failed detail read must never lead to approval.
+    if decision != Decision::Deny {
+        dgc_client::get_permission(&mut client, &id).await?;
+    }
     let word = match decision {
         Decision::Allow if answers.is_some() => "answered",
         Decision::Allow => "allowed",

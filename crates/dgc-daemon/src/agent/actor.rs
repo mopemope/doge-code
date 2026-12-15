@@ -152,6 +152,7 @@ pub(super) async fn run_actor(
         }
     };
     let mut actor = Actor {
+        generation: Arc::new(()),
         shared,
         agent,
         session,
@@ -188,6 +189,7 @@ pub(super) async fn run_actor(
 }
 
 struct Actor {
+    generation: Arc<()>,
     shared: Arc<Shared>,
     agent: Agent,
     session: Box<dyn ProviderSession>,
@@ -286,9 +288,10 @@ impl Actor {
     }
 
     fn has_pending(&self) -> bool {
-        lock(&self.shared.permissions)
-            .values()
-            .any(|entry| entry.permission.agent_id == self.agent.id)
+        lock(&self.shared.permissions).values().any(|entry| {
+            entry.permission.agent_id == self.agent.id
+                && Arc::ptr_eq(&entry.generation, &self.generation)
+        })
     }
 
     async fn shutdown_session(&mut self, grace: Duration) -> bool {
@@ -555,7 +558,10 @@ impl Actor {
             let pending = lock(&self.shared.permissions);
             let entry = pending
                 .get(&id)
-                .filter(|entry| entry.permission.agent_id == self.agent.id)
+                .filter(|entry| {
+                    entry.permission.agent_id == self.agent.id
+                        && Arc::ptr_eq(&entry.generation, &self.generation)
+                })
                 .ok_or(AgentError::NotFound("permission"))?;
             (
                 entry.provider_request_id.clone(),
@@ -630,6 +636,7 @@ impl Actor {
                     .iter()
                     .find_map(|(id, entry)| {
                         (entry.permission.agent_id == self.agent.id
+                            && Arc::ptr_eq(&entry.generation, &self.generation)
                             && entry.provider_request_id == provider_request_id)
                             .then(|| id.clone())
                     });
@@ -683,6 +690,7 @@ impl Actor {
         lock(&self.shared.permissions).insert(
             permission.id.clone(),
             PendingEntry {
+                generation: self.generation.clone(),
                 permission: permission.clone(),
                 provider_request_id,
             },

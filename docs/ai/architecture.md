@@ -186,7 +186,13 @@ when its configuration omits a provider path.
 
 ## Relaying permission decisions
 
-The socket protocol is version 7. The daemon owns the authoritative pending
+Socket protocol 8 separates `permission.list` summaries from `permission.get`
+details. List pages use the last returned permission ID as an exclusive
+`after` cursor, even after deletion. Each page is limited to 128 entries and
+256 KiB of encoded JSON. The client follows `next` until absent and rejects
+out-of-order pages. A live request event already contains the detail.
+The actor checks the pending entry's session identity and provider request
+before dispatching a decision. The daemon owns the authoritative pending
 request and validates each decision against its provider and kind. An invalid
 response leaves the request pending. If a provider withdrawal or interrupt
 cancels a request before the response is applied, the daemon returns
