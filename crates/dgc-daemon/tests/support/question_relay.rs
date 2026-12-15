@@ -97,7 +97,7 @@ async fn ask_user_question_is_question_kind() {
         request(
             "q",
             "AskUserQuestion",
-            json!({"questions": [question("Color?", true)]}),
+            json!({"questions": [question("Color?", true)], "metadata": {"retained": true}}),
         ),
         deny("q", DEFAULT_DENY),
     ]);
@@ -113,6 +113,10 @@ async fn ask_user_question_is_question_kind() {
         }])
     );
     assert!(permission.get("body").is_none());
+    assert_eq!(
+        permission["raw"]["input"],
+        json!({"metadata": {"retained": true}})
+    );
     client
         .call_ok(
             "permission.respond",
@@ -277,7 +281,7 @@ async fn exit_plan_mode_is_plan_kind_with_body() {
     assert_eq!(first["body"], "x".repeat(65_535));
     assert_eq!(first["body_truncated"], true);
     assert_eq!(first["plan_file_path"], path);
-    assert_eq!(first["raw"], json!({"truncated":true}));
+    assert_eq!(first["raw"]["input"], json!({"planFilePath": path}));
     invalid(
         &mut client,
         &first["id"],
@@ -344,6 +348,99 @@ async fn plan_deny_carries_message() {
         .await;
     state(&mut client, &agent, "idle").await;
     daemon.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn permission_list_fits_nine_large_plans() {
+    use dgc_protocol::{MAX_MESSAGE_BYTES, MAX_PLAN_BODY_BYTES};
+
+    let body = "p".repeat(65_000);
+    let full_body = "p".repeat(MAX_PLAN_BODY_BYTES);
+    let path = "/WORKSPACE/plans/large.md";
+    let (daemon, mut client, ws) = start_agents(&scenario(
+        (0..9)
+            .map(|i| {
+                let plan = if i == 0 { &full_body } else { &body };
+                request(
+                    &format!("plan-{i}"),
+                    "ExitPlanMode",
+                    json!({
+                        "plan": plan, "planFilePath": path, "metadata": "keep"
+                    }),
+                )
+            })
+            .chain((0..9).map(|_| deny("${ANY}", DEFAULT_DENY))),
+    ))
+    .await;
+    let agent = create_agent(&mut client, &ws).await;
+    let permissions = tokio::time::timeout(WAIT, async {
+        loop {
+            let list = client
+                .call_ok("permission.list", json!({"agent_id": agent}))
+                .await;
+            let entries = list["permissions"].as_array().expect("permission array");
+            if entries.len() == 9 {
+                break entries.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("nine plan requests");
+    let response = json!({"jsonrpc":"2.0", "id":1, "result":{"permissions": permissions}});
+    let bytes = serde_json::to_vec(&response).expect("response size").len();
+    assert!(bytes <= MAX_MESSAGE_BYTES, "nine plans use {bytes} bytes");
+    let mut found_full_plan = false;
+    for permission in &permissions {
+        let plan = permission["body"].as_str().expect("plan body");
+        assert!(plan == body || plan == full_body);
+        if plan.len() == MAX_PLAN_BODY_BYTES {
+            found_full_plan = true;
+            let bytes = serde_json::to_vec(permission)
+                .expect("permission size")
+                .len();
+            assert!(
+                bytes <= MAX_PLAN_BODY_BYTES + 1024,
+                "one plan uses {bytes} bytes"
+            );
+        }
+        assert_eq!(
+            permission["raw"]["input"],
+            json!({"planFilePath":path, "metadata":"keep"})
+        );
+    }
+    assert!(found_full_plan);
+    for permission in permissions {
+        client
+            .call_ok(
+                "permission.respond",
+                json!({"id":permission["id"], "decision":"deny"}),
+            )
+            .await;
+    }
+    state(&mut client, &agent, "idle").await;
+    daemon.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn blank_claude_denial_uses_fixed_message() {
+    for message in ["", " \t\n\u{2003}"] {
+        let (daemon, mut client, ws) = start_agents(&scenario([
+            request("blank", "Bash", json!({"command":"echo sample"})),
+            deny("blank", DEFAULT_DENY),
+        ]))
+        .await;
+        let agent = create_agent(&mut client, &ws).await;
+        let request = pending(&mut client, &agent).await;
+        client
+            .call_ok(
+                "permission.respond",
+                json!({"id":request["id"],"decision":"deny","message":message}),
+            )
+            .await;
+        state(&mut client, &agent, "idle").await;
+        daemon.stop().await.expect("clean stop");
+    }
 }
 
 #[tokio::test]

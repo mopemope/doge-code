@@ -540,8 +540,17 @@ impl Actor {
     async fn respond_permission(
         &mut self,
         id: PermissionId,
-        response: PermissionResponse,
+        mut response: PermissionResponse,
     ) -> Result<(), AgentError> {
+        if self.agent.provider == ProviderKind::Claude
+            && response.decision == Decision::Deny
+            && response
+                .message
+                .as_ref()
+                .is_some_and(|text| text.trim().is_empty())
+        {
+            response.message = None;
+        }
         let (request_id, validation) = {
             let pending = lock(&self.shared.permissions);
             let entry = pending

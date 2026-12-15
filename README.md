@@ -407,6 +407,7 @@ the request still accepts approval or denial.
   can only be denied.
 - `dgc permit deny ID [--message TEXT]` refuses a request. Only Claude requests
   accept an optional reason, which Claude receives as the tool error text.
+  A blank reason uses the standard denial message.
 
 Requests stay pending until answered, cancelled by the provider, interrupted,
 or the daemon stops. A summary longer than 4 KiB is cut and ends with
@@ -780,7 +781,8 @@ request details. For Claude, Bash shows the command, file tools (Write, Edit,
 `notebook_path` or `path`, or the input as compact JSON. For Codex it shows the
 command, a file change summary, or the requested permissions. The provider's
 payload is in `dgc permit ls --json` (`raw`, up to 64 KiB; larger payloads are
-replaced by `{"truncated":true}`). A `↪` in the left margin marks a wrapped
+replaced by `{"truncated":true}`). Claude questions and plan text are carried
+in the structured `questions` and `body` fields. A `↪` in the left margin marks a wrapped
 continuation.
 
 | Request | Approval or answer | Review controls |

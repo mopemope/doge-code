@@ -1309,11 +1309,19 @@ async fn control_request(shared: &Shared, message: &Value) -> Vec<ProviderEvent>
             .into_iter()
             .collect();
     }
+    let mut raw = request.clone();
+    if let Some(input) = raw.get_mut("input").and_then(Value::as_object_mut) {
+        match kind {
+            PermissionKind::Plan => input.remove("plan"),
+            PermissionKind::Question => input.remove("questions"),
+            _ => None,
+        };
+    }
     vec![ProviderEvent::PermissionRequested {
         provider_request_id,
         kind,
         summary,
-        raw: request.clone(),
+        raw,
         details,
     }]
 }
