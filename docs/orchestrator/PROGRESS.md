@@ -171,7 +171,7 @@
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 
-- 2026-12-15（WP3、レビュー後のユーザー決定）: 表示中の権限要求が他所で解消された場合は、ダイアログを `This request was resolved elsewhere — press Esc` の通知に置き換える。通知中は Esc 以外のキーと貼り付けをすべて受け流し、次の要求は自動で開かない。Esc でツリーに戻り、次の要求には通常の空入力と arming の規則を適用する。このダイアログから送信中だった応答の完了では通知を出さない。
+- 2026-12-15（WP3、独立レビューの I1 への対応。統括者が決定）: 表示中の権限要求が他所で解消された場合は、ダイアログを `This request was resolved elsewhere — press Esc` の通知に置き換える。通知中は Esc 以外のキーと貼り付けをすべて受け流し、次の要求は自動で開かない。Esc でツリーに戻り、次の要求には通常の空入力と arming の規則を適用する。このダイアログから送信中だった応答の完了では通知を出さない。
 - 2026-12-15（WP3、Task 1 の記録から決定）: `ExitPlanMode` の本文は各要求の `input.plan` から取り、`Edit` 後の再提出もその要求の本文を表示する。`planFilePath` は escape して本文の前に 1 行で表示する。本文がないか文字列でない場合は `body: None` とし、`Claude sent no plan text` を表示して承認・拒否を受け付ける。本文は 64 KiB を上限に UTF-8 の文字境界で切り、画面に切り詰めを示す。複数選択は配列で返し、自由入力があれば末尾に加える。拒否の理由はそのまま渡し、省略時は既存の固定文を使う。Claude の `manual` 起動時は wire で報告される `default` と照合する。
 - 2026-12-15（WP3、ユーザーの選択）: Claude の `AskUserQuestion` には TUI の権限ダイアログで回答する。数字キーで選び、複数選択は数字キーで選択肢に移って Space で切り替える。`o` で「その他」の 1 行入力を開く。Enter で送信し、送信できるのは全問に回答済みで、arming が済み、質問を最後まで読んだ（`seen_end`）ときだけ。質問では `a`/`s` を使わず、`d` は拒否。入力欄を閉じると arming をやり直す。理由の入力欄からは Enter で拒否だけを送る。どちらの欄も貼り付けは 1 行にし、Esc は編集中の変更を破棄する。AGENTS.md の「TUI permission safety」に反映した。
 - 2026-12-15（WP1 の持ち越し、ユーザーの選択）: `--mode` もプロファイルのモードもない Claude の起動と再開では、`--permission-mode manual` を渡す。リポジトリやユーザー設定の `defaultMode` は dgc 経由では適用しない。allow ルールは従来どおり Claude が適用する。
@@ -873,7 +873,12 @@
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
 
-- 2026-12-15 WP3 独立レビュー対応（Linux、Rust 1.99.0）。`bash scripts/verify.sh test tui::` 328 件、`test permit_` 9 件、`test recorded_2_1_347` 2 件が成功。D3、D4、C1、T2〜T7 の 9 変更を個別に適用し、対応テストの失敗を確認して戻した。最終検証の `rust` は 1043 件成功、`guidance`、`tui-deps`、`msrv` も成功。通知ダイアログを偽プロバイダで再現し、`tmux capture-pane` で保存した。実プロバイダによる確認は統括者の成功報告を反映した。
+- 2026-12-15 WP3 Task 6 実機確認（統括者、Claude Code 2.1.347、`--model haiku` の 3 セッション、一時状態ルートと使い捨てリポジトリ、プロトコル 7 のデバッグ版）。
+  - **CLI の質問:** `--mode` なしで起動した Claude の引数に `--permission-mode manual` が入った。`permit show` で 2 問（単一選択と複数選択）を表示した。`permit allow` は `this request is a question; answer it with dgc permit answer` で失敗した。大文字小文字の違うラベル（`blue`）は `select unique labels from the question's options` で拒否され、要求は残った。`permit answer --choice 1=Blue --choice 2=Mushrooms --choice 2=Olives` の回答がエージェントに届き、そのまま返答された。
+  - **TUI の質問:** 回答前の Enter は無視された。数字キー、Tab、Space で選び、`o` で入力した「その他」の文字列（`a` を含む）は承認にならず、Enter で送信した回答（自由入力を含む）がエージェントに届いた。
+  - **計画:** `--mode plan` で計画ファイルを書いた後の `ExitPlanMode` を、TUI で計画ファイルのパスと全文を表示して確認し、`m` の理由付きで却下した。理由は `tool error` としてエージェントに届き、計画を直した 2 回目の要求では `permit show` に修正後の全文が表示された。2 回目は `permit deny --message` で却下し、`hello.txt` は作成されなかった。
+  - 確認後にエージェントをアーカイブし、デーモン、tmux、一時ディレクトリを片付けた。プロセスは残っていない。
+- 2026-12-15 WP3 独立レビュー対応（Linux、Rust 1.99.0）。`bash scripts/verify.sh test tui::` 328 件、`test permit_` 9 件、`test recorded_2_1_347` 2 件が成功。D3、D4、C1、T2〜T7 の 9 変更を個別に適用し、対応テストの失敗を確認して戻した。最終検証の `rust` は 1043 件成功、`guidance`、`tui-deps`、`msrv` も成功。通知ダイアログを偽プロバイダで再現し、`tmux capture-pane` で保存した。実プロバイダによる確認は上の Task 6 実機確認を参照。
 
 - 2026-12-15 WP3 Task 2〜5 と Task 6 の文書確認（Linux、Rust 1.99.0）。
   - TDD の実装後は `bash scripts/verify.sh test claude_` が 52 件、`test question_relay` が 14 件、`test permit_` が 7 件、`test tui::` が 306 件、`test cancelled_question_closes_dialog` が 1 件成功。質問の無効な形式、長い計画、回答中のキャンセル、Codex の回答と理由の拒否を偽プロバイダで確認した。
