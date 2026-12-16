@@ -34,6 +34,8 @@ pub(crate) struct RunProcess {
     pub agent_id: AgentId,
     pub attempt_id: dgc_protocol::ids::AttemptId,
     pub turn_id: dgc_protocol::ids::TurnId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<dgc_protocol::ids::ResumeId>,
     pub spawn: crate::spawn_registry::ProviderSpawn,
 }
 const SCHEDULES_DIR: &str = "schedules";

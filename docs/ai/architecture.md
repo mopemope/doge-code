@@ -208,6 +208,17 @@ when full. It holds the per-workspace start gate, then the script start gate
 for final checkout checks and registration. The ledger lock never spans Git
 or an await. Run agents are one-turn roots with dgc MCP disabled. A retry
 requires a confirmed failure and rechecks the same clean branch and commit.
+
+The server routes agent resume through the dispatcher to identify run agents
+across all attempts, including superseded ones. Retry reservation, dispatch,
+manual run resume and review send take the same admission mutex before the
+workspace and script gates. Only dispatch can wait for capacity, with the
+mutex released. Both resume paths persist a fresh task-level resume ID under
+the live and ledger locks before actor registration. The spawn observer
+copies it into the process record. Recovery needs matching evidence for
+this launch to clear the reservation. The original turn and result stay
+intact. Standalone agents keep their existing workspace read gate.
+
 `run.list` returns one run per page with sibling cursors and omits prompt bodies.
 
 For worktree runs the actor scopes a spawn observer to the provider startup
