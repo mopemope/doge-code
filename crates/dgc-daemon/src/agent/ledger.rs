@@ -32,7 +32,7 @@ fn invalid(state: &str) -> AgentError {
     }
 }
 
-fn unavailable(_: crate::store::StoreError) -> AgentError {
+pub(super) fn unavailable(_: crate::store::StoreError) -> AgentError {
     // Deserialization errors can contain prompt fragments.
     AgentError::Storage("run ledger unavailable".into())
 }
@@ -50,7 +50,7 @@ impl Shared {
         Ok(run)
     }
 
-    fn change_attempt<T>(
+    pub(super) fn change_attempt<T>(
         &self,
         run_id: &RunId,
         id: &AttemptId,
@@ -81,7 +81,14 @@ impl Shared {
                 .iter_mut()
                 .filter_map(|task| task.attempts.last_mut())
             {
-                if matches!(a.state, AttemptState::Starting | AttemptState::Running) {
+                if run.origin.is_some() && a.state == AttemptState::Reserved {
+                    // This daemon has no dispatch ticket from the previous generation.
+                    a.state = AttemptState::Finished {
+                        outcome: TurnOutcome::Interrupted,
+                    };
+                    a.stop_confirmed = true;
+                    changed = true;
+                } else if matches!(a.state, AttemptState::Starting | AttemptState::Running) {
                     a.state = AttemptState::NeedsReview;
                     changed = true;
                 }
@@ -202,6 +209,12 @@ impl AgentManager {
                 "request_id already reserved with different input".into(),
             ));
         }
+        let run = Self::new_run(request_id, inputs);
+        store.put_run(&run).map_err(unavailable)?;
+        Ok(run.id)
+    }
+
+    pub(super) fn new_run(request_id: &str, inputs: Vec<AgentCreateParams>) -> Run {
         let tasks = inputs
             .into_iter()
             .map(|input| Task {
@@ -210,13 +223,12 @@ impl AgentManager {
                 attempts: vec![reserved()],
             })
             .collect();
-        let run = Run {
+        Run {
+            origin: None,
             id: RunId::generate(),
             request_id: request_id.into(),
             tasks,
-        };
-        store.put_run(&run).map_err(unavailable)?;
-        Ok(run.id)
+        }
     }
 
     pub fn run_record(&self, id: &RunId) -> Result<Run, AgentError> {
@@ -238,6 +250,15 @@ impl AgentManager {
             .ok_or(AgentError::NotFound("current attempt"))?;
         let gate = self.workspace_start_gate(&task.input.workspace_id);
         let _starts = gate.lock.read().await;
+        self.launch_under_gate(run_id, id, task.input).await
+    }
+
+    pub(super) async fn launch_under_gate(
+        &self,
+        run_id: &RunId,
+        id: &AttemptId,
+        input: AgentCreateParams,
+    ) -> Result<AgentId, AgentError> {
         let (attempt, claimed) = self.shared.change_attempt(run_id, id, |a| {
             let claimed = match a.state {
                 AttemptState::Reserved if !a.stop_requested => {
@@ -258,9 +279,9 @@ impl AgentManager {
             attempt,
         };
         let launch = async {
-            let workspace = self.active_workspace(&task.input.workspace_id)?;
+            let workspace = self.active_workspace(&input.workspace_id)?;
             self.create_in_workspace(
-                task.input,
+                input,
                 CreateOptions {
                     stop_when_idle: true,
                     archive_when_done: false,

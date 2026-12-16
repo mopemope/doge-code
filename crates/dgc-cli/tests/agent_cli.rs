@@ -1583,3 +1583,261 @@ async fn logs_follow_reports_when_agent_is_purged() {
     assert_eq!(output.status.code(), Some(1), "purged follow should fail");
     assert!(stderr(&output).contains(&format!("agent {id} was purged")));
 }
+
+fn parallel_project(a: &AgentEnv) -> String {
+    let repo = a.env.dir.path().join("parallel");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "base"]);
+    json(&a.run(&["--json", "project", "add", repo.to_str().unwrap()]))["id"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn parallel_start(a: &AgentEnv, project: &str, key: &str) -> Value {
+    json(&a.run(&[
+        "--json",
+        "runs",
+        "start",
+        "--project",
+        project,
+        "--base",
+        "main",
+        "--provider",
+        "claude",
+        "--request-id",
+        key,
+        "--task",
+        "one",
+        "--task",
+        "two",
+    ]))
+}
+
+fn parallel_wait(a: &AgentEnv, id: &str, expected: &[&str]) -> Value {
+    let start = Instant::now();
+    loop {
+        let run = json(&a.run(&["--json", "runs", "show", id]));
+        if expected.iter().enumerate().all(|(i, s)| {
+            run["tasks"][i]["attempts"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["status"]
+                == *s
+        }) {
+            return run;
+        }
+        assert!(start.elapsed() < WAIT, "{run}");
+        sleep(Duration::from_millis(80));
+    }
+}
+
+#[test]
+fn parallel_runs_hold_slots_and_restore_after_restart() {
+    let a = AgentEnv::new("claude_permit_plan", None);
+    let project = parallel_project(&a);
+    let r = parallel_start(&a, &project, "first");
+    let id = r["id"].as_str().unwrap();
+    let live = parallel_wait(&a, id, &["waiting_permission", "waiting_permission"]);
+    let tasks = &live["tasks"];
+    assert_ne!(tasks[0]["workspace_id"], tasks[1]["workspace_id"]);
+    assert_ne!(
+        tasks[0]["attempts"][0]["agent_id"],
+        tasks[1]["attempts"][0]["agent_id"]
+    );
+    assert_eq!(parallel_start(&a, &project, "first")["id"], id);
+    let next = parallel_start(&a, &project, "second");
+    let next_id = next["id"].as_str().unwrap();
+    parallel_wait(&a, next_id, &["queued", "queued"]);
+    assert_success(&a.run(&[
+        "runs",
+        "stop",
+        id,
+        tasks[0]["attempts"][0]["id"].as_str().unwrap(),
+    ]));
+    parallel_wait(&a, id, &["interrupted", "waiting_permission"]);
+    parallel_wait(&a, next_id, &["waiting_permission", "queued"]);
+    let listed = json(&a.run(&["--json", "runs", "ls"]));
+    assert_eq!(listed["runs"][0]["id"], next_id);
+    assert_eq!(listed["runs"][1]["id"], id);
+    assert_success(&a.run(&["daemon", "stop"]));
+    parallel_wait(&a, next_id, &["interrupted", "interrupted"]);
+    let restored = parallel_wait(&a, id, &["interrupted", "interrupted"]);
+    assert_eq!(restored["base_commit"], live["base_commit"]);
+    assert_eq!(parallel_start(&a, &project, "first")["id"], id);
+}
+
+#[test]
+fn parallel_runs_retry_checks_original_checkout_and_preserves_every_attempt() {
+    let a = AgentEnv::new("claude_run_failed", None);
+    let project = parallel_project(&a);
+    let receipt = parallel_start(&a, &project, "retry-key");
+    let id = receipt["id"].as_str().unwrap();
+    let failed = parallel_wait(&a, id, &["failed", "failed"]);
+    let workspaces = json(&a.run(&["--json", "workspace", "ls", "--project", &project]));
+    let all = workspaces["workspaces"].as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    for ws in all {
+        assert_eq!(ws["base_ref"], failed["base_commit"]);
+        assert_eq!(ws["owned"], true);
+    }
+    let task = &failed["tasks"][0];
+    let attempt = &task["attempts"][0];
+    let agent = a.agent(attempt["agent_id"].as_str().unwrap());
+    assert_eq!(agent["mcp"], false);
+    assert!(agent["parent_id"].is_null());
+    let ws = all
+        .iter()
+        .find(|w| w["id"] == task["workspace_id"])
+        .unwrap();
+    let dir = Path::new(ws["path"].as_str().unwrap());
+    let keep = dir.join("keep-me");
+    fs::write(&keep, "result").unwrap();
+    git(dir, &["config", "status.showUntrackedFiles", "no"]);
+    let retry = ["runs", "retry", id, attempt["id"].as_str().unwrap()];
+    assert!(!a.run(&retry).status.success());
+    assert_eq!(fs::read_to_string(&keep).unwrap(), "result");
+    git(dir, &["add", "keep-me"]);
+    assert!(!a.run(&retry).status.success());
+    git(dir, &["restore", "--staged", "keep-me"]);
+    fs::rename(&keep, a.env.dir.path().join("saved")).unwrap();
+    // A clean checkout alone is insufficient while a provider still owns it.
+    let other = created_id(&a.run(&[
+        "run",
+        "--workspace",
+        task["workspace_id"].as_str().unwrap(),
+        "--provider",
+        "claude",
+        "unrelated",
+    ]));
+    a.wait_state(&other, "idle");
+    let blocked = a.run(&retry);
+    assert!(
+        !blocked.status.success() && stderr(&blocked).contains("workspace agent still running")
+    );
+    assert_eq!(a.agent(&other)["state"], "idle");
+    assert_success(&a.run(&["archive", &other]));
+    assert_success(&a.run(&retry));
+    assert!(!a.run(&retry).status.success());
+    let retried = parallel_wait(&a, id, &["failed", "failed"]);
+    let next = &retried["tasks"][0];
+    assert_eq!(task["workspace_id"], next["workspace_id"]);
+    assert_eq!(next["attempts"][0], *attempt);
+    assert_ne!(next["attempts"][1]["agent_id"], attempt["agent_id"]);
+    assert_eq!(retried["tasks"][1], failed["tasks"][1]);
+    git(dir, &["commit", "--allow-empty", "-qm", "keep history"]);
+    assert!(
+        !a.run(&[
+            "runs",
+            "retry",
+            id,
+            next["attempts"][1]["id"].as_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn parallel_runs_concurrency_one_pins_base_before_queueing() {
+    let a = AgentEnv::new("claude_permit_plan", None);
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&a.env.paths.config_file)
+            .unwrap(),
+        "run_concurrency = 1"
+    )
+    .unwrap();
+    let project = parallel_project(&a);
+    let receipt = parallel_start(&a, &project, "pinned");
+    let id = receipt["id"].as_str().unwrap();
+    let first = parallel_wait(&a, id, &["waiting_permission", "queued"]);
+    git(
+        &a.env.dir.path().join("parallel"),
+        &["commit", "--allow-empty", "-qm", "advanced"],
+    );
+    assert_eq!(parallel_start(&a, &project, "pinned"), receipt);
+    assert!(
+        !a.run(&[
+            "runs",
+            "start",
+            "--project",
+            &project,
+            "--base",
+            "main",
+            "--request-id",
+            "pinned",
+            "--provider",
+            "claude",
+            "--task",
+            "changed"
+        ])
+        .status
+        .success()
+    );
+    let old = first["tasks"][0]["attempts"][0]["id"].as_str().unwrap();
+    assert_success(&a.run(&["runs", "stop", id, old]));
+    parallel_wait(&a, id, &["interrupted", "waiting_permission"]);
+    let workspaces = json(&a.run(&["--json", "workspace", "ls", "--project", &project]));
+    let all = workspaces["workspaces"].as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|ws| ws["base_ref"] == first["base_commit"]));
+    assert!(!a.run(&["runs", "retry", id, old]).status.success());
+}
+
+#[test]
+fn parallel_runs_pending_plan_and_success_survive_restart_without_replay() {
+    let a = AgentEnv::new("claude_turn", None);
+    let bin = a.env.dir.path().join("bin");
+    // Synthetic mixed run. Whichever process starts first asks for plan review.
+    write_script(
+        &bin.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo '{CLAUDE_VERSION}'; exit 0; fi
+if mkdir '{}' 2>/dev/null; then fixture='{}'; else fixture='{}'; fi
+DGC_FAKE_TIMEOUT_MS=60000 exec '{}' "$fixture" "$@"
+"#,
+            bin.join("first").display(),
+            scenario("claude_permit_plan").display(),
+            scenario("claude_turn").display(),
+            common::fake_provider().display()
+        ),
+        0o700,
+    );
+    let project = parallel_project(&a);
+    let receipt = parallel_start(&a, &project, "mixed");
+    let id = receipt["id"].as_str().unwrap();
+    let deadline = Instant::now() + WAIT;
+    let (success, waiting) = loop {
+        let run = json(&a.run(&["--json", "runs", "show", id]));
+        let tasks = run["tasks"].as_array().unwrap();
+        let find = |status: &str| {
+            tasks
+                .iter()
+                .position(|t| t["attempts"][0]["status"] == status)
+        };
+        if let (Some(ok), Some(wait)) = (find("succeeded"), find("waiting_permission")) {
+            break (ok, wait);
+        }
+        assert!(Instant::now() < deadline, "{run}");
+        sleep(Duration::from_millis(80));
+    };
+    assert_success(&a.run(&["daemon", "stop"]));
+    let mut states = ["succeeded"; 2];
+    states[waiting] = "interrupted";
+    let restored = parallel_wait(&a, id, &states);
+    let completed = &restored["tasks"][success]["attempts"][0];
+    assert_eq!(completed["state"]["outcome"], "succeeded");
+    assert!(
+        !a.run(&["runs", "retry", id, completed["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(parallel_start(&a, &project, "mixed"), receipt);
+    let all = json(&a.run(&["--json", "ls"]));
+    assert_eq!(all["agents"].as_array().unwrap().len(), 2);
+}

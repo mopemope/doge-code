@@ -240,6 +240,7 @@ pub struct DaemonDispatcher {
     shutdown: watch::Sender<bool>,
     workspaces: Arc<WorkspaceManager>,
     agents: Arc<AgentManager>,
+    runs: Arc<crate::agent::runs::Runs>,
     schedules: Arc<ScheduleManager>,
     scripts: Arc<ScriptManager>,
     providers: Vec<ProviderStatus>,
@@ -308,6 +309,9 @@ impl DaemonDispatcher {
             RpcMethod::AgentPurge => handlers::agent_purge(agents, params).await,
             RpcMethod::AgentResume => handlers::agent_resume(agents, params).await,
             RpcMethod::AgentEvents => handlers::agent_events(agents, params),
+            RpcMethod::RunStart | RpcMethod::RunList | RpcMethod::RunRetry | RpcMethod::RunStop => {
+                self.runs.call(registered, params).await
+            }
             RpcMethod::ScheduleCreate => handlers::schedule_create(schedules, params).await,
             RpcMethod::ScheduleList => handlers::schedule_list(schedules, params),
             RpcMethod::ScheduleGet => handlers::schedule_get(schedules, params),
@@ -461,7 +465,15 @@ pub(crate) async fn run_daemon_with_cleanup(
     let schedule_loop = Arc::clone(&schedules).spawn_loop(shutdown.subscribe());
     tracing::info!(pid = std::process::id(), "daemon listening");
 
+    let (runs, dispatch_loop) = crate::agent::runs::Runs::start(
+        agents.clone(),
+        workspaces.clone(),
+        scripts.clone(),
+        config.run_concurrency,
+        shutdown.subscribe(),
+    );
     let dispatcher = Arc::new(DaemonDispatcher {
+        runs,
         config,
         started_at,
         shutdown: shutdown.clone(),
@@ -477,6 +489,9 @@ pub(crate) async fn run_daemon_with_cleanup(
         .map(|_| tokio::spawn(maintain_generation(shutdown.subscribe())));
     accept_loop(listener, dispatcher, shutdown.subscribe()).await;
     agents.begin_shutdown();
+    if dispatch_loop.await.is_err() {
+        tracing::warn!("run dispatcher stopped unexpectedly");
+    }
     if trash_task.await.is_err() {
         tracing::warn!(
             error_kind = "task",

@@ -249,6 +249,11 @@ fn on_connection(state: &mut AppState, connection: ConnectionState, fx: &mut Vec
 }
 
 fn on_tick(state: &mut AppState, fx: &mut Vec<Effect>) {
+    if let Some(Dialog::Runs(browser)) = &mut state.dialog
+        && state.status.connection == ConnectionState::Connected
+    {
+        browser.tick(fx);
+    }
     if let Some(Dialog::Handoff(form)) = &mut state.dialog {
         form.ticks_until_armed = form.ticks_until_armed.saturating_sub(1);
     }
@@ -395,6 +400,12 @@ fn on_rpc_done(
     result: Result<serde_json::Value, String>,
     fx: &mut Vec<Effect>,
 ) {
+    if let RequestTag::Runs { token, mutation } = request {
+        if let Some(Dialog::Runs(browser)) = &mut state.dialog {
+            browser.done(token, mutation, result, fx);
+        }
+        return;
+    }
     match result {
         Ok(value) => on_rpc_ok(state, request, value, fx),
         Err(message) => on_rpc_error(state, request, escape_line(&message)),
@@ -463,7 +474,8 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
                 form.error = Some(message.clone());
             }
         }
-        RequestTag::Interrupt { .. }
+        RequestTag::Runs { .. }
+        | RequestTag::Interrupt { .. }
         | RequestTag::Resume { .. }
         | RequestTag::Archive { .. }
         | RequestTag::LoadHistory { .. } => {}
@@ -607,7 +619,8 @@ fn on_rpc_ok(
                 Err(_) => request_snapshot(state, fx, false),
             }
         }
-        RequestTag::Interrupt { .. }
+        RequestTag::Runs { .. }
+        | RequestTag::Interrupt { .. }
         | RequestTag::Resume { .. }
         | RequestTag::Archive { .. }
         | RequestTag::LoadHistory { .. } => {}
@@ -690,6 +703,7 @@ fn on_paste(state: &mut AppState, text: &str) {
                 form.mode_editor()
             }
             Some(Dialog::Handoff(_)) => None,
+            Some(Dialog::Runs(browser)) => browser.editor(),
             Some(Dialog::NewAgent(form)) => form.editor_mut(),
             Some(Dialog::NewWorkspace(form)) => form.editor_mut(),
             Some(Dialog::Permission {
@@ -762,6 +776,10 @@ fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
         'r' => agent_call(state, fx, AGENT_RESUME, |agent_id| RequestTag::Resume {
             agent_id,
         }),
+        'B' => state.open_dialog(Dialog::Runs(Box::new(super::runs::Browser::new(
+            cursor_project(state),
+            fx,
+        )))),
         'H' => open_handoff(state, fx),
         'A' => match state.selected_agent() {
             Some(agent) => {
@@ -1052,6 +1070,13 @@ fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
                 }
                 state.close_dialog();
                 state.focus = Focus::Tree;
+            }
+        }
+        Some(Dialog::Runs(_)) => {
+            if let Some(Dialog::Runs(browser)) = &mut state.dialog
+                && browser.key(key, fx)
+            {
+                state.close_dialog();
             }
         }
         Some(Dialog::Handoff(_)) => handoff_key(state, key, fx),
@@ -4740,6 +4765,101 @@ mod tests {
         assert!(fx.contains(&Effect::LoadSnapshot));
         f.snapshot_with(vec![]);
         f
+    }
+
+    #[test]
+    fn parallel_runs_tui_lost_submit_reuses_request_and_stale_page_cannot_redirect_stop() {
+        use dgc_protocol::ids::{AttemptId, RunId, TaskId, TurnId};
+        use dgc_protocol::methods::{RUN_START, RUN_STOP};
+        let mut f = connected_fixture();
+        let s = &mut f.state;
+        let open = press(s, 'B');
+        let [Effect::Call { request: read, .. }] = open.as_slice() else {
+            panic!("list")
+        };
+        update(
+            s,
+            AppEvent::RpcDone {
+                request: read.clone(),
+                result: Ok(json!({"run":null})),
+            },
+        );
+        press(s, 'n');
+        type_text(s, "main");
+        press_key(s, Key::Tab);
+        update(s, AppEvent::Paste("first".into()));
+        press_key(s, Key::Tab);
+        type_text(s, "second");
+        press_key(s, Key::Tab);
+        let submit = press_key(s, Key::Enter);
+        let [
+            Effect::Call {
+                request,
+                method: RUN_START,
+                params,
+            },
+        ] = submit.as_slice()
+        else {
+            panic!("start")
+        };
+        assert_eq!(params["tasks"], json!(["first", "second"]));
+        assert_eq!(params["project_id"], json!(f.project.id));
+        assert!(press_key(s, Key::Enter).is_empty());
+        update(
+            s,
+            AppEvent::RpcDone {
+                request: request.clone(),
+                result: Err("lost response".into()),
+            },
+        );
+        let retry = press_key(s, Key::Enter);
+        let [
+            Effect::Call {
+                request,
+                method: RUN_START,
+                params: again,
+            },
+        ] = retry.as_slice()
+        else {
+            panic!("resubmit")
+        };
+        assert_eq!(params, again);
+        let id = RunId::generate();
+        let load = update(
+            s,
+            AppEvent::RpcDone {
+                request: request.clone(),
+                result: Ok(json!({"id":id})),
+            },
+        );
+        let [Effect::Call { request, .. }] = load.as_slice() else {
+            panic!("load result")
+        };
+        let attempt = AttemptId::generate();
+        let page = json!({"run":{"id":id,"project_id":f.project.id,"base":"main","base_commit":"abc",
+            "tasks":[{"id":TaskId::generate(),"title":"first","workspace_id":f.workspace.id,
+            "attempts":[{"id":attempt,"agent_id":f.a1.id,"turn_id":TurnId::generate(),"state":{"phase":"running"},"status":"waiting_permission","stop_confirmed":false,"stop_requested":false}]}]}});
+        update(
+            s,
+            AppEvent::RpcDone {
+                request: request.clone(),
+                result: Ok(page),
+            },
+        );
+        assert!(press(s, 'r').is_empty());
+        assert!(press(s, 'x').is_empty());
+        update(
+            s,
+            AppEvent::RpcDone {
+                request: read.clone(),
+                result: Ok(json!({"run":null})),
+            },
+        );
+        assert!(update(s, AppEvent::Paste("Enter".into())).is_empty());
+        let stop = press_key(s, Key::Enter);
+        assert!(
+            matches!(stop.as_slice(),[Effect::Call{method:RUN_STOP,params,..}] if *params==json!({"id":id,"attempt":attempt}))
+        );
     }
 
     #[test]

@@ -1,0 +1,79 @@
+Linux, 124x24, tmux capture-pane, dgc-fake-provider (Claude plan and turn)
+
+B then n, explicit base and two tasks
+┌ dgc ──────────────────────────────┐┌ stream ─────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                             ││select an agent (↑↓, Enter) to see its stream                                        │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   ││      ┌ Runs ────────────────────────────────────────────────────────────────┐       │
+│                                   ││      │Project prj_01a27c3529dd70298c0b027978a60cc1                          │       │
+│                                   ││      │  Base     main                                                       │       │
+│                                   ││      │  Task 1   Review plan                                                │       │
+│                                   ││      │  Task 2   Summarize project                                          │       │
+│                                   ││      │> Provider  Claude   ← → switch                                       │       │
+│                                   ││      │Tab next   Enter on provider to start   Esc back                      │       │
+│                                   ││      └──────────────────────────────────────────────────────────────────────┘       │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   │└─────────────────────────────────────────────────────────────────────────────────────┘
+│                                   │┌ send: queue│steer│interrupt ────────────────────────────────────────────────────────┐
+│                                   ││> press i to type to the selected agent                                              │
+└───────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 0 agents · pending: approvals 0  questions 0  plans 0
+
+After Enter, one pending plan and one success
+┌ dgc ──────────────────────────────┐┌ stream ─────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                             ││select an agent (↑↓, Enter) to see its stream                                        │
+│  ▾ ws dgc/task_01a27c352bbf730abb…││                                                                                     │
+│    ! claude Review plan           ││                                                                                     │
+│  ▾ ws dgc/task_01a27c352bbf730abb…││                                                                                     │
+│    ■ claude Summarize project     ││                                                                                     │
+│                                   ││      ┌ Runs ────────────────────────────────────────────────────────────────┐       │
+│                                   ││      │← older  → newer  ↑↓ attempt  n new  x stop  r retry  Esc close       │       │
+│                                   ││      │run_01a27c352bbf730abbe2fa35a91017e3  main                            │       │
+│                                   ││      │Base 900cf135ffe5497696b6aa87c34e21bb847c754d                         │       │
+│                                   ││      │  T1 #1  waiting for approval  agt_…4ba1e4  Review plan               │       │
+│                                   ││      │› T2 #1  succeeded             agt_…df9a29  Summarize project         │       │
+│                                   ││      │Task     task_01a27c352bbf730abbe2fa318f266ff5                        │       │
+│                                   ││      │Attempt  attempt_01a27c352bbf730abbe2fa32797e7033                     │       │
+│                                   ││      │Workspace ws_01a27c352bbf730abbe2fa2cf9589b16                         │       │
+│                                   ││      └──────────────────────────────────────────────────────────────────────┘       │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   │└─────────────────────────────────────────────────────────────────────────────────────┘
+│                                   │┌ send: queue│steer│interrupt ────────────────────────────────────────────────────────┐
+│                                   ││> press i to type to the selected agent                                              │
+└───────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 2 agents · pending: approvals 0  questions 0  plans 1
+
+After daemon restart, no replay
+┌ dgc ──────────────────────────────┐┌ stream ─────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                             ││select an agent (↑↓, Enter) to see its stream                                        │
+│  ▾ ws dgc/task_01a27c352bbf730abb…││                                                                                     │
+│    ■ claude Review plan           ││                                                                                     │
+│  ▾ ws dgc/task_01a27c352bbf730abb…││                                                                                     │
+│    ■ claude Summarize project     ││                                                                                     │
+│                                   ││      ┌ Runs ────────────────────────────────────────────────────────────────┐       │
+│                                   ││      │← older  → newer  ↑↓ attempt  n new  x stop  r retry  Esc close       │       │
+│                                   ││      │run_01a27c352bbf730abbe2fa35a91017e3  main                            │       │
+│                                   ││      │Base 900cf135ffe5497696b6aa87c34e21bb847c754d                         │       │
+│                                   ││      │  T1 #1  interrupted           agt_…4ba1e4  Review plan               │       │
+│                                   ││      │› T2 #1  succeeded             agt_…df9a29  Summarize project         │       │
+│                                   ││      │Task     task_01a27c352bbf730abbe2fa318f266ff5                        │       │
+│                                   ││      │Attempt  attempt_01a27c352bbf730abbe2fa32797e7033                     │       │
+│                                   ││      │Workspace ws_01a27c352bbf730abbe2fa2cf9589b16                         │       │
+│                                   ││      └──────────────────────────────────────────────────────────────────────┘       │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   ││                                                                                     │
+│                                   │└─────────────────────────────────────────────────────────────────────────────────────┘
+│                                   │┌ send: queue│steer│interrupt ────────────────────────────────────────────────────────┐
+│                                   ││> press i to type to the selected agent                                              │
+└───────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 2 agents · pending: approvals 0  questions 0  plans 0

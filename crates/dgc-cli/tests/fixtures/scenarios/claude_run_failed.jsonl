@@ -1,0 +1,8 @@
+// Synthetic Claude turn with an explicit failure and a clean shutdown.
+{"expect":{"type":"control_request","request_id":"${ANY}","request":{"subtype":"initialize"}}}
+{"capture":"init","path":"/request_id"}
+{"send":{"type":"control_response","response":{"subtype":"success","request_id":"${init}","response":{}}}}
+{"expect":{"type":"user"}}
+{"send":{"type":"system","subtype":"init","session_id":"run-failed","permissionMode":"default"}}
+{"send":{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"run-failed","errors":["Synthetic failure"]}}
+{"expect_eof":true}

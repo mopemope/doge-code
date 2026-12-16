@@ -197,7 +197,18 @@ A durable Starting claim precedes launch. Recovery marks Starting and
 Running attempts for review without dispatch. Shutdown confirmation is
 independent of the turn result. Only a confirmed, failed attempt can be
 replaced by an explicitly reserved retry. The existing single-agent CLI
-does not create runs. Run scheduling and user commands follow separately.
+does not create runs.
+
+`agent/runs.rs` owns a FIFO dispatcher for user-only `run.start`, `run.list`,
+`run.stop` and `run.retry`. It reserves the inputs and a single resolved
+commit before queueing. Only a new reservation produces dispatch tickets.
+Recovery interrupts queued work without rebuilding tickets. The dispatcher
+checks the global slot count before each launch and waits for actor removal
+when full. It holds the per-workspace start gate, then the script start gate
+for final checkout checks and registration. The ledger lock never spans Git
+or an await. Run agents are one-turn roots with dgc MCP disabled. A retry
+requires a confirmed failure and rechecks the same clean branch and commit.
+`run.list` returns one run per page with sibling cursors and omits prompt bodies.
 
 Since protocol 8, the daemon separates `permission.list` summaries from `permission.get`
 details. List pages use the last returned permission ID as an exclusive

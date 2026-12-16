@@ -87,6 +87,9 @@ pub fn is_mutating(method: &str) -> bool {
             | AGENT_INTERRUPT
             | AGENT_RESUME
             | AGENT_ARCHIVE
+            | dgc_protocol::methods::RUN_START
+            | dgc_protocol::methods::RUN_STOP
+            | dgc_protocol::methods::RUN_RETRY
             | PERMISSION_RESPOND
             | WORKSPACE_CREATE
             | WORKSPACE_ARCHIVE

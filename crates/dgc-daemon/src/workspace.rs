@@ -316,6 +316,29 @@ pub struct WorkspaceManager {
     write_lock: Mutex<()>,
 }
 
+async fn resolve_commit(root: &Path, base: &str) -> Result<String, WorkspaceError> {
+    validate_ref_text("base ref", base)?;
+    let commit_ref = format!("{base}^{{commit}}");
+    let resolved = git(
+        root,
+        &[
+            os("rev-parse"),
+            os("--verify"),
+            os("--quiet"),
+            os(&commit_ref),
+        ],
+    )
+    .await?;
+    let commit = resolved.stdout.trim().to_owned();
+    if !resolved.success || commit.is_empty() {
+        return Err(WorkspaceError::invalid(format!(
+            "base ref {base} does not resolve to a commit"
+        )));
+    }
+
+    Ok(commit)
+}
+
 impl WorkspaceManager {
     pub fn new(store: Arc<Store>, worktrees_dir: PathBuf) -> Self {
         Self {
@@ -401,6 +424,73 @@ impl WorkspaceManager {
         &self,
         params: WorkspaceCreateParams,
     ) -> Result<Workspace, WorkspaceError> {
+        self.create_with_id(params, None).await
+    }
+
+    pub(crate) async fn run_base(
+        &self,
+        project: &ProjectId,
+        base: &str,
+    ) -> Result<String, WorkspaceError> {
+        let record = self
+            .store
+            .get_project(project)
+            .map_err(store_error)?
+            .ok_or_else(|| WorkspaceError::NotFound("project missing".into()))?;
+        resolve_commit(&record.path, base).await
+    }
+
+    pub(crate) async fn check_run_checkout(
+        &self,
+        id: &WorkspaceId,
+        base: &str,
+        branch: &str,
+    ) -> Result<(), WorkspaceError> {
+        let _guard = self.write_lock.lock().await;
+        let ws = self.get_workspace(id)?;
+        if ws.state != WorkspaceState::Active
+            || !ws.owned
+            || ws.isolation != Isolation::Worktree
+            || !is_managed_path(&ws.path, &self.worktrees_dir)
+            || ws.base_ref.as_deref() != Some(base)
+            || ws.branch.as_deref() != Some(branch)
+            || resolve_commit(&ws.path, "HEAD").await? != base
+        {
+            return Err(WorkspaceError::InvalidState(
+                "run checkout no longer matches its base".into(),
+            ));
+        }
+        let head = git(&ws.path, &[os("symbolic-ref"), os("--quiet"), os("HEAD")]).await?;
+        if !head.success || head.stdout.trim() != format!("refs/heads/{branch}") {
+            return Err(WorkspaceError::InvalidState("run branch changed".into()));
+        }
+        match self.plan_removal(&ws, false).await? {
+            Removal::Remove(plan)
+                if plan.exists
+                    && plan.registered
+                    && plan.branch_to_delete.as_deref() == Some(branch) =>
+            {
+                Ok(())
+            }
+            _ => Err(WorkspaceError::InvalidState(
+                "not the registered run worktree".into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn create_reserved(
+        &self,
+        params: WorkspaceCreateParams,
+        id: WorkspaceId,
+    ) -> Result<Workspace, WorkspaceError> {
+        self.create_with_id(params, Some(id)).await
+    }
+
+    async fn create_with_id(
+        &self,
+        params: WorkspaceCreateParams,
+        reserved: Option<WorkspaceId>,
+    ) -> Result<Workspace, WorkspaceError> {
         let _guard = self.write_lock.lock().await;
         let project = self
             .store
@@ -409,7 +499,7 @@ impl WorkspaceManager {
             .ok_or_else(|| {
                 WorkspaceError::NotFound(format!("unknown project {}", params.project_id))
             })?;
-        let workspace = match params.isolation {
+        let mut workspace = match params.isolation {
             Isolation::Local => {
                 if params.branch.is_some() || params.base_ref.is_some() || params.slug.is_some() {
                     return Err(WorkspaceError::invalid(
@@ -427,8 +517,13 @@ impl WorkspaceManager {
             }
             Isolation::Worktree => self.create_worktree(&project, &params).await?,
         };
+        let run_owned = reserved.is_some();
+        if let Some(id) = reserved {
+            workspace.id = id;
+        }
         if let Err(err) = self.store.put_workspace(&workspace) {
-            if workspace.owned {
+            // A reserved task retains its checkout even on a storage fault.
+            if workspace.owned && !run_owned {
                 // Do not leave an unrecorded worktree behind.
                 if let Err(cleanup) = self.remove_owned_worktree(&project, &workspace).await {
                     tracing::warn!(error = %cleanup, "could not roll back worktree after store failure");
@@ -487,23 +582,7 @@ impl WorkspaceManager {
                 "branch {branch} already exists"
             )));
         }
-        let commit_ref = format!("{base}^{{commit}}");
-        let resolved = git(
-            &root,
-            &[
-                os("rev-parse"),
-                os("--verify"),
-                os("--quiet"),
-                os(&commit_ref),
-            ],
-        )
-        .await?;
-        let commit = resolved.stdout.trim().to_owned();
-        if !resolved.success || commit.is_empty() {
-            return Err(WorkspaceError::invalid(format!(
-                "base ref {base} does not resolve to a commit"
-            )));
-        }
+        let commit = resolve_commit(&root, base).await?;
 
         let key = repo_key(project);
         ensure_private_dir(&self.worktrees_dir).map_err(|err| {

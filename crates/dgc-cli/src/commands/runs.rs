@@ -1,0 +1,129 @@
+use super::{CliResult, agent::Provider, connect, stdout::write_line};
+use crate::output::{escape_json_line, escape_line};
+use dgc_protocol::{
+    ids::{AttemptId, ProjectId, RunId},
+    methods::{RUN_LIST, RUN_RETRY, RUN_START, RUN_STOP},
+    run::{RunAction, RunPage, StartRun},
+};
+use serde_json::{Value, json};
+use std::process::ExitCode;
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Use one explicit base and repeat --task once per independent prompt.
+    Start {
+        #[arg(long)]
+        project: ProjectId,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long, value_enum)]
+        provider: Provider,
+        #[arg(long = "task", required = true)]
+        tasks: Vec<String>,
+    },
+    /// List runs, newest first.
+    Ls,
+    /// Show task and attempt history.
+    Show { id: RunId },
+    /// Stop only the current attempt of one task.
+    Stop { id: RunId, attempt: AttemptId },
+    /// Retry a confirmed failure in its clean worktree.
+    Retry { id: RunId, attempt: AttemptId },
+}
+
+pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
+    let mut client = connect().await?;
+    let (method, params) = match command {
+        Command::Start {
+            project,
+            base,
+            request_id,
+            provider,
+            tasks,
+        } => (
+            RUN_START,
+            serde_json::to_value(StartRun {
+                project_id: project,
+                base,
+                request_id,
+                provider: provider.into(),
+                tasks,
+            })?,
+        ),
+        Command::Stop { id, attempt } => {
+            (RUN_STOP, serde_json::to_value(RunAction { id, attempt })?)
+        }
+        Command::Retry { id, attempt } => {
+            (RUN_RETRY, serde_json::to_value(RunAction { id, attempt })?)
+        }
+        Command::Show { .. } | Command::Ls => {
+            let mut id = match command {
+                Command::Show { id } => Some(id),
+                _ => None,
+            };
+            let single = id.is_some();
+            let mut runs = Vec::new();
+            loop {
+                let page: RunPage = client.call(RUN_LIST, &json!({"id":id})).await?;
+                if let Some(run) = page.run {
+                    if json {
+                        runs.push(run);
+                    } else {
+                        write_line!(
+                            "{}  {} @ {}",
+                            run.id,
+                            escape_line(&run.origin.base),
+                            escape_line(&run.origin.base_commit)
+                        )?;
+                        for task in run.tasks {
+                            write_line!(
+                                "  {}  {}  {}",
+                                task.id,
+                                task.workspace_id,
+                                escape_line(&task.title)
+                            )?;
+                            for view in task.attempts {
+                                let a = view.attempt;
+                                write_line!(
+                                    "    {}  {}  {}  {}{}",
+                                    a.id,
+                                    a.agent_id,
+                                    a.turn_id,
+                                    view.status.label(),
+                                    if !a.stop_confirmed && a.stop_requested {
+                                        " (stop unconfirmed)"
+                                    } else {
+                                        ""
+                                    }
+                                )?;
+                            }
+                        }
+                    }
+                }
+                if single || page.older.is_none() {
+                    break;
+                }
+                id = page.older;
+            }
+            if json {
+                let data = if single {
+                    serde_json::to_value(runs.first())?
+                } else {
+                    json!({"runs":runs})
+                };
+                write_line!("{}", escape_json_line(&data.to_string()))?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let receipt: Value = client.call(method, &params).await?;
+    let id: RunId = serde_json::from_value(receipt["id"].clone())?;
+    if json {
+        write_line!("{}", escape_json_line(&receipt.to_string()))?;
+    } else {
+        write_line!("{id}")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}

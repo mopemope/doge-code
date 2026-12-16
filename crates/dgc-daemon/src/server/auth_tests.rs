@@ -39,6 +39,14 @@ fn fixture(root: &Path) -> (DaemonDispatcher, Arc<Store>) {
         Arc::new(ScriptManager::new(&paths.state_dir, workspaces.clone()).expect("scripts"));
     (
         DaemonDispatcher {
+            runs: crate::agent::runs::Runs::start(
+                agents.clone(),
+                workspaces.clone(),
+                scripts.clone(),
+                2,
+                watch::channel(false).1,
+            )
+            .0,
             config,
             started_at: now_rfc3339(),
             shutdown: watch::channel(false).0,
@@ -81,6 +89,10 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         AGENT_HANDOFF,
         AGENT_PURGE,
         AGENT_RESUME,
+        RUN_START,
+        RUN_LIST,
+        RUN_RETRY,
+        RUN_STOP,
         SCHEDULE_CREATE,
         SCHEDULE_PAUSE,
         SCHEDULE_RESUME,

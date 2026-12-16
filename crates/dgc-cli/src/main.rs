@@ -48,6 +48,11 @@ enum Command {
         #[command(subcommand)]
         command: commands::profile::ProfileCommand,
     },
+    /// Start and inspect independent tasks in separate worktrees.
+    Runs {
+        #[command(subcommand)]
+        command: commands::runs::Command,
+    },
     /// Schedule new agents to run on a cron expression.
     Schedule {
         #[command(subcommand)]
@@ -87,6 +92,7 @@ async fn main() -> ExitCode {
         Some(Command::Handoff(command)) => commands::handoff::run(command, cli.json).await,
         Some(Command::Agent(command)) => commands::agent::run(command, cli.json).await,
         Some(Command::Profile { command }) => commands::profile::run(command, cli.json).await,
+        Some(Command::Runs { command }) => commands::runs::run(command, cli.json).await,
         Some(Command::Schedule { command }) => commands::schedule::run(command, cli.json).await,
         Some(Command::Heartbeat { command }) => {
             commands::schedule::heartbeat(command, cli.json).await
