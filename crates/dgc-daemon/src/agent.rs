@@ -58,6 +58,7 @@ use tracing::{info, warn};
 
 mod actor;
 mod ledger;
+pub(crate) mod runs;
 
 use self::actor::{Command, Launch, Start, run_actor};
 use crate::config::{DaemonConfig, ProfileConfig};
@@ -378,6 +379,7 @@ impl LogCache {
 /// State shared by the manager and every actor.
 struct Shared {
     ledger: Mutex<()>,
+    slot_changed: tokio::sync::Notify,
     store: Arc<Store>,
     agents_dir: PathBuf,
     events_max_bytes: u64,
@@ -669,6 +671,7 @@ impl Shared {
 
     fn unregister_live(&self, live: &mut HashMap<AgentId, mpsc::Sender<Command>>, id: &AgentId) {
         live.remove(id);
+        self.slot_changed.notify_one();
         lock(&self.logs).mark_not_live(id);
     }
 
@@ -920,6 +923,7 @@ impl AgentManager {
         Self {
             shared: Arc::new(Shared {
                 ledger: Mutex::new(()),
+                slot_changed: tokio::sync::Notify::new(),
                 store,
                 agents_dir: paths.state_dir.join(AGENTS_DIR),
                 events_max_bytes: config.events_max_bytes,

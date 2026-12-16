@@ -183,6 +183,59 @@ handoffs in other workspaces proceed independently. Scheduled launches and
 script starts in every workspace wait for a running archive to finish. A
 handoff preview (`--dry-run`) can proceed while its source is available.
 
+## Parallel runs
+
+Use `dgc runs` for independent tasks in a registered Git project. Each task
+gets its own managed worktree, branch (`dgc/<task-id>`) and root agent. The
+daemon resolves the required base once, so a branch moving while tasks are
+queued never changes their starting commit. Local uncommitted changes in
+the original checkout are excluded.
+
+```sh
+dgc runs start --project "$PROJECT" --base refs/heads/main --provider claude \
+  --request-id review-42 --task 'Check the CLI help' --task 'Review the parser'
+dgc runs ls
+dgc runs show "$RUN"
+dgc runs show "$RUN" --json
+dgc runs stop "$RUN" "$ATTEMPT"
+dgc runs retry "$RUN" "$FAILED_ATTEMPT"
+```
+
+- Supply 1–32 nonempty prompts with repeated `--task`. The provider is
+  `claude` (manual) or `codex` (workspace-write). Run agents have no dgc MCP
+  server. Only the user can start, inspect, stop or retry a run through these RPCs.
+- Start returns the run ID immediately after reservation. Use the same
+  `--request-id` (up to 256 bytes) and identical inputs to recover a lost
+  receipt. Reusing the ID with different inputs fails. A new ID starts new work.
+- The daemon runs up to two attempts across all runs. Set the top-level
+  `run_concurrency = 1` in `config.toml` to lower the limit. Restart with
+  `dgc daemon stop` after upgrading or changing the setting. Waiting for
+  approval or for process shutdown still occupies a slot.
+- `ls` lists runs newest first. `show` includes the pinned commit, each task's
+  workspace, and every attempt with its agent, turn and status. IDs are
+  reserved before a workspace or process exists. Use `dgc logs AGENT` for
+  output, `dgc permit ls` for pending requests and `dgc workspace ls` for paths.
+  With `--json`, mutations return `{"id":"run_…"}`, `ls` returns a `runs` array
+  inside an object and `show` returns one run. Attempt records include
+  `state`, `status`, `stop_requested` and `stop_confirmed`.
+- Stop targets one current attempt. A turn result alone cannot release its
+  slot. After restart, unlaunched queued tasks are interrupted, uncertain
+  launches and results need review, and nothing is resent automatically.
+  An unconfirmed stop continues to count against the limit.
+- Retry accepts only the latest failed attempt after confirmed shutdown.
+  It starts a fresh agent in the original checkout. The branch and HEAD must
+  still match the recorded branch and base. Running agents or scripts,
+  pending changes and untracked files block reuse. Inspect and preserve
+  any work first. Failure and cancellation keep the worktree and history.
+
+In the TUI select a project and press `B` to browse runs, then `n` to start
+two tasks. Enter the base and both prompts, moving with Tab. Choose the
+provider with Left/Right and press Enter on that field to start. In the
+browser, Left/Right moves between runs and Up/Down selects an attempt.
+Use `x` to stop or `r` to retry, then Enter to confirm or Esc to cancel.
+Esc closes the browser. Review pending requests from the tree with `p`.
+See the [recorded run and restart](docs/orchestrator/parallel-runs-screen.txt).
+
 ## Agents
 
 - `dgc run --workspace ID [--provider claude|codex] [--profile NAME] [--model M] [--mode MODE]
@@ -718,6 +771,7 @@ Keys in the tree:
 | `i` | type to the selected agent |
 | `n` | new agent in the selected workspace (form: profile, provider, model, mode, title, prompt) |
 | `w` | new workspace in the selected project (local, or worktree with branch and optional base) |
+| `B` | browse runs or start two independent tasks in the selected project |
 | `H` | preview and confirm a handoff of the selected agent |
 | `x` | interrupt the selected agent (discards its queued messages) |
 | `r` | resume a stopped or failed agent |
@@ -866,7 +920,7 @@ experiments).
 | Schedule and heartbeat records | `$XDG_STATE_HOME/dgc/schedules/` |
 | Workspace script output | `$XDG_STATE_HOME/dgc/scripts/` |
 | Trusted `dgc.json` snapshots | `$XDG_STATE_HOME/dgc/script-trust/` |
-| Config (`claude_path`, `codex_path`, `events_max_bytes`, `max_agent_depth`, `archived_retention_days`, `profiles`) | `$XDG_CONFIG_HOME/dgc/config.toml` |
+| Config (`claude_path`, `codex_path`, `events_max_bytes`, `run_concurrency`, `max_agent_depth`, `archived_retention_days`, `profiles`) | `$XDG_CONFIG_HOME/dgc/config.toml` |
 | Managed worktrees | `$XDG_DATA_HOME/dgc/worktrees` (`~/.local/share/dgc/worktrees`) |
 
 The daemon's run ledger stores request IDs, task inputs (including prompts)

@@ -1,11 +1,13 @@
 //! Durable run records. Task order and prompt bytes are significant.
 use crate::event::TurnOutcome;
-use crate::ids::{AgentId, AttemptId, RunId, TaskId, TurnId};
+use crate::ids::{AgentId, AttemptId, ProjectId, RunId, TaskId, TurnId, WorkspaceId};
 use crate::methods::AgentCreateParams;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RunOrigin>,
     pub id: RunId,
     pub request_id: String,
     pub tasks: Vec<Task>,
@@ -38,4 +40,89 @@ pub enum AttemptState {
     Running,
     Finished { outcome: TurnOutcome },
     NeedsReview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOrigin {
+    pub project_id: ProjectId,
+    pub base: String,
+    pub base_commit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartRun {
+    pub request_id: String,
+    pub project_id: ProjectId,
+    pub base: String,
+    pub provider: crate::model::ProviderKind,
+    pub tasks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunAction {
+    pub id: RunId,
+    pub attempt: AttemptId,
+}
+
+/// One run per page. Do not send the stored prompts or other launch inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPage {
+    pub run: Option<RunView>,
+    pub older: Option<RunId>,
+    pub newer: Option<RunId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunView {
+    pub id: RunId,
+    #[serde(flatten)]
+    pub origin: RunOrigin,
+    pub tasks: Vec<TaskView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskView {
+    pub id: TaskId,
+    pub title: String,
+    pub workspace_id: WorkspaceId,
+    pub attempts: Vec<AttemptView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptView {
+    #[serde(flatten)]
+    pub attempt: Attempt,
+    pub status: AttemptStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptStatus {
+    Queued,
+    Starting,
+    Running,
+    WaitingPermission,
+    Stopping,
+    Succeeded,
+    Failed,
+    Interrupted,
+    NeedsReview,
+}
+
+impl AttemptStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::WaitingPermission => "waiting for approval",
+            Self::Stopping => "waiting for stop",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::NeedsReview => "outcome unknown (review)",
+        }
+    }
 }

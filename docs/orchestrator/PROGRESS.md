@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-16 PR 3。PR 2（#204）のマージ後の develop `cd4062d` から `codex/parallel-runs` を分岐。WP11/12 はロードマップ上の計画で、複数待機や一括起動の独立した実装はこの時点では未収録。既存の WorkspaceManager、AgentManager、PR 1 の承認中継と PR 2 の台帳を利用。MCP の子、プロファイル、スケジュールの権限や待機方法は変更しない。
+  - 受入条件は利用者が指定した共通 base の独立した作業が 2 件並行し、承認待ちと停止確認待ちを含む上限を守り、別作業を停止せず再起動後も履歴を確認できること。daemon の `agent/runs.rs` が起動と枠管理、workspace が git の照合、CLI の `runs` と TUI の `B` が開始・閲覧・停止・再試行を担当。
+  - `bash scripts/verify.sh test parallel_runs` で 8 件、`test socket_auth` で 21 件通過。偽 Claude で 2 件の承認待ち、1 枠への制限、base の移動、停止対象の分離、別 agent の稼働・未追跡・staged・コミット済みの変更による再試行拒否、再送と復旧を確認。起動直後の停止信号を取りこぼす競合を修正した。[Linux 端末記録](parallel-runs-screen.txt)。実 Claude / Codex は未確認。
+  - 次は PR 4。まず 2 件起動 → 一方は承認待ち → 他方の結果確認 → 再起動 → 復元した差分の確認をテストにする。開始コミット、検証証跡、利用量、指摘の下書きと送信時の再照合を扱う。
+
 - 2026-12-16 PR 2。PR 1（#203）マージ後の develop `2807f1b` から `codex/turn-ledger` を分岐。受入条件は今回のターンに明示された結果だけを採用し、応答喪失や再起動でも同じ予約から二重起動しないこと。
   - provider と actor は TurnId と終了理由、protocol とイベントログは旧履歴の読み込み、store と AgentManager は Run / Task / Attempt の予約・起動・停止・復旧を担当。旧履歴・不明な終了は成功にしない。CLI / TUI のイベント表示を更新。[Linux 端末記録](turn-ledger-screen.txt)。
   - `verify.sh test ledger`、`test turn`、`test interrupt` で偽プロバイダとテスト用セッションを使用。古い試行の遅延完了、停止前後、保存失敗、応答喪失、ランタイムの破棄からの復旧を対象とした。Linux では隔離した daemon と偽 Claude でプラン確認待ちを作り、同じ agent / turn の合成 Running レコードを保存して daemon を SIGKILL。再起動後に要確認、停止未確認、結果不明 1 件、承認取消、再送なしを確認した。実 Claude / Codex は未確認。
@@ -180,6 +185,8 @@
 ## 決定事項
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-16 PR 3。利用者の指定により再試行は停止を確認し、元の worktree がクリーンな場合だけ再利用する。予約前と実行直前に再確認し、新しい試行に別 agent / turn を割り当てる。タスクは独立したものだけ。起動待ちは再起動で中断し、起動済みで成否不明の試行は要確認。起動枠は daemon 全体で 2、設定 `run_concurrency = 1` で縮小する。プロトコル 9 に利用者専用 RPC を追加。CLI は 1〜32 件、TUI の新規入力は 2 件。Run の root に dgc MCP は付けず、Claude manual / Codex workspace-write を明示する。
 
 - 2026-12-16 PR 2。ソケットプロトコル 9 でイベントに `turn_id` と終了時の `outcome` を追加。更新時は `dgc daemon stop` で旧 daemon を停止する。予約時は型付き入力で省略時の既定値とラベル順を正規化し、タスク順とプロンプトの空白は保持。予約の戻り値は RunId。処理中に落ちた試行は要確認にし、turn の終了とプロセスの停止確認を分ける。エージェントの purge では入力を含む台帳を削除しない。
 

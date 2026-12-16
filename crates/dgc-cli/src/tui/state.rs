@@ -871,6 +871,7 @@ pub enum PermissionNotice {
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    Runs(Box<super::runs::Browser>),
     Permission {
         permission: PendingPermission,
         draft: QuestionDraft,

@@ -397,6 +397,12 @@ impl ScriptManager {
         })
     }
 
+    pub(crate) fn has_running(&self, id: &WorkspaceId) -> bool {
+        self.runs()
+            .get(id)
+            .is_some_and(|runs| runs.values().any(Run::running))
+    }
+
     pub(crate) async fn exclude_starts(&self) -> RwLockWriteGuard<'_, bool> {
         self.start_gate.write().await
     }

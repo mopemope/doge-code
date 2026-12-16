@@ -33,7 +33,7 @@ use crate::server::ConnCtx;
 use crate::workspace::WorkspaceManager;
 
 /// Decode request params. A missing (`null`) params value counts as `{}`.
-fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+pub(crate) fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     let params = if params.is_null() { json!({}) } else { params };
     serde_json::from_value(params).map_err(|err| {
         let detail = crate::clip_error_detail(&err.to_string());
@@ -41,7 +41,7 @@ fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     })
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<Value, RpcError> {
+pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Value, RpcError> {
     serde_json::to_value(value)
         .map_err(|err| RpcError::new(INTERNAL, format!("cannot encode result: {err}")))
 }

@@ -26,6 +26,8 @@ pub enum ConfigError {
     InvalidProfile { name: String, reason: String },
     #[error("max_agent_depth must be in 1..=8, got {0}")]
     InvalidAgentDepth(u32),
+    #[error("run_concurrency must be 1 or 2")]
+    InvalidConcurrency,
     #[error("archived_retention_days must be in 1..=3650, got {0}")]
     InvalidArchivedRetentionDays(u32),
 }
@@ -78,6 +80,7 @@ pub struct DaemonConfig {
     pub events_max_bytes: u64,
     /// Maximum nesting depth of a child agent.
     pub max_agent_depth: u32,
+    pub run_concurrency: usize,
     /// Automatically purge archived records older than this many days.
     pub archived_retention_days: Option<u32>,
     /// Named launch settings, ordered by name.
@@ -92,6 +95,7 @@ impl Default for DaemonConfig {
             codex_path: None,
             events_max_bytes: DEFAULT_EVENTS_MAX_BYTES,
             max_agent_depth: 3,
+            run_concurrency: 2,
             archived_retention_days: None,
             profiles: BTreeMap::new(),
         }
@@ -121,6 +125,9 @@ impl DaemonConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=2).contains(&self.run_concurrency) {
+            return Err(ConfigError::InvalidConcurrency);
+        }
         if !(1..=dgc_protocol::MAX_AGENT_DEPTH).contains(&self.max_agent_depth) {
             return Err(ConfigError::InvalidAgentDepth(self.max_agent_depth));
         }

@@ -473,7 +473,7 @@ fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     }
     let hints = match state.focus {
         Focus::Tree => {
-            "\u{2191}\u{2193} move  Enter open  i type  n agent  w workspace  p permission  \
+            "\u{2191}\u{2193} move  Enter open  i type  n agent  B runs  w workspace  p permission  \
              H handoff  x stop  r resume  A archive  R refresh  Tab mode  q quit"
         }
         Focus::Input => "Enter send  Tab mode  PgUp/PgDn scroll  Esc back",
@@ -558,6 +558,7 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
             ),
             cursor: None,
         },
+        Dialog::Runs(browser) => runs_body(browser, inner_width, max_inner_height),
         Dialog::Handoff(form) => handoff_body(state, form, (area.width, area.height)),
         Dialog::NewAgent(form) => agent_body(form, inner_width),
         Dialog::NewWorkspace(form) => workspace_body(form, inner_width),
@@ -894,6 +895,114 @@ fn field_line(
         Line::from(vec![Span::styled(prefix.clone(), style), value]),
         prefix.len() + cursor,
     )
+}
+
+fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> DialogBody {
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    if let Some(error) = &browser.error {
+        lines.push(Line::styled(
+            truncate_cols(error, width),
+            Style::default().fg(DANGER),
+        ));
+    }
+    if let Some(form) = &browser.form {
+        if let Some(project) = &browser.project {
+            lines.push(Line::from(format!("Project {project}")));
+        }
+        for (i, label) in ["Base", "Task 1", "Task 2"].into_iter().enumerate() {
+            let (line, col) =
+                field_line(label, &form.fields[i], i == form.focus, "required", width);
+            if i == form.focus {
+                cursor = Some((lines.len(), col));
+            }
+            lines.push(line);
+        }
+        lines.push(Line::from(format!(
+            "{}Provider  {}   ← → switch",
+            if form.focus == 3 { "> " } else { "  " },
+            if form.codex { "Codex" } else { "Claude" }
+        )));
+        lines.push(Line::styled(
+            "Tab next   Enter on provider to start   Esc back",
+            dim(),
+        ));
+    } else {
+        if let Some((method, action)) = &browser.confirmation {
+            lines.push(Line::styled(
+                format!("{method} {}?", action.attempt),
+                Style::default().fg(WARN),
+            ));
+            lines.push(Line::from("Enter confirm   Esc cancel"));
+        } else {
+            lines.push(Line::styled(
+                "← older  → newer  ↑↓ attempt  n new  x stop  r retry  Esc close",
+                dim(),
+            ));
+        }
+        match &browser.page {
+            None => lines.push(Line::from("Loading runs…")),
+            Some(page) => {
+                if let Some(run) = &page.run {
+                    lines.push(Line::styled(
+                        format!("{}  {}", run.id, escape_line(&run.origin.base)),
+                        bold(),
+                    ));
+                    lines.push(Line::from(format!(
+                        "Base {}",
+                        escape_line(&run.origin.base_commit)
+                    )));
+                    let rows: Vec<_> = run
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(i, t)| {
+                            t.attempts
+                                .iter()
+                                .enumerate()
+                                .map(move |(j, a)| (i, j, t, a))
+                        })
+                        .collect();
+                    let room = height.saturating_sub(lines.len() + 3).max(1);
+                    let first = (browser.selected + 1).saturating_sub(room);
+                    for (idx, (i, j, t, a)) in rows.iter().enumerate().skip(first).take(room) {
+                        let text = format!(
+                            "{} T{} #{}  {:<21} {}  {}",
+                            if idx == browser.selected { "›" } else { " " },
+                            i + 1,
+                            j + 1,
+                            a.status.label(),
+                            short_id(&a.attempt.agent_id),
+                            escape_line(&t.title)
+                        );
+                        lines.push(Line::styled(
+                            truncate_cols(&text, width),
+                            if idx == browser.selected {
+                                bold().fg(ACCENT)
+                            } else {
+                                Style::default()
+                            },
+                        ));
+                    }
+                    if let Some((_, _, task, view)) = rows.get(browser.selected) {
+                        lines.push(Line::from(format!("Task     {}", task.id)));
+                        lines.push(Line::from(format!("Attempt  {}", view.attempt.id)));
+                        lines.push(Line::from(format!("Workspace {}", task.workspace_id)));
+                    }
+                } else {
+                    lines.push(Line::from(
+                        "No runs yet. Select a project and press B, then n.",
+                    ));
+                }
+            }
+        }
+    }
+    DialogBody {
+        title: " Runs ",
+        border: ACCENT,
+        lines,
+        cursor,
+    }
 }
 
 fn agent_body(form: &NewAgentForm, width: usize) -> DialogBody {
