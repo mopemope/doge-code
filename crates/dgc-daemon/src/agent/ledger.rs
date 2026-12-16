@@ -1,0 +1,349 @@
+//! Only the daemon holding the instance lock writes runs. Each mutation
+//! replaces one complete record. Lock order: live -> ledger, never across await.
+use super::{
+    AgentError, AgentManager, Command, CreateOptions, SESSION_SHUTDOWN_GRACE, Shared, lock,
+};
+use dgc_protocol::event::TurnOutcome;
+use dgc_protocol::ids::{AgentId, AttemptId, RunId, TaskId, TurnId};
+use dgc_protocol::methods::AgentCreateParams;
+use dgc_protocol::run::{Attempt, AttemptState, Run, Task};
+use tokio::sync::oneshot;
+
+#[derive(Clone)]
+pub(super) struct Binding {
+    pub run_id: RunId,
+    pub attempt: Attempt,
+}
+
+fn reserved() -> Attempt {
+    Attempt {
+        id: AttemptId::generate(),
+        agent_id: AgentId::generate(),
+        turn_id: TurnId::generate(),
+        state: AttemptState::Reserved,
+        stop_requested: false,
+        stop_confirmed: false,
+    }
+}
+
+fn invalid(state: &str) -> AgentError {
+    AgentError::InvalidState {
+        state: state.to_owned(),
+    }
+}
+
+fn unavailable(_: crate::store::StoreError) -> AgentError {
+    // Deserialization errors can contain prompt fragments.
+    AgentError::Storage("run ledger unavailable".into())
+}
+
+impl Shared {
+    fn read_run(&self, id: &RunId) -> Result<Run, AgentError> {
+        let run = self
+            .store
+            .get_run(id)
+            .map_err(unavailable)?
+            .ok_or(AgentError::NotFound("run"))?;
+        if run.id != *id {
+            return Err(invalid("run_id_mismatch"));
+        }
+        Ok(run)
+    }
+
+    fn change_attempt<T>(
+        &self,
+        run_id: &RunId,
+        id: &AttemptId,
+        change: impl FnOnce(&mut Attempt) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        let _guard = lock(&self.ledger);
+        let mut run = self.read_run(run_id)?;
+        let current = run
+            .tasks
+            .iter_mut()
+            .filter_map(|task| task.attempts.last_mut())
+            .find(|a| a.id == *id)
+            .ok_or(AgentError::NotFound("current attempt"))?;
+        let before = current.clone();
+        let result = change(current)?;
+        if *current != before {
+            self.store.put_run(&run).map_err(unavailable)?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn recover_runs(&self) -> Result<(), AgentError> {
+        let _guard = lock(&self.ledger);
+        for mut run in self.store.list_runs().map_err(unavailable)? {
+            let mut changed = false;
+            for a in run
+                .tasks
+                .iter_mut()
+                .filter_map(|task| task.attempts.last_mut())
+            {
+                if matches!(a.state, AttemptState::Starting | AttemptState::Running) {
+                    a.state = AttemptState::NeedsReview;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.store.put_run(&run).map_err(unavailable)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Binding {
+    fn update<T>(
+        &self,
+        shared: &Shared,
+        change: impl FnOnce(&mut Attempt) -> T,
+    ) -> Result<T, AgentError> {
+        shared.change_attempt(&self.run_id, &self.attempt.id, |a| {
+            if a.agent_id != self.attempt.agent_id || a.turn_id != self.attempt.turn_id {
+                return Err(invalid("attempt_target_changed"));
+            }
+            Ok(change(a))
+        })
+    }
+
+    pub(super) fn can_dispatch(&self, shared: &Shared) -> Result<bool, AgentError> {
+        self.update(shared, |a| {
+            a.state == AttemptState::Starting && !a.stop_requested
+        })
+    }
+
+    pub(super) fn running(&self, shared: &Shared) -> Result<bool, AgentError> {
+        self.update(shared, |a| {
+            if a.state != AttemptState::Starting || a.stop_requested {
+                return false;
+            }
+            a.state = AttemptState::Running;
+            true
+        })
+    }
+
+    pub(super) fn finish(
+        &self,
+        shared: &Shared,
+        turn: &TurnId,
+        outcome: TurnOutcome,
+    ) -> Result<TurnOutcome, AgentError> {
+        if *turn != self.attempt.turn_id {
+            return Err(invalid("wrong_turn"));
+        }
+        self.update(shared, |a| {
+            let result = match a.state {
+                AttemptState::Starting | AttemptState::Running if a.stop_requested => {
+                    TurnOutcome::Interrupted
+                }
+                AttemptState::Running => outcome,
+                AttemptState::Starting if outcome == TurnOutcome::Failed => TurnOutcome::Failed,
+                _ => TurnOutcome::Unknown,
+            };
+            if matches!(a.state, AttemptState::Starting | AttemptState::Running) {
+                a.state = if result == TurnOutcome::Unknown {
+                    AttemptState::NeedsReview
+                } else {
+                    AttemptState::Finished { outcome: result }
+                };
+            }
+            result
+        })
+    }
+
+    /// A dropped actor, timeout or failed write is never evidence of success.
+    pub(super) fn lost(&self, shared: &Shared) {
+        if self
+            .update(shared, |a| {
+                if matches!(a.state, AttemptState::Starting | AttemptState::Running) {
+                    a.state = AttemptState::NeedsReview;
+                }
+            })
+            .is_err()
+        {
+            tracing::warn!(agent_id=%self.attempt.agent_id,"cannot record uncertain attempt");
+        }
+    }
+
+    pub(super) fn stopped(&self, shared: &Shared) {
+        if self.update(shared, |a| a.stop_confirmed = true).is_err() {
+            tracing::warn!(agent_id=%self.attempt.agent_id,"cannot confirm attempt shutdown");
+        }
+    }
+}
+
+impl AgentManager {
+    /// Persist input and every initial identity before any provider side effect.
+    /// Replays return the original receipt, even after the run has changed.
+    pub fn reserve_run(
+        &self,
+        request_id: &str,
+        inputs: Vec<AgentCreateParams>,
+    ) -> Result<RunId, AgentError> {
+        if request_id.trim().is_empty() || inputs.is_empty() {
+            return Err(AgentError::InvalidParams(
+                "request_id and tasks are required".into(),
+            ));
+        }
+        let _guard = lock(&self.shared.ledger);
+        let store = &self.shared.store;
+        if let Some(run) = store
+            .list_runs()
+            .map_err(unavailable)?
+            .into_iter()
+            .find(|r| r.request_id == request_id)
+        {
+            if run.tasks.iter().map(|t| &t.input).eq(&inputs) {
+                return Ok(run.id);
+            }
+            return Err(AgentError::InvalidParams(
+                "request_id already reserved with different input".into(),
+            ));
+        }
+        let tasks = inputs
+            .into_iter()
+            .map(|input| Task {
+                id: TaskId::generate(),
+                input,
+                attempts: vec![reserved()],
+            })
+            .collect();
+        let run = Run {
+            id: RunId::generate(),
+            request_id: request_id.into(),
+            tasks,
+        };
+        store.put_run(&run).map_err(unavailable)?;
+        Ok(run.id)
+    }
+
+    pub fn run_record(&self, id: &RunId) -> Result<Run, AgentError> {
+        let _guard = lock(&self.shared.ledger);
+        self.shared.read_run(id)
+    }
+
+    /// Claim a reserved attempt once. No automatic launch on lookup or recovery.
+    pub async fn launch_attempt(
+        &self,
+        run_id: &RunId,
+        id: &AttemptId,
+    ) -> Result<AgentId, AgentError> {
+        let run = self.run_record(run_id)?;
+        let task = run
+            .tasks
+            .into_iter()
+            .find(|t| t.attempts.last().is_some_and(|a| a.id == *id))
+            .ok_or(AgentError::NotFound("current attempt"))?;
+        let gate = self.workspace_start_gate(&task.input.workspace_id);
+        let _starts = gate.lock.read().await;
+        let (attempt, claimed) = self.shared.change_attempt(run_id, id, |a| {
+            let claimed = match a.state {
+                AttemptState::Reserved if !a.stop_requested => {
+                    a.state = AttemptState::Starting;
+                    true
+                }
+                AttemptState::Running | AttemptState::Finished { .. } if !a.stop_requested => false,
+                _ => return Err(invalid("attempt_requires_review")),
+            };
+            Ok((a.clone(), claimed))
+        })?;
+        let agent_id = attempt.agent_id.clone();
+        if !claimed {
+            return Ok(agent_id);
+        }
+        let binding = Binding {
+            run_id: run_id.clone(),
+            attempt,
+        };
+        let launch = async {
+            let workspace = self.active_workspace(&task.input.workspace_id)?;
+            self.create_in_workspace(
+                task.input,
+                CreateOptions {
+                    stop_when_idle: true,
+                    archive_when_done: false,
+                },
+                workspace,
+                None,
+                Some(binding.clone()),
+            )
+            .await
+        }
+        .await;
+        if let Err(err) = launch {
+            binding.lost(&self.shared);
+            return Err(err);
+        }
+        Ok(agent_id)
+    }
+
+    /// Persist intent before signalling the original actor. Only its shutdown
+    /// acknowledgement can release the live slot.
+    pub async fn request_attempt_stop(
+        &self,
+        run_id: &RunId,
+        id: &AttemptId,
+    ) -> Result<(), AgentError> {
+        let sender = {
+            let live = lock(&self.shared.live);
+            self.shared.change_attempt(run_id, id, |a| {
+                match a.state {
+                    AttemptState::Reserved => {
+                        a.state = AttemptState::Finished {
+                            outcome: TurnOutcome::Interrupted,
+                        };
+                        a.stop_confirmed = true;
+                    }
+                    AttemptState::Starting | AttemptState::Running => {}
+                    _ => return Ok(None),
+                }
+                a.stop_requested = true;
+                Ok(live.get(&a.agent_id).cloned())
+            })?
+        };
+        if let Some(sender) = sender {
+            let (reply, _) = oneshot::channel();
+            sender
+                .send(Command::Shutdown {
+                    grace: SESSION_SHUTDOWN_GRACE,
+                    reply,
+                })
+                .await
+                .map_err(|_| invalid("shutdown_unconfirmed"))?;
+        }
+        Ok(())
+    }
+
+    /// Compare-and-swap against a specific failed attempt, without launching.
+    pub fn reserve_retry(
+        &self,
+        run_id: &RunId,
+        failed: &AttemptId,
+    ) -> Result<AttemptId, AgentError> {
+        let _guard = lock(&self.shared.ledger);
+        let mut run = self.shared.read_run(run_id)?;
+        let task = run
+            .tasks
+            .iter_mut()
+            .find(|t| t.attempts.last().is_some_and(|a| a.id == *failed))
+            .ok_or(AgentError::NotFound("current attempt"))?;
+        if !task.attempts.last().is_some_and(|a| {
+            a.stop_confirmed
+                && matches!(
+                    a.state,
+                    AttemptState::Finished {
+                        outcome: TurnOutcome::Failed
+                    }
+                )
+        }) {
+            return Err(invalid("attempt_not_retryable"));
+        }
+        let next = reserved();
+        let id = next.id.clone();
+        task.attempts.push(next);
+        self.shared.store.put_run(&run).map_err(unavailable)?;
+        Ok(id)
+    }
+}

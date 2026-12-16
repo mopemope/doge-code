@@ -1629,6 +1629,7 @@ mod tests {
 
     fn event(agent_id: &AgentId, seq: u64, kind: EventKind) -> AgentEvent {
         AgentEvent {
+            turn_id: None,
             agent_id: agent_id.clone(),
             seq,
             at: String::new(),
@@ -5130,7 +5131,10 @@ mod tests {
             AppEvent::AgentEvent(event(
                 &f.a1.id,
                 seq,
-                EventKind::TurnCompleted { usage: None },
+                EventKind::TurnCompleted {
+                    usage: None,
+                    outcome: dgc_protocol::event::TurnOutcome::Succeeded,
+                },
             ))
         };
         update(&mut f.state, complete(2));

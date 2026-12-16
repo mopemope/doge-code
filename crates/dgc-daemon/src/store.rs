@@ -26,6 +26,7 @@ const PROJECTS_DIR: &str = "projects";
 const WORKSPACES_DIR: &str = "workspaces";
 const AGENTS_DIR: &str = "agents";
 const PURGE_TRASH_PREFIX: &str = ".purging-";
+const RUNS_DIR: &str = "runs";
 const SCHEDULES_DIR: &str = "schedules";
 const SCRIPT_TRUST_DIR: &str = "script-trust";
 
@@ -96,6 +97,7 @@ impl Store {
             PROJECTS_DIR,
             WORKSPACES_DIR,
             AGENTS_DIR,
+            RUNS_DIR,
             SCHEDULES_DIR,
             SCRIPT_TRUST_DIR,
         ] {
@@ -355,6 +357,37 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(io_err(trash)(err)),
         }
+    }
+
+    pub(crate) fn put_run(&self, run: &dgc_protocol::run::Run) -> Result<(), StoreError> {
+        self.put(RUNS_DIR, run.id.as_str(), run)
+    }
+
+    pub(crate) fn get_run(
+        &self,
+        id: &dgc_protocol::ids::RunId,
+    ) -> Result<Option<dgc_protocol::run::Run>, StoreError> {
+        open_owned_dir(&self.state_dir.join(RUNS_DIR))
+            .map_err(io_err(&self.state_dir.join(RUNS_DIR)))?;
+        self.get(RUNS_DIR, id.as_str())
+    }
+
+    // Never skip an unreadable reservation: it may own the incoming request ID.
+    pub(crate) fn list_runs(&self) -> Result<Vec<dgc_protocol::run::Run>, StoreError> {
+        let dir = self.state_dir.join(RUNS_DIR);
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        entity_names(&dir, None)?
+            .into_iter()
+            .map(|name| {
+                let path = dir.join(&name);
+                let run: dgc_protocol::run::Run = read_entity(&path)?
+                    .ok_or_else(|| io_err(&path)(io::ErrorKind::NotFound.into()))?;
+                if self.file_path(RUNS_DIR, run.id.as_str()) != path {
+                    return Err(io_err(&path)(io::ErrorKind::InvalidData.into()));
+                }
+                Ok(run)
+            })
+            .collect()
     }
 
     pub fn put_schedule(&self, schedule: &Schedule) -> Result<(), StoreError> {

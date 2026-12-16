@@ -59,6 +59,7 @@ enum Call {
 
 /// The test's end of one started session.
 struct SessionHandle {
+    turn: Arc<Mutex<Option<dgc_protocol::ids::TurnId>>>,
     spec: AgentSpec,
     events: mpsc::Sender<ProviderEvent>,
     calls: mpsc::UnboundedReceiver<Call>,
@@ -69,7 +70,12 @@ struct SessionHandle {
 }
 
 impl SessionHandle {
-    async fn emit(&self, event: ProviderEvent) {
+    async fn emit(&self, mut event: ProviderEvent) {
+        if let ProviderEvent::TurnCompleted { turn_id, .. } = &mut event
+            && turn_id.is_none()
+        {
+            *turn_id = self.turn.lock().unwrap().clone();
+        }
         self.events.send(event).await.expect("session alive");
     }
 
@@ -89,6 +95,7 @@ impl SessionHandle {
 }
 
 struct ScriptedAdapter {
+    fault_dir: Option<std::path::PathBuf>,
     steer_supported: bool,
     fail_start: bool,
     start_hangs: bool,
@@ -143,8 +150,10 @@ impl ProviderAdapter for ScriptedAdapter {
             } else {
                 (None, None)
             };
+            let turn = Arc::new(Mutex::new(None));
             self.sessions
                 .send(SessionHandle {
+                    turn: turn.clone(),
                     spec,
                     events: events_tx.clone(),
                     calls: calls_rx,
@@ -153,6 +162,8 @@ impl ProviderAdapter for ScriptedAdapter {
                 })
                 .map_err(|_| ProviderError::Spawn("test gone".to_owned()))?;
             Ok(Box::new(ScriptedSession {
+                fault_dir: self.fault_dir.clone(),
+                turn,
                 steer_supported: self.steer_supported,
                 interrupt_hangs: self.interrupt_hangs,
                 shutdown_fails: self.shutdown_fails,
@@ -167,6 +178,8 @@ impl ProviderAdapter for ScriptedAdapter {
 }
 
 struct ScriptedSession {
+    fault_dir: Option<std::path::PathBuf>,
+    turn: Arc<Mutex<Option<dgc_protocol::ids::TurnId>>>,
     steer_supported: bool,
     interrupt_hangs: bool,
     shutdown_fails: bool,
@@ -186,8 +199,19 @@ impl ScriptedSession {
 }
 
 impl ProviderSession for ScriptedSession {
-    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
-        Box::pin(async move { self.record(Call::SendUser(text.to_owned())) })
+    fn send_turn<'a>(
+        &'a mut self,
+        turn_id: Option<dgc_protocol::ids::TurnId>,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<(), ProviderError>> {
+        *self.turn.lock().unwrap() = turn_id;
+        Box::pin(async move {
+            self.record(Call::SendUser(text.to_owned()))?;
+            if let Some(dir) = self.fault_dir.take() {
+                std::fs::rename(&dir, dir.with_file_name("offline")).unwrap();
+            }
+            Ok(())
+        })
     }
 
     fn steer<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<bool, ProviderError>> {
@@ -256,6 +280,7 @@ struct Harness {
 }
 
 struct Options {
+    fail_after_send: bool,
     steer_supported: bool,
     fail_start: bool,
     start_hangs: bool,
@@ -265,6 +290,7 @@ struct Options {
 }
 
 const DEFAULT: Options = Options {
+    fail_after_send: false,
     steer_supported: true,
     fail_start: false,
     start_hangs: false,
@@ -423,6 +449,9 @@ fn new_manager(
     config: DaemonConfig,
 ) -> AgentManager {
     let adapter: Arc<dyn ProviderAdapter> = Arc::new(ScriptedAdapter {
+        fault_dir: options
+            .fail_after_send
+            .then(|| paths.state_dir.join("runs")),
         steer_supported: options.steer_supported,
         fail_start: options.fail_start,
         start_hangs: options.start_hangs,
@@ -463,8 +492,9 @@ fn permission_request(id: &str) -> ProviderEvent {
 
 fn turn_completed() -> ProviderEvent {
     ProviderEvent::TurnCompleted {
+        turn_id: None,
         usage: None,
-        completed: true,
+        outcome: dgc_protocol::event::TurnOutcome::Succeeded,
     }
 }
 
@@ -544,7 +574,10 @@ async fn create_runs_initial_prompt_then_idle() {
                 text: "hi".to_owned(),
                 final_: true
             },
-            EventKind::TurnCompleted { usage: None },
+            EventKind::TurnCompleted {
+                usage: None,
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded
+            },
             EventKind::StateChanged {
                 state: AgentState::Idle
             },
@@ -2385,10 +2418,10 @@ async fn stale_turn_completed_after_interrupt_is_ignored() {
         AgentState::Running
     );
     assert!(h.queue_texts(&agent.id).is_empty());
-    assert!(
-        h.events(&agent.id)
-            .contains(&EventKind::TurnCompleted { usage: None })
-    );
+    assert!(h.events(&agent.id).contains(&EventKind::TurnCompleted {
+        usage: None,
+        outcome: dgc_protocol::event::TurnOutcome::Interrupted
+    }));
 
     // The new turn's own completion idles the agent (nothing queued).
     session.emit(turn_completed()).await;
@@ -2733,8 +2766,9 @@ async fn a_huge_prompt_is_stored_in_bounded_chunks() {
     let followup = "q".repeat(2 * 1024 * 1024);
     session
         .emit(ProviderEvent::TurnCompleted {
+            turn_id: None,
             usage: None,
-            completed: true,
+            outcome: dgc_protocol::event::TurnOutcome::Succeeded,
         })
         .await;
     h.wait_state(&agent.id, AgentState::Idle).await;
@@ -3021,10 +3055,10 @@ async fn event_log_handles_are_bounded() {
     let (agent, session) = &live[0];
     session.emit(turn_completed()).await;
     h.wait_state(&agent.id, AgentState::Idle).await;
-    assert!(
-        h.events(&agent.id)
-            .contains(&EventKind::TurnCompleted { usage: None })
-    );
+    assert!(h.events(&agent.id).contains(&EventKind::TurnCompleted {
+        usage: None,
+        outcome: dgc_protocol::event::TurnOutcome::Succeeded
+    }));
     drop(sessions);
 }
 
@@ -3475,21 +3509,30 @@ async fn handoff_keeps_last_answer_before_a_failed_or_limited_turn() {
             EventKind::TurnStarted,
             answer("previous ", false),
             answer("real answer", true),
-            EventKind::TurnCompleted { usage: None },
+            EventKind::TurnCompleted {
+                usage: None,
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded,
+            },
             instruction("next"),
             EventKind::TurnStarted,
             answer("old adapter 429 plan text", true),
             EventKind::RateLimited {
                 detail: serde_json::json!({"reason": "http_429"}),
             },
-            EventKind::TurnCompleted { usage: None },
+            EventKind::TurnCompleted {
+                usage: None,
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded,
+            },
             instruction("retry"),
             EventKind::TurnStarted,
             answer("partial failed answer", true),
             EventKind::Error {
                 message: "synthetic plan error text".to_owned(),
             },
-            EventKind::TurnCompleted { usage: None },
+            EventKind::TurnCompleted {
+                usage: None,
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded,
+            },
             instruction("retry again"),
             EventKind::TurnStarted,
             EventKind::RateLimited {
@@ -3529,7 +3572,10 @@ async fn handoff_keeps_a_completed_answer_after_a_late_failure() {
                 instruction("initial"),
                 EventKind::TurnStarted,
                 answer("completed answer", true),
-                EventKind::TurnCompleted { usage: None },
+                EventKind::TurnCompleted {
+                    usage: None,
+                    outcome: dgc_protocol::event::TurnOutcome::Succeeded,
+                },
                 late_failure,
                 instruction("next"),
                 EventKind::TurnStarted,
@@ -3808,4 +3854,240 @@ async fn scheduled_agent_preserved_when_provider_shutdown_fails() {
     assert_eq!(stored.state, AgentState::Stopped);
     assert!(stored.archived_at.is_none());
     assert!(!state_changes(&h.events(&agent.id)).contains(&AgentState::Archived));
+}
+
+mod ledger {
+    use super::*;
+    use dgc_protocol::event::TurnOutcome;
+    use dgc_protocol::ids::RunId;
+    use dgc_protocol::run::{Attempt, AttemptState};
+
+    fn current(h: &Harness, run: &RunId) -> Attempt {
+        h.manager.run_record(run).unwrap().tasks[0]
+            .attempts
+            .last()
+            .unwrap()
+            .clone()
+    }
+    fn reserve(h: &Harness) -> RunId {
+        h.manager
+            .reserve_run("idempotency-key", vec![h.create_params("first")])
+            .unwrap()
+    }
+
+    #[test]
+    fn ledger_unreadable_reservation_blocks_duplicate() {
+        let h = Harness::new(DEFAULT);
+        let run = reserve(&h);
+        let dir = h.paths.state_dir.join("runs");
+        let path = dir.join(format!("{run}.json"));
+        std::fs::write(path, b"{").unwrap();
+        assert!(
+            h.manager
+                .reserve_run("idempotency-key", vec![h.create_params("first")])
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn ledger_replay_and_conflict_do_not_spawn_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut h = Harness::new(DEFAULT);
+        let run = reserve(&h);
+        let a = current(&h, &run);
+        assert_eq!(a.state, AttemptState::Reserved);
+        let path = h.paths.state_dir.join("runs").join(format!("{run}.json"));
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let task = h.create_params("first");
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("labels");
+        let normalized = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            h.manager
+                .reserve_run("idempotency-key", vec![normalized])
+                .unwrap(),
+            run
+        );
+        assert!(
+            h.manager
+                .reserve_run("idempotency-key", vec![h.create_params("first ")])
+                .is_err()
+        );
+        h.manager.launch_attempt(&run, &a.id).await.unwrap();
+        let mut session = h.next_session().await;
+        assert_eq!(session.next_call().await, Call::SendUser("first".into()));
+        h.wait_state(&a.agent_id, AgentState::Running).await;
+        assert_eq!(reserve(&h), run);
+        assert_eq!(
+            h.manager.launch_attempt(&run, &a.id).await.unwrap(),
+            a.agent_id
+        );
+        assert!(h.sessions.try_recv().is_err());
+        assert_eq!(current(&h, &run).state, AttemptState::Running);
+        session
+            .emit(ProviderEvent::Exited {
+                success: true,
+                stderr_tail: String::new(),
+            })
+            .await;
+        h.wait_state(&a.agent_id, AgentState::Failed).await;
+        assert_eq!(current(&h, &run).state, AttemptState::NeedsReview);
+        assert!(h.manager.launch_attempt(&run, &a.id).await.is_err());
+        assert!(h.manager.reserve_retry(&run, &a.id).is_err());
+    }
+
+    #[tokio::test]
+    async fn ledger_stop_dominates_late_success_without_claiming_process_exit() {
+        let mut h = Harness::new(Options {
+            shutdown_fails: true,
+            ..DEFAULT
+        });
+        let run = reserve(&h);
+        let a = current(&h, &run);
+        h.manager.launch_attempt(&run, &a.id).await.unwrap();
+        let session = h.next_session().await;
+        h.wait_state(&a.agent_id, AgentState::Running).await;
+        // Queue both before yielding. The actor prioritizes buffered provider events.
+        h.manager.request_attempt_stop(&run, &a.id).await.unwrap();
+        assert!(current(&h, &run).stop_requested);
+        assert!(!current(&h, &run).stop_confirmed);
+        session.emit(turn_completed()).await;
+        h.wait_state(&a.agent_id, AgentState::Stopped).await;
+        let stopped = current(&h, &run);
+        assert!(!stopped.stop_confirmed);
+        assert_eq!(
+            stopped.state,
+            AttemptState::Finished {
+                outcome: TurnOutcome::Interrupted
+            }
+        );
+        assert!(h.manager.reserve_retry(&run, &a.id).is_err());
+    }
+
+    #[tokio::test]
+    async fn ledger_old_attempt_cannot_finish_or_stop_retry() {
+        let mut h = Harness::new(DEFAULT);
+        let run = reserve(&h);
+        let old = current(&h, &run);
+        h.manager.launch_attempt(&run, &old.id).await.unwrap();
+        let first = h.next_session().await;
+        h.wait_state(&old.agent_id, AgentState::Running).await;
+        first
+            .emit(ProviderEvent::TurnCompleted {
+                turn_id: Some(old.turn_id.clone()),
+                usage: None,
+                outcome: TurnOutcome::Failed,
+            })
+            .await;
+        h.wait_state(&old.agent_id, AgentState::Stopped).await;
+        let retry = h.manager.reserve_retry(&run, &old.id).unwrap();
+        assert!(h.manager.reserve_retry(&run, &old.id).is_err());
+        let id = h.manager.launch_attempt(&run, &retry).await.unwrap();
+        let second = h.next_session().await;
+        h.wait_state(&id, AgentState::Running).await;
+        assert_ne!(id, old.agent_id);
+        assert!(h.manager.request_attempt_stop(&run, &old.id).await.is_err());
+        second
+            .emit(ProviderEvent::TurnCompleted {
+                turn_id: Some(old.turn_id),
+                usage: None,
+                outcome: TurnOutcome::Succeeded,
+            })
+            .await;
+        second.emit(permission_request("barrier")).await;
+        h.wait_state(&id, AgentState::WaitingPermission).await;
+        assert_eq!(current(&h, &run).state, AttemptState::Running);
+        h.manager.request_attempt_stop(&run, &retry).await.unwrap();
+        h.wait_state(&id, AgentState::Stopped).await;
+        assert!(current(&h, &run).stop_confirmed);
+    }
+
+    #[tokio::test]
+    async fn ledger_stop_before_dispatch_never_sends_prompt() {
+        let mut h = Harness::new(DEFAULT);
+        let run = reserve(&h);
+        let a = current(&h, &run);
+        h.manager.launch_attempt(&run, &a.id).await.unwrap();
+        h.manager.request_attempt_stop(&run, &a.id).await.unwrap();
+        let mut session = h.next_session().await;
+        assert_eq!(session.next_call().await, Call::Shutdown);
+        h.wait_state(&a.agent_id, AgentState::Stopped).await;
+        assert!(current(&h, &run).stop_confirmed);
+        assert_eq!(
+            current(&h, &run).state,
+            AttemptState::Finished {
+                outcome: TurnOutcome::Interrupted
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn ledger_write_failure_after_launch_does_not_replay() {
+        let mut h = Harness::new(Options {
+            fail_after_send: true,
+            ..DEFAULT
+        });
+        let run = reserve(&h);
+        let a = current(&h, &run);
+        h.manager.launch_attempt(&run, &a.id).await.unwrap();
+        let dir = h.paths.state_dir.join("runs");
+        let hidden = h.paths.state_dir.join("offline");
+        let mut session = h.next_session().await;
+        assert_eq!(session.next_call().await, Call::SendUser("first".into()));
+        assert_eq!(session.next_call().await, Call::Shutdown);
+        h.wait_state(&a.agent_id, AgentState::Failed).await;
+        std::fs::rename(hidden, dir).unwrap();
+        assert_eq!(current(&h, &run).state, AttemptState::Starting);
+        h.manager.recover_on_startup().unwrap();
+        assert_eq!(current(&h, &run).state, AttemptState::NeedsReview);
+        assert_eq!(reserve(&h), run);
+        assert!(h.manager.launch_attempt(&run, &a.id).await.is_err());
+        assert!(h.sessions.try_recv().is_err());
+    }
+
+    #[test]
+    fn ledger_daemon_crash_keeps_unsettled_attempt_for_review() {
+        // Drop the entire runtime without shutdown or a completion event.
+        let mut h = Harness::new(DEFAULT);
+        let run = reserve(&h);
+        let a = current(&h, &run);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let session = rt.block_on(async {
+            h.manager.launch_attempt(&run, &a.id).await.unwrap();
+            let session = h.next_session().await;
+            h.wait_state(&a.agent_id, AgentState::Running).await;
+            session
+        });
+        drop(rt);
+        drop(session);
+        let (tx, rx) = mpsc::unbounded_channel();
+        h.manager = new_manager(&h.store, &h.paths, DEFAULT, tx, DaemonConfig::default());
+        h.sessions = rx;
+        h.manager.recover_on_startup().unwrap();
+        assert_eq!(reserve(&h), run);
+        assert_eq!(current(&h, &run).state, AttemptState::NeedsReview);
+        assert!(!current(&h, &run).stop_confirmed);
+        h.manager.recover_on_startup().unwrap();
+        assert_eq!(
+            h.events(&a.agent_id)
+                .iter()
+                .filter(|kind| matches!(
+                    kind,
+                    EventKind::TurnCompleted {
+                        outcome: TurnOutcome::Unknown,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert!(h.sessions.try_recv().is_err());
+    }
 }

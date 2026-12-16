@@ -3,13 +3,27 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{AgentId, PermissionId};
+use crate::ids::{AgentId, PermissionId, TurnId};
+
 use crate::model::{AgentState, PendingPermission, Resolution, SendBehavior};
 use crate::truncate_summary;
 
+/// Only explicit provider success counts. Old completion records lack this field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Succeeded,
+    Failed,
+    Interrupted,
+    #[default]
+    Unknown,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentEvent {
     pub agent_id: AgentId,
+    /// Stable local identity for events within a turn. Absent in pre-v9 history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
     pub seq: u64,
     /// RFC3339 UTC.
     pub at: String,
@@ -46,6 +60,8 @@ pub enum EventKind {
         auto_approve: bool,
     },
     TurnCompleted {
+        #[serde(default)]
+        outcome: TurnOutcome,
         usage: Option<Value>,
     },
     RateLimited {
@@ -172,12 +188,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_turn_completion_has_unknown_outcome() {
+        let event: AgentEvent = serde_json::from_value(json!({
+            "agent_id":AgentId::generate(),"seq":2,"at":"",
+            "kind":{"type":"turn_completed","usage":null}
+        }))
+        .unwrap();
+        assert_eq!(event.turn_id, None);
+        assert!(matches!(
+            event.kind,
+            EventKind::TurnCompleted {
+                outcome: TurnOutcome::Unknown,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn agent_event_roundtrip() {
         let ev = AgentEvent {
             agent_id: AgentId::generate(),
+            turn_id: Some(TurnId::generate()),
             seq: 3,
             at: "2026-11-25T00:00:00Z".to_owned(),
             kind: EventKind::TurnCompleted {
+                outcome: TurnOutcome::Succeeded,
                 usage: Some(json!({"input_tokens": 1})),
             },
         };

@@ -1,0 +1,24 @@
+Linux, 112x22, tmux capture-pane, synthetic Claude turn (dgc-fake-provider)
+
+┌ dgc ──────────────────────────┐┌ agt_…9390d5 claude idle Reply with pong ────────────────────────────────────┐
+│▾ demo                         ││[1] state: starting                                                          │
+│  ▾ ws local                   ││[2] user (queue): Reply with pong                                            │
+│    ○ claude Reply with pong   ││[3] turn started                                                             │
+│                               ││[4] state: running                                                           │
+│                               ││[5] assistant: pong                                                          │
+│                               ││[6] turn completed (succeeded)                                               │
+│                               ││[7] state: idle                                                              │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               ││                                                                             │
+│                               │└─────────────────────────────────────────────────────────────────────────────┘
+│                               │┌ send: queue│steer│interrupt → agt_…9390d5 Reply with pong ──────────────────┐
+│                               ││> press i to type to the selected agent                                      │
+└───────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0  │  ↑↓ move  Enter open  i type  n agent  w wo

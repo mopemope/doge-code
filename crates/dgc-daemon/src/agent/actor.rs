@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dgc_protocol::event::EventKind;
+use super::ledger::Binding;
+use dgc_protocol::event::{EventKind, TurnOutcome};
 use dgc_protocol::ids::PermissionId;
+use dgc_protocol::ids::TurnId;
 use dgc_protocol::model::{
     Agent, AgentState, Decision, PendingPermission, PermissionKind, ProviderKind, Resolution,
     SendBehavior, SendOutcome,
@@ -54,7 +56,7 @@ pub(super) enum Command {
 }
 
 pub(super) enum Start {
-    Create { prompt: String },
+    Create { prompt: String, turn_id: TurnId },
     Resume,
 }
 
@@ -81,6 +83,7 @@ enum Input {
 
 /// What an actor starts from.
 pub(super) struct Launch {
+    pub(super) binding: Option<Binding>,
     pub(super) adapter: Arc<dyn ProviderAdapter>,
     pub(super) agent: Agent,
     /// Workspace path.
@@ -101,6 +104,7 @@ pub(super) async fn run_actor(
     commands: mpsc::Receiver<Command>,
 ) {
     let Launch {
+        binding,
         adapter,
         mut agent,
         cwd,
@@ -124,10 +128,29 @@ pub(super) async fn run_actor(
         mcp,
     };
     let queue_path = shared.queue_path(&agent.id);
+    let mut active = match &start {
+        Start::Create { turn_id, .. } => Some(turn_id.clone()),
+        Start::Resume => None,
+    };
     let session = match bounded(timeouts.start, "start", adapter.start(spec)).await {
         Ok(session) => session,
         Err(err) => {
-            if let Start::Create { prompt } = start {
+            let outcome = if matches!(err, ProviderError::TimedOut(_)) {
+                TurnOutcome::Unknown
+            } else {
+                TurnOutcome::Failed
+            };
+            end_turn(
+                &shared,
+                &agent,
+                binding.as_ref(),
+                &mut active,
+                outcome,
+                None,
+            );
+            if binding.is_none()
+                && let Start::Create { prompt, .. } = start
+            {
                 queue.push_front(QueueItem {
                     text: prompt,
                     behavior: SendBehavior::Queue,
@@ -152,6 +175,8 @@ pub(super) async fn run_actor(
         }
     };
     let mut actor = Actor {
+        binding,
+        active,
         generation: Arc::new(()),
         shared,
         agent,
@@ -163,16 +188,62 @@ pub(super) async fn run_actor(
         wedged: None,
         archive_when_done,
     };
-    let begun = match start {
-        Start::Create { prompt } => {
-            bounded(timeouts.call, "send_user", actor.session.send_user(&prompt))
-                .await
-                .map(|()| true)
+    if let Some(binding) = &actor.binding {
+        match binding.can_dispatch(&actor.shared) {
+            Ok(true) => {}
+            Ok(false) => {
+                actor.end(TurnOutcome::Interrupted, None);
+                actor.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
+                actor.shared.finish(&mut actor.agent, AgentState::Stopped);
+                return;
+            }
+            Err(_) => {
+                actor
+                    .fail("cannot verify attempt before dispatch".into())
+                    .await;
+                return;
+            }
         }
+    }
+    let begun = match start {
+        Start::Create { prompt, .. } => bounded(
+            timeouts.call,
+            "send_user",
+            actor.session.send_turn(actor.active.clone(), &prompt),
+        )
+        .await
+        .map(|()| true),
         Start::Resume => actor.send_next_queued().await,
     };
     match begun {
-        Ok(true) => actor.set_state(AgentState::Running),
+        Ok(true) => {
+            if let Some(binding) = &actor.binding {
+                match binding.running(&actor.shared) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        actor.end(TurnOutcome::Interrupted, None);
+                        actor.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
+                        actor.shared.finish(&mut actor.agent, AgentState::Stopped);
+                        return;
+                    }
+                    Err(_) => {
+                        binding.lost(&actor.shared);
+                        actor.fail("cannot record attempt start".into()).await;
+                        return;
+                    }
+                }
+                if actor
+                    .shared
+                    .store_state(&mut actor.agent, AgentState::Running)
+                    .is_err()
+                {
+                    actor.fail("cannot persist running agent".into()).await;
+                    return;
+                }
+            } else {
+                actor.set_state(AgentState::Running);
+            }
+        }
         Ok(false) => actor.set_state(AgentState::Idle),
         Err(err) => {
             actor.fail(err.to_string()).await;
@@ -188,7 +259,40 @@ pub(super) async fn run_actor(
     actor.run(commands).await;
 }
 
+// Consume the ID exactly once. A stop persisted before completion wins,
+// even if the provider event beat the shutdown command to the actor.
+fn end_turn(
+    shared: &Shared,
+    agent: &Agent,
+    binding: Option<&Binding>,
+    active: &mut Option<TurnId>,
+    mut outcome: TurnOutcome,
+    usage: Option<Value>,
+) {
+    let Some(turn_id) = active.take() else { return };
+    if let Some(binding) = binding {
+        outcome = binding
+            .finish(shared, &turn_id, outcome)
+            .unwrap_or_else(|_| {
+                binding.lost(shared);
+                TurnOutcome::Unknown
+            });
+    }
+    if shared
+        .emit_for(
+            &agent.id,
+            EventKind::TurnCompleted { outcome, usage },
+            Some(turn_id),
+        )
+        .is_err()
+    {
+        warn!(agent_id=%agent.id,"could not record turn outcome");
+    }
+}
+
 struct Actor {
+    active: Option<TurnId>,
+    binding: Option<Binding>,
     generation: Arc<()>,
     shared: Arc<Shared>,
     agent: Agent,
@@ -207,6 +311,17 @@ struct Actor {
 }
 
 impl Actor {
+    fn end(&mut self, outcome: TurnOutcome, usage: Option<Value>) {
+        end_turn(
+            &self.shared,
+            &self.agent,
+            self.binding.as_ref(),
+            &mut self.active,
+            outcome,
+            usage,
+        );
+    }
+
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         loop {
             if let Some((success, stderr_tail)) = self.deferred_exit.take() {
@@ -275,14 +390,21 @@ impl Actor {
 
     /// Record a message merged into the running turn.
     fn record_user(&self, text: String, behavior: SendBehavior) {
-        if let Err(err) = self.shared.emit_user(&self.agent.id, &text, behavior) {
+        if let Err(err) =
+            self.shared
+                .emit_user(&self.agent.id, &text, behavior, self.active.clone())
+        {
             warn!(agent_id = %self.agent.id, error = %err, "could not record agent event");
         }
     }
 
     /// Record a message that starts a turn: the message, then `TurnStarted`.
-    fn record_turn_start(&self, text: String, behavior: SendBehavior) {
-        if let Err(err) = self.shared.emit_turn_start(&self.agent.id, &text, behavior) {
+    fn record_turn_start(&mut self, turn: TurnId, text: String, behavior: SendBehavior) {
+        self.active = Some(turn.clone());
+        if let Err(err) = self
+            .shared
+            .emit_turn_start(&self.agent.id, turn, &text, behavior)
+        {
             warn!(agent_id = %self.agent.id, error = %err, "could not record agent event");
         }
     }
@@ -296,7 +418,12 @@ impl Actor {
 
     async fn shutdown_session(&mut self, grace: Duration) -> bool {
         match timeout(grace, self.session.shutdown()).await {
-            Ok(Ok(())) => return true,
+            Ok(Ok(())) => {
+                if let Some(binding) = &self.binding {
+                    binding.stopped(&self.shared);
+                }
+                return true;
+            }
             Ok(Err(_)) => warn!(agent_id = %self.agent.id, "provider shutdown failed"),
             Err(_) => warn!(agent_id = %self.agent.id, "provider shutdown timed out"),
         }
@@ -306,6 +433,7 @@ impl Actor {
     /// Mark the agent failed with `message` (also recorded as an `error`
     /// event). The queue stays persisted for a later resume.
     async fn fail(&mut self, message: String) -> Flow {
+        self.end(TurnOutcome::Unknown, None);
         let message = truncate_summary(&message);
         self.shared.emit_or_warn(
             &self.agent.id,
@@ -326,17 +454,18 @@ impl Actor {
         let Some(item) = self.queue.front().cloned() else {
             return Ok(false);
         };
+        let turn = TurnId::generate();
         bounded(
             self.timeouts.call,
             "send_user",
-            self.session.send_user(&item.text),
+            self.session.send_turn(Some(turn.clone()), &item.text),
         )
         .await?;
         self.queue.pop_front();
         if let Err(err) = save_queue(&self.queue_path, &self.queue) {
             warn!(agent_id = %self.agent.id, error = %err, "could not persist agent queue");
         }
-        self.record_turn_start(item.text, item.behavior);
+        self.record_turn_start(turn, item.text, item.behavior);
         Ok(true)
     }
 
@@ -394,6 +523,7 @@ impl Actor {
                 Flow::Continue
             }
             Command::Archive { reply } => {
+                self.end(TurnOutcome::Interrupted, None);
                 self.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
                 self.shared.cancel_pending(&self.agent.id);
                 self.shared.finish(&mut self.agent, AgentState::Archived);
@@ -401,6 +531,7 @@ impl Actor {
                 Flow::Stop
             }
             Command::Shutdown { grace, reply } => {
+                self.end(TurnOutcome::Interrupted, None);
                 self.shutdown_session(grace).await;
                 self.shared.cancel_pending(&self.agent.id);
                 self.shared.finish(&mut self.agent, AgentState::Stopped);
@@ -415,16 +546,22 @@ impl Actor {
         text: String,
         behavior: SendBehavior,
     ) -> Result<SendOutcome, AgentError> {
+        if self.binding.is_some() {
+            return Err(AgentError::InvalidState {
+                state: "single_turn_attempt".into(),
+            });
+        }
         match self.agent.state {
             AgentState::Idle => {
+                let turn = TurnId::generate();
                 let sent = bounded(
                     self.timeouts.call,
                     "send_user",
-                    self.session.send_user(&text),
+                    self.session.send_turn(Some(turn.clone()), &text),
                 )
                 .await;
                 self.note(sent).map_err(provider)?;
-                self.record_turn_start(text, behavior);
+                self.record_turn_start(turn, text, behavior);
                 self.set_state(AgentState::Running);
                 Ok(SendOutcome::Sent)
             }
@@ -466,17 +603,18 @@ impl Actor {
             self.set_state(AgentState::Idle);
             return Err(provider(ProviderError::Exited));
         }
+        let turn = TurnId::generate();
         let sent = bounded(
             self.timeouts.call,
             "send_user",
-            self.session.send_user(&text),
+            self.session.send_turn(Some(turn.clone()), &text),
         )
         .await;
         if let Err(err) = self.note(sent) {
             self.set_state(AgentState::Idle);
             return Err(provider(err));
         }
-        self.record_turn_start(text, behavior);
+        self.record_turn_start(turn, text, behavior);
         self.set_state(AgentState::Running);
         Ok(SendOutcome::InterruptedAndSent)
     }
@@ -499,11 +637,10 @@ impl Actor {
             self.set_state(AgentState::Running);
             return Err(provider(err));
         }
+        let mut interrupted_usage = None;
         for event in self.session.drain_interrupt_events() {
             match event {
-                ProviderEvent::TurnCompleted { usage, .. } => self
-                    .shared
-                    .emit_or_warn(&self.agent.id, EventKind::TurnCompleted { usage }),
+                ProviderEvent::TurnCompleted { usage, .. } => interrupted_usage = usage,
                 ProviderEvent::PermissionRequested { .. }
                 | ProviderEvent::PermissionCancelled { .. } => {
                     debug!(agent_id = %self.agent.id, "dropped permission request of interrupted turn");
@@ -515,10 +652,11 @@ impl Actor {
                     stderr_tail,
                 } => {
                     self.deferred_exit = Some((success, stderr_tail));
-                    return Ok(());
+                    break;
                 }
             }
         }
+        self.end(TurnOutcome::Interrupted, interrupted_usage);
         let events = self.session.events();
         if events.is_closed() && events.is_empty() {
             self.deferred_exit = Some((false, String::new()));
@@ -645,11 +783,18 @@ impl Actor {
                 }
                 Flow::Continue
             }
-            ProviderEvent::TurnCompleted { usage, completed } => {
-                if !completed {
+            ProviderEvent::TurnCompleted {
+                turn_id,
+                usage,
+                outcome,
+            } => {
+                if turn_id.is_none() || self.active != turn_id {
+                    return Flow::Continue;
+                }
+                if outcome != TurnOutcome::Succeeded {
                     self.archive_when_done = false;
                 }
-                self.turn_completed(usage).await
+                self.turn_completed(usage, outcome).await
             }
             ProviderEvent::Exited {
                 success,
@@ -703,9 +848,11 @@ impl Actor {
         self.set_state(AgentState::WaitingPermission);
     }
 
-    async fn turn_completed(&mut self, usage: Option<Value>) -> Flow {
-        self.shared
-            .emit_or_warn(&self.agent.id, EventKind::TurnCompleted { usage });
+    async fn turn_completed(&mut self, usage: Option<Value>, outcome: TurnOutcome) -> Flow {
+        if self.active.is_none() {
+            return Flow::Continue;
+        }
+        self.end(outcome, usage);
         if !matches!(
             self.agent.state,
             AgentState::Running | AgentState::WaitingPermission

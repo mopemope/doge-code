@@ -1110,6 +1110,7 @@ mod tests {
 
     fn text_event(agent_id: &AgentId, seq: u64, text: &str) -> AgentEvent {
         AgentEvent {
+            turn_id: None,
             agent_id: agent_id.clone(),
             seq,
             at: String::new(),

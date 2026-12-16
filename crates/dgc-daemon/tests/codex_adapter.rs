@@ -227,8 +227,9 @@ fn text(text: &str, final_: bool) -> ProviderEvent {
 fn usage_total_tokens(event: &ProviderEvent) -> u64 {
     match event {
         ProviderEvent::TurnCompleted {
+            turn_id: None,
             usage: Some(usage),
-            completed: true,
+            outcome: dgc_protocol::event::TurnOutcome::Succeeded,
         } => usage["total"]["totalTokens"]
             .as_u64()
             .expect("usage.total.totalTokens"),
@@ -741,8 +742,9 @@ async fn codex_resume_calls_thread_resume() {
     assert_eq!(events[0], session_started(thread));
     assert_eq!(events[1], text("BLUEFISH", true));
     let ProviderEvent::TurnCompleted {
+        turn_id: None,
         usage: Some(usage),
-        completed: true,
+        outcome: dgc_protocol::event::TurnOutcome::Succeeded,
     } = &events[2]
     else {
         panic!("expected TurnCompleted with usage, got {:?}", events[2]);
@@ -1109,8 +1111,9 @@ async fn codex_failed_turn_reports_error_and_completes() {
     assert!(matches!(
         events[2],
         ProviderEvent::TurnCompleted {
+            turn_id: None,
             usage: None,
-            completed: false
+            outcome: dgc_protocol::event::TurnOutcome::Failed
         }
     ));
     shutdown_quietly(session).await;
@@ -1339,15 +1342,19 @@ exec "$0" "$scenario" "$@"
         )),
         "{events:?}"
     );
-    assert!(
-        !events.iter().any(|kind| matches!(
-            kind,
-            EventKind::TurnCompleted { .. }
-                | EventKind::StateChanged {
-                    state: AgentState::Running
-                }
-        )),
-        "{events:?}"
+    assert!(!events.contains(&EventKind::StateChanged {
+        state: AgentState::Running
+    }));
+    let completions: Vec<_> = events
+        .into_iter()
+        .filter(|kind| matches!(kind, EventKind::TurnCompleted { .. }))
+        .collect();
+    assert_eq!(
+        completions,
+        [EventKind::TurnCompleted {
+            outcome: dgc_protocol::event::TurnOutcome::Failed,
+            usage: None,
+        }]
     );
 }
 
@@ -1415,8 +1422,12 @@ impl ProviderAdapter for SteerBeforeInterruptAdapter {
 struct SteerBeforeInterruptSession(Box<dyn ProviderSession>, usize);
 
 impl ProviderSession for SteerBeforeInterruptSession {
-    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
-        self.0.send_user(text)
+    fn send_turn<'a>(
+        &'a mut self,
+        turn_id: Option<dgc_protocol::ids::TurnId>,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<(), ProviderError>> {
+        self.0.send_turn(turn_id, text)
     }
 
     fn steer<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<bool, ProviderError>> {
@@ -1730,17 +1741,17 @@ async fn codex_interrupt_success_replies_discard_an_earlier_completion() {
     wait_for_state_event(&mut live, AgentState::Running).await;
 
     // The same sequence runs for an empty success and then a -32600 reply.
-    for _ in 0..2 {
+    for count in 1..=2 {
         handlers::agent_interrupt(&h.manager, json!({"id": agent.id}))
             .await
             .expect("interrupt succeeded");
         wait_for_state_event(&mut live, AgentState::Idle).await;
-        assert_eq!(completion_count(&h.events(&agent.id)), 0);
+        assert_eq!(completion_count(&h.events(&agent.id)), count);
         assert_eq!(
             send_to_codex(&h, &agent.id, AFTER_INTERRUPT_PROMPT, SendBehavior::Queue).await,
             SendOutcome::Sent
         );
-        assert_eq!(completion_count(&h.events(&agent.id)), 0);
+        assert_eq!(completion_count(&h.events(&agent.id)), count);
         assert_eq!(
             send_to_codex(&h, &agent.id, CONTINUE_TURN, SendBehavior::Steer).await,
             SendOutcome::Steered
@@ -1749,7 +1760,21 @@ async fn codex_interrupt_success_replies_discard_an_earlier_completion() {
 
     wait_for_state_event(&mut live, AgentState::Idle).await;
     h.manager.shutdown_all(EVENT_WAIT).await;
-    assert_eq!(completion_count(&h.events(&agent.id)), 1);
+    let events = h.events(&agent.id);
+    assert_eq!(completion_count(&events), 3);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                EventKind::TurnCompleted {
+                    outcome: dgc_protocol::event::TurnOutcome::Interrupted,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
 }
 
 /// Synthetic (see `codex_steer_rejected_on_ended_turn_returns_false`): a
@@ -1789,11 +1814,15 @@ async fn codex_manager_steer_on_ended_turn_sends_new_turn() {
         }),
         "{events:?}"
     );
-    let completed = events
+    use dgc_protocol::event::TurnOutcome;
+    let outcomes: Vec<_> = events
         .iter()
-        .filter(|kind| matches!(kind, EventKind::TurnCompleted { .. }))
-        .count();
-    assert_eq!(completed, 1, "{events:?}");
+        .filter_map(|kind| match kind {
+            EventKind::TurnCompleted { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes, [TurnOutcome::Interrupted, TurnOutcome::Succeeded]);
     assert!(
         events.contains(&EventKind::AssistantText {
             text: "pong".to_owned(),

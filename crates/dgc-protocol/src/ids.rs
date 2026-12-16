@@ -113,6 +113,11 @@ define_id!(
     /// Identifies an agent.
     AgentId, "agt_"
 );
+define_id!(TurnId, "turn_");
+define_id!(RunId, "run_");
+define_id!(TaskId, "task_");
+define_id!(AttemptId, "attempt_");
+
 define_id!(
     /// Identifies a pending permission request.
     PermissionId, "perm_"

@@ -13,9 +13,8 @@
 //!   for any reason other than [`ProviderSession::shutdown`]; the manager then
 //!   marks the agent failed. Closing the event channel without it counts as an
 //!   unexpected exit.
-//! - `TurnCompleted` reports a turn ending. Set `completed` to true on
-//!   success and to false when the provider reports failure or interruption,
-//!   including through its normal completion message.
+//! - `TurnCompleted` reports the active turn's explicit outcome. Ignore stale
+//!   provider IDs. Missing or unrecognized outcomes are unknown.
 //! - After [`ProviderSession::interrupt`] returns `Ok`, the adapter must not emit
 //!   `TurnCompleted` or `PermissionRequested` for the interrupted turn: the
 //!   manager is about to mark the agent idle or start another turn. It first
@@ -40,7 +39,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
-use dgc_protocol::event::EventKind;
+use dgc_protocol::event::{EventKind, TurnOutcome};
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::model::{
     Decision, PermissionKind, PermissionQuestion, ProviderKind, QuestionAnswer,
@@ -142,9 +141,9 @@ pub enum ProviderEvent {
     PermissionCancelled { provider_request_id: String },
     /// The current turn ended.
     TurnCompleted {
+        turn_id: Option<dgc_protocol::ids::TurnId>,
         usage: Option<Value>,
-        /// The provider reported success.
-        completed: bool,
+        outcome: TurnOutcome,
     },
     /// The provider process ended unexpectedly.
     Exited { success: bool, stderr_tail: String },
@@ -204,7 +203,16 @@ pub trait ProviderAdapter: Send + Sync {
 
 pub trait ProviderSession: Send {
     /// Start a new turn with `text` (the agent is idle).
-    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>>;
+    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
+        self.send_turn(None, text)
+    }
+
+    /// Echo the local identity on completion. Actor calls always supply an ID.
+    fn send_turn<'a>(
+        &'a mut self,
+        turn_id: Option<dgc_protocol::ids::TurnId>,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<(), ProviderError>>;
 
     /// Add `text` to the running turn. `Ok(false)` when the provider cannot
     /// steer; nothing was sent then.

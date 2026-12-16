@@ -186,7 +186,20 @@ when its configuration omits a provider path.
 
 ## Relaying permission decisions
 
-Socket protocol 8 separates `permission.list` summaries from `permission.get`
+Socket protocol 9 adds local turn IDs and explicit terminal outcomes.
+The actor accepts a completion once for its current ID. A provider session
+maps that ID to a Claude prompt or a Codex wire turn. Legacy completions
+default to unknown. Stop the old daemon with `dgc daemon stop` after upgrade.
+
+`agent/ledger.rs` exposes the daemon-side Run API. Reservation stores the
+typed ordered inputs and initial attempt identities in one atomic record.
+A durable Starting claim precedes launch. Recovery marks Starting and
+Running attempts for review without dispatch. Shutdown confirmation is
+independent of the turn result. Only a confirmed, failed attempt can be
+replaced by an explicitly reserved retry. The existing single-agent CLI
+does not create runs. Run scheduling and user commands follow separately.
+
+Since protocol 8, the daemon separates `permission.list` summaries from `permission.get`
 details. List pages use the last returned permission ID as an exclusive
 `after` cursor, even after deletion. Each page is limited to 128 entries and
 256 KiB of encoded JSON. The client follows `next` until absent and rejects

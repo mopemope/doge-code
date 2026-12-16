@@ -532,7 +532,16 @@ pub fn event_line(event: &AgentEvent) -> String {
                 format!("permission mode: {mode}")
             }
         }
-        EventKind::TurnCompleted { .. } => "turn completed".to_owned(),
+        EventKind::TurnCompleted { outcome, .. } => {
+            use dgc_protocol::event::TurnOutcome;
+            match outcome {
+                TurnOutcome::Succeeded => "turn completed (succeeded)",
+                TurnOutcome::Failed => "turn failed",
+                TurnOutcome::Interrupted => "turn interrupted",
+                TurnOutcome::Unknown => "turn ended (outcome unknown)",
+            }
+            .to_owned()
+        }
         EventKind::RateLimited { detail } => format!("rate limited: {detail}"),
         EventKind::Error { message } => format!("error: {message}"),
         EventKind::StateChanged { state } => format!("state: {}", state_name(*state)),
@@ -613,6 +622,7 @@ mod tests {
     #[test]
     fn event_lines_are_prefixed_and_indent_continuations() {
         let event = AgentEvent {
+            turn_id: None,
             agent_id: dgc_protocol::ids::AgentId::generate(),
             seq: 7,
             at: String::new(),
@@ -652,6 +662,7 @@ mod tests {
     #[test]
     fn event_lines_escape_controls_but_keep_newlines() {
         let event = AgentEvent {
+            turn_id: None,
             agent_id: dgc_protocol::ids::AgentId::generate(),
             seq: 3,
             at: String::new(),
@@ -676,6 +687,7 @@ mod tests {
     #[test]
     fn discarded_queue_items_are_shown() {
         let event = AgentEvent {
+            turn_id: None,
             agent_id: dgc_protocol::ids::AgentId::generate(),
             seq: 9,
             at: String::new(),
