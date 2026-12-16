@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 pub(super) struct Binding {
     pub run_id: RunId,
     pub attempt: Attempt,
+    pub worktree_run: bool,
 }
 
 fn reserved() -> Attempt {
@@ -175,13 +176,95 @@ impl Binding {
     }
 
     pub(super) fn stopped(&self, shared: &Shared) {
+        // A successful session shutdown may have reaped only the leader.
+        if self.worktree_run && !shared.stop_evidence(&self.attempt) {
+            return;
+        }
         if self.update(shared, |a| a.stop_confirmed = true).is_err() {
             tracing::warn!(agent_id=%self.attempt.agent_id,"cannot confirm attempt shutdown");
         }
     }
 }
 
+/// Both checks must positively report absence. PID reuse, permission
+/// failures and a group that outlives its leader all keep the slot occupied.
+/// These probes never deliver a signal or try to stop a recycled PID.
+fn process_gone(pid: libc::pid_t) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    [pid, -pid].into_iter().all(|target| {
+        // SAFETY: signal 0 only probes the process or its process group.
+        unsafe {
+            libc::kill(target, 0) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+    })
+}
+
+impl Shared {
+    fn stop_evidence(&self, a: &Attempt) -> bool {
+        use crate::spawn_registry::ProviderSpawn;
+        let Ok(Some(record)) = self.store.run_process(&a.agent_id) else {
+            return false;
+        };
+        if record.agent_id != a.agent_id || record.turn_id != a.turn_id || record.attempt_id != a.id
+        {
+            return false;
+        }
+        match record.spawn {
+            ProviderSpawn::NoChild => true,
+            ProviderSpawn::Group { pid } => process_gone(pid),
+        }
+    }
+}
+
 impl AgentManager {
+    fn confirmed_gone(&self, a: &Attempt) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self
+            .previous_providers
+            .get(&a.agent_id)
+            .is_some_and(|previous| previous.iter().any(|identity| identity.possibly_alive()))
+        {
+            return false;
+        }
+        self.shared.stop_evidence(a)
+    }
+
+    /// Revisit only terminal attempts. The dispatcher calls this again while
+    /// blocked, since shutdown can finish after the startup recovery budget.
+    pub(super) fn reconciled_runs(&self) -> Result<Vec<Run>, AgentError> {
+        let live: std::collections::HashSet<_> = lock(&self.shared.live).keys().cloned().collect();
+        let _guard = lock(&self.shared.ledger);
+        let mut runs = self.shared.store.list_runs().map_err(unavailable)?;
+        for run in runs.iter_mut().filter(|r| r.origin.is_some()) {
+            let mut changed = false;
+            for a in run
+                .tasks
+                .iter_mut()
+                .filter_map(|task| task.attempts.last_mut())
+            {
+                if !a.stop_confirmed
+                    && matches!(
+                        a.state,
+                        AttemptState::NeedsReview | AttemptState::Finished { .. }
+                    )
+                    && !live.contains(&a.agent_id)
+                    && self.confirmed_gone(a)
+                {
+                    a.stop_confirmed = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.shared.store.put_run(run).map_err(unavailable)?;
+                self.shared.slot_changed.notify_one();
+            }
+        }
+        Ok(runs)
+    }
+
     /// Persist input and every initial identity before any provider side effect.
     /// Replays return the original receipt, even after the run has changed.
     pub fn reserve_run(
@@ -250,7 +333,8 @@ impl AgentManager {
             .ok_or(AgentError::NotFound("current attempt"))?;
         let gate = self.workspace_start_gate(&task.input.workspace_id);
         let _starts = gate.lock.read().await;
-        self.launch_under_gate(run_id, id, task.input).await
+        self.launch_under_gate(run_id, id, task.input, run.origin.is_some())
+            .await
     }
 
     pub(super) async fn launch_under_gate(
@@ -258,6 +342,7 @@ impl AgentManager {
         run_id: &RunId,
         id: &AttemptId,
         input: AgentCreateParams,
+        worktree_run: bool,
     ) -> Result<AgentId, AgentError> {
         let (attempt, claimed) = self.shared.change_attempt(run_id, id, |a| {
             let claimed = match a.state {
@@ -277,6 +362,7 @@ impl AgentManager {
         let binding = Binding {
             run_id: run_id.clone(),
             attempt,
+            worktree_run,
         };
         let launch = async {
             let workspace = self.active_workspace(&input.workspace_id)?;

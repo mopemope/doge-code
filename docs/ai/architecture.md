@@ -210,6 +210,18 @@ or an await. Run agents are one-turn roots with dgc MCP disabled. A retry
 requires a confirmed failure and rechecks the same clean branch and commit.
 `run.list` returns one run per page with sibling cursors and omits prompt bodies.
 
+For worktree runs the actor scopes a spawn observer to the provider startup
+future. In `spawn_registry` a close-on-exec pipe reports the child's process
+group leader PID just before exec. This distinguishes failure before exec
+from errors after a child was created. The actor persists the observation
+in `agents/<agent_id>/run-process.json` (0600) bound to the attempt and
+turn. The existing generation recovery owns process cleanup. Slot recovery
+only probes for absence (signal 0) and requires ESRCH for both PID and PGID
+or evidence that exec was never reached. Missing evidence, PID reuse and
+uncertain probes keep capacity reserved. Recovery updates only the current
+terminal attempt's stop flag after matching all IDs. The dispatcher never
+rebuilds old tickets and never interprets absence as a turn result.
+
 User-only `review.diff`, `review.verify` and `review.send` share the run
 service. `agent/review/diff.rs` collects bounded Git output and hashes the
 checkout, including untracked file bytes. The script supervisor writes the

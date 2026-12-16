@@ -222,6 +222,16 @@ dgc runs retry "$RUN" "$FAILED_ATTEMPT"
   slot. After restart, unlaunched queued tasks are interrupted, uncertain
   launches and results need review, and nothing is resent automatically.
   An unconfirmed stop continues to count against the limit.
+  For new attempts the daemon records whether the provider reached exec
+  and the process group it started in. After startup failure or a daemon
+  crash, it checks this evidence on restart, when listing runs and while
+  waiting for capacity. A confirmed failed launch frees a slot. A crashed
+  attempt can still show **outcome unknown** with `stop_confirmed: true`
+  once its process and group are gone. This frees capacity for new work
+  without replaying the prompt or making an unknown outcome retryable.
+  Missing or inconsistent records (including older attempts without this
+  evidence) keep the slot reserved. Inspect `dgc --json runs show RUN`
+  and `dgc logs AGENT` before deciding how to proceed.
 - Retry accepts only the latest failed attempt after confirmed shutdown.
   It starts a fresh agent in the original checkout. The branch and HEAD must
   still match the recorded branch and base. Running agents or scripts,

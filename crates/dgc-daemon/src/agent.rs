@@ -1978,7 +1978,11 @@ impl AgentManager {
     /// Mark records left live at daemon startup as stopped. Cancel unresolved
     /// permissions in the latest turn within the event log's tail budget.
     pub(crate) fn recover_live_on_startup(&self) -> Result<(), AgentError> {
-        let mut first_error = self.shared.recover_runs().err();
+        let mut first_error = self
+            .shared
+            .recover_runs()
+            .and_then(|()| self.reconciled_runs().map(drop))
+            .err();
         let live = lock(&self.shared.live);
         for mut agent in self.list()? {
             let previous = agent.state;

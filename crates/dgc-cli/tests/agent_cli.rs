@@ -1996,3 +1996,139 @@ fn run_review_same_file_count_and_provider_start_race_require_reconfirmation() {
     assert_eq!(after["outcome"], "succeeded");
     assert_eq!(stdout(&logs).matches("turn started").count(), 2);
 }
+
+#[test]
+fn slot_recovery_failed_exec_returns_both_slots() {
+    let a = AgentEnv::new("claude_turn", None);
+    let project = parallel_project(&a);
+    // The daemon already resolved this executable during its version probe.
+    let bin = a.env.dir.path().join("bin");
+    fs::rename(bin.join("claude"), bin.join("offline")).unwrap();
+    let first = parallel_start(&a, &project, "offline");
+    let id = first["id"].as_str().unwrap();
+    let failed = parallel_wait(&a, id, &["failed", "failed"]);
+    for task in failed["tasks"].as_array().unwrap() {
+        assert_eq!(task["attempts"][0]["stop_confirmed"], true);
+    }
+    fs::rename(bin.join("offline"), bin.join("claude")).unwrap();
+    assert_success(&a.run(&[
+        "runs",
+        "retry",
+        id,
+        failed["tasks"][0]["attempts"][0]["id"].as_str().unwrap(),
+    ]));
+    parallel_wait(&a, id, &["succeeded", "failed"]);
+    let next = parallel_start(&a, &project, "online");
+    parallel_wait(
+        &a,
+        next["id"].as_str().unwrap(),
+        &["succeeded", "succeeded"],
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn slot_recovery_crash_returns_confirmed_slots_without_replay() {
+    let a = AgentEnv::new("claude_permit_plan", None);
+    let project = parallel_project(&a);
+    let first = parallel_start(&a, &project, "crash");
+    let id = first["id"].as_str().unwrap();
+    let live = parallel_wait(&a, id, &["waiting_permission", "waiting_permission"]);
+    crash_slot_daemon(&a);
+    let deadline = Instant::now() + WAIT;
+    let restored = loop {
+        let run = parallel_wait(&a, id, &["needs_review", "needs_review"]);
+        if (0..2).all(|i| run["tasks"][i]["attempts"][0]["stop_confirmed"] == true) {
+            break run;
+        }
+        assert!(Instant::now() < deadline, "{run}");
+        sleep(Duration::from_millis(50));
+    };
+    assert_eq!(parallel_start(&a, &project, "crash"), first);
+    for i in 0..2 {
+        let attempts = &restored["tasks"][i]["attempts"];
+        assert_eq!(attempts.as_array().unwrap().len(), 1);
+        assert_eq!(attempts[0]["id"], live["tasks"][i]["attempts"][0]["id"]);
+        assert_eq!(attempts[0]["stop_confirmed"], true);
+    }
+    assert_eq!(
+        json(&a.run(&["--json", "permit", "ls"]))["permissions"],
+        serde_json::json!([])
+    );
+    let next = parallel_start(&a, &project, "after-crash");
+    parallel_wait(
+        &a,
+        next["id"].as_str().unwrap(),
+        &["waiting_permission", "waiting_permission"],
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn crash_slot_daemon(a: &AgentEnv) {
+    let pid = a.env.lock_pid().unwrap();
+    assert!(pid > 1);
+    // SAFETY: only the daemon holding this test's isolated state root.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    sleep(Duration::from_millis(250));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn slot_recovery_missing_mismatched_and_live_evidence_hold_capacity() {
+    let a = AgentEnv::new("claude_permit_plan", None);
+    let project = parallel_project(&a);
+    let first = parallel_start(&a, &project, "unconfirmed");
+    let id = first["id"].as_str().unwrap();
+    let live = parallel_wait(&a, id, &["waiting_permission", "waiting_permission"]);
+    crash_slot_daemon(&a);
+    let paths = [0, 1].map(|i| {
+        let agent = live["tasks"][i]["attempts"][0]["agent_id"]
+            .as_str()
+            .unwrap();
+        a.env
+            .paths
+            .state_dir
+            .join("agents")
+            .join(agent)
+            .join("run-process.json")
+    });
+    let records = paths.each_ref().map(|path| fs::read(path).unwrap());
+    // Simulate an old attempt without evidence and a record from another attempt.
+    fs::rename(&paths[0], paths[0].with_extension("saved")).unwrap();
+    fs::write(&paths[1], &records[0]).unwrap();
+    let restored = parallel_wait(&a, id, &["needs_review", "needs_review"]);
+    for i in 0..2 {
+        assert_eq!(restored["tasks"][i]["attempts"][0]["stop_confirmed"], false);
+    }
+    let next = parallel_start(&a, &project, "blocked");
+    let next_id = next["id"].as_str().unwrap();
+    parallel_wait(&a, next_id, &["queued", "queued"]);
+    // Synthetic: the first PID is still live. Probes must never signal it.
+    let mut busy: Value = serde_json::from_slice(&records[0]).unwrap();
+    busy["data"]["spawn"]["Group"]["pid"] = std::process::id().into();
+    fs::rename(paths[0].with_extension("saved"), &paths[0]).unwrap();
+    fs::write(&paths[0], serde_json::to_vec(&busy).unwrap()).unwrap();
+    fs::write(&paths[1], &records[1]).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let run = parallel_wait(&a, id, &["needs_review", "needs_review"]);
+        assert_eq!(run["tasks"][0]["attempts"][0]["stop_confirmed"], false);
+        if run["tasks"][1]["attempts"][0]["stop_confirmed"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(50));
+    }
+    parallel_wait(&a, next_id, &["waiting_permission", "queued"]);
+    assert_eq!(parallel_start(&a, &project, "unconfirmed"), first);
+}
+
+#[test]
+fn slot_recovery_provider_exits_during_initialization() {
+    let a = AgentEnv::new("claude_turn", None);
+    let project = parallel_project(&a);
+    let wrapper = a.env.dir.path().join("bin/claude");
+    write_script(&wrapper, "#!/bin/sh\nexit 19\n", 0o700);
+    let first = parallel_start(&a, &project, "init");
+    parallel_wait(&a, first["id"].as_str().unwrap(), &["failed", "failed"]);
+}

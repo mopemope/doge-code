@@ -98,9 +98,7 @@ impl Runs {
     }
 
     pub(super) fn records(&self) -> Result<Vec<Run>, AgentError> {
-        let shared = &self.agents.shared;
-        let _guard = lock(&shared.ledger);
-        shared.store.list_runs().map_err(unavailable)
+        self.agents.reconciled_runs()
     }
 
     pub(super) fn has_capacity(&self, limit: usize) -> Result<bool, AgentError> {
@@ -141,7 +139,12 @@ impl Runs {
             }
             RpcMethod::RunRetry | RpcMethod::RunStop => {
                 let RunAction { id, attempt } = parse(params)?;
-                let run = self.agents.run_record(&id)?;
+                let mut run = self.agents.run_record(&id)?;
+                if method == RpcMethod::RunRetry && !target(&run, &attempt)?.2.stop_confirmed {
+                    // The user can retry directly without first refreshing the list.
+                    self.agents.reconciled_runs()?;
+                    run = self.agents.run_record(&id)?;
+                }
                 let (origin, task, a) = target(&run, &attempt)?;
                 if method == RpcMethod::RunStop {
                     self.agents.request_attempt_stop(&id, &attempt).await?;
@@ -294,7 +297,7 @@ impl Runs {
         let _scripts = self.scripts.exclude_starts().await;
         self.check_checkout(origin, task).await?;
         self.agents
-            .launch_under_gate(id, attempt, task.input.clone())
+            .launch_under_gate(id, attempt, task.input.clone(), true)
             .await?;
         Ok(())
     }

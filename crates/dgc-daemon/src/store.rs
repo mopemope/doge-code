@@ -27,6 +27,15 @@ const WORKSPACES_DIR: &str = "workspaces";
 const AGENTS_DIR: &str = "agents";
 const PURGE_TRASH_PREFIX: &str = ".purging-";
 const RUNS_DIR: &str = "runs";
+
+/// Private evidence, never sent over the run RPC. Each attempt owns a fresh agent.
+#[derive(serde::Deserialize, Serialize)]
+pub(crate) struct RunProcess {
+    pub agent_id: AgentId,
+    pub attempt_id: dgc_protocol::ids::AttemptId,
+    pub turn_id: dgc_protocol::ids::TurnId,
+    pub spawn: crate::spawn_registry::ProviderSpawn,
+}
 const SCHEDULES_DIR: &str = "schedules";
 const SCRIPT_TRUST_DIR: &str = "script-trust";
 
@@ -375,6 +384,21 @@ impl Store {
         let dir = self.state_dir.join("checks");
         open_owned_dir(&dir).map_err(io_err(&dir))?;
         self.get("checks", id.as_str())
+    }
+
+    fn process_dir(&self, id: &AgentId) -> Result<String, StoreError> {
+        let sub = format!("{AGENTS_DIR}/{id}");
+        let dir = self.state_dir.join(&sub);
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        Ok(sub)
+    }
+
+    pub(crate) fn put_run_process(&self, record: &RunProcess) -> Result<(), StoreError> {
+        self.put(&self.process_dir(&record.agent_id)?, "run-process", record)
+    }
+
+    pub(crate) fn run_process(&self, id: &AgentId) -> Result<Option<RunProcess>, StoreError> {
+        self.get(&self.process_dir(id)?, "run-process")
     }
 
     pub(crate) fn put_run(&self, run: &dgc_protocol::run::Run) -> Result<(), StoreError> {
