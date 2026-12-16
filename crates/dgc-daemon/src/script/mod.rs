@@ -13,12 +13,13 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dgc_protocol::ids::WorkspaceId;
+use dgc_protocol::ids::{AgentId, TurnId, WorkspaceId};
 use dgc_protocol::methods::{
     MAX_SCRIPT_LOG_BYTES, ScriptFileState, ScriptListResult, ScriptLogsResult, ScriptState,
     ScriptStatus, ScriptTrustState,
 };
 use dgc_protocol::model::{Workspace, WorkspaceState};
+use dgc_protocol::review::Evidence;
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE};
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStderr, ChildStdout};
@@ -268,6 +269,15 @@ impl ScriptManager {
     }
 
     pub async fn start(&self, id: &WorkspaceId, name: &str) -> Result<(), ScriptError> {
+        self.start_with_check(id, name, None).await
+    }
+
+    pub(crate) async fn start_with_check(
+        &self,
+        id: &WorkspaceId,
+        name: &str,
+        check: Option<(AgentId, TurnId, String)>,
+    ) -> Result<(), ScriptError> {
         let gate = self.start_gate.read().await;
         if *gate {
             return Err(ScriptError::InvalidState("daemon_shutting_down"));
@@ -278,6 +288,9 @@ impl ScriptManager {
         }
         let mut all_runs = self.runs();
         let runs = all_runs.entry(id.clone()).or_default();
+        if check.is_some() && runs.values().any(Run::running) {
+            return Err(ScriptError::InvalidState("workspace script still running"));
+        }
         let previous = runs.get(name);
         if previous.is_some_and(Run::running) {
             return Err(ScriptError::InvalidState("script_running"));
@@ -317,6 +330,43 @@ impl ScriptManager {
             ),
             ("DGC_SCRIPT_NAME", OsString::from(name)),
         ];
+        // Capture exactly the trusted bytes and directory used by this launch.
+        // Invalidate the previous result before any provider-visible side effect.
+        let started_at = now_unix();
+        let evidence = if let Some((agent, turn_id, snapshot)) = check {
+            let cwd = workspace
+                .path
+                .join(def.cwd.as_deref().unwrap_or(Path::new(".")))
+                .canonicalize()?;
+            if def.command.len() > 8192 {
+                return Err(ScriptError::InvalidParams("verification command too long"));
+            }
+            let record = Evidence {
+                turn_id,
+                snapshot,
+                finished_snapshot: None,
+                script: name.into(),
+                command: def.command.clone(),
+                cwd: cwd
+                    .to_str()
+                    .ok_or(ScriptError::InvalidParams("invalid verification directory"))?
+                    .into(),
+                environment: format!(
+                    "{} {} /bin/sh",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                started_at,
+                ended_at: None,
+                exit_code: None,
+                signal: None,
+                stopped: false,
+            };
+            self.store.put_check(&agent, &record)?;
+            Some((self.store.clone(), agent, record, workspace.clone()))
+        } else {
+            None
+        };
         let spec = ChildSpec {
             program: PathBuf::from("/bin/sh"),
             args: vec!["-c".to_owned(), def.command],
@@ -331,7 +381,7 @@ impl ScriptManager {
             Run {
                 stop,
                 execution,
-                started_at: now_unix(),
+                started_at,
                 oldest_log_offset: oldest,
             },
         );
@@ -339,11 +389,11 @@ impl ScriptManager {
         tokio::spawn(supervise(
             (id.clone(), name.to_owned()),
             process,
-            stdout,
-            stderr,
+            (stdout, stderr),
             writer,
             stop_rx,
             execution_tx,
+            evidence,
         ));
         Ok(())
     }
@@ -470,12 +520,13 @@ async fn wait_or_stop(
 async fn supervise(
     (workspace_id, script_name): (WorkspaceId, String),
     mut process: ChildProcess,
-    stdout: ChildStdout,
-    stderr: ChildStderr,
+    (stdout, stderr): (ChildStdout, ChildStderr),
     writer: LogWriter,
     stop: watch::Receiver<Option<Duration>>,
     execution: watch::Sender<Execution>,
+    evidence: Option<(Store, AgentId, Evidence, Workspace)>,
 ) {
+    let stopped = stop.clone();
     let pid = process.pid();
     let pump = copy_to_log(stdout, stderr, writer);
     tokio::pin!(pump);
@@ -503,6 +554,7 @@ async fn supervise(
             }
         }
     };
+    let observed = status.is_some();
     let status = match status {
         Some(status) => status,
         None => process.terminate(Duration::ZERO).await,
@@ -521,10 +573,18 @@ async fn supervise(
         signal = status.and_then(|status| status.signal()),
         "script exited"
     );
-    execution.send_replace(Execution::Exited {
-        status,
-        ended_at: now_unix(),
-    });
+    let ended_at = now_unix();
+    if let Some((store, agent, mut check, workspace)) = evidence {
+        check.finished_snapshot = crate::agent::review::finished_snapshot(&workspace).await;
+        check.ended_at = Some(ended_at);
+        check.stopped = stopped.borrow().is_some() || !observed;
+        check.exit_code = status.and_then(|s| s.code());
+        check.signal = status.and_then(|s| s.signal());
+        if store.put_check(&agent, &check).is_err() {
+            tracing::warn!(agent_id=%agent,"could not record verification exit");
+        }
+    }
+    execution.send_replace(Execution::Exited { status, ended_at });
 }
 
 async fn copy_to_log(

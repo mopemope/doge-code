@@ -1841,3 +1841,158 @@ DGC_FAKE_TIMEOUT_MS=60000 exec '{}' "$fixture" "$@"
     let all = json(&a.run(&["--json", "ls"]));
     assert_eq!(all["agents"].as_array().unwrap().len(), 2);
 }
+
+fn review_checkout() -> (AgentEnv, String, String, PathBuf) {
+    let a = AgentEnv::new("claude_turn", None);
+    let project = parallel_project(&a);
+    let receipt = parallel_start(&a, &project, "review");
+    let run = parallel_wait(
+        &a,
+        receipt["id"].as_str().unwrap(),
+        &["succeeded", "succeeded"],
+    );
+    let task = &run["tasks"][0];
+    let ws = task["workspace_id"].as_str().unwrap().to_owned();
+    let agent = task["attempts"][0]["agent_id"].as_str().unwrap().to_owned();
+    let path = stdout(&a.run(&["workspace", "path", &ws])).trim().into();
+    (a, agent, ws, path)
+}
+
+fn review_diff(a: &AgentEnv, target: &str) -> Value {
+    json(&a.run(&["--json", "diff", target]))
+}
+
+#[test]
+fn run_review_compares_all_layers_and_bounds_large_output() {
+    let (a, agent, ws, dir) = review_checkout();
+    let path = dir.join("result.txt");
+    fs::write(&path, "committed\n").unwrap();
+    git(&dir, &["add", "result.txt"]);
+    git(&dir, &["commit", "-qm", "result"]);
+    fs::write(&path, "staged\n").unwrap();
+    git(&dir, &["add", "result.txt"]);
+    fs::write(&path, "unstaged\n").unwrap();
+    fs::write(dir.join("new\u{202e}"), "v1").unwrap();
+    let report = review_diff(&a, &agent);
+    let d = &report["diff"];
+    assert!(d["committed"].as_str().unwrap().contains("+committed"));
+    assert!(d["staged"].as_str().unwrap().contains("+staged"));
+    assert!(d["unstaged"].as_str().unwrap().contains("+unstaged"));
+    assert_eq!(d["untracked"][0], "new\u{202e}");
+    assert_eq!(review_diff(&a, &ws)["diff"], *d);
+    assert!(!stdout(&a.run(&["diff", &ws])).contains('\u{202e}'));
+    assert!(stdout(&a.run(&["diff", &agent, "--stat", "--base", "HEAD"])).contains("result.txt"));
+    assert_eq!(report["usage"]["output_tokens"], 1);
+    assert!(report["usage"]["input_tokens"].is_null());
+    assert_eq!(report["verification"], "not_run");
+    assert!(report["model_report"].as_str().unwrap().contains("pong"));
+    assert_eq!(a.agent(&agent)["path"], dir.to_str().unwrap());
+    fs::write(dir.join("new\u{202e}"), "v2").unwrap();
+    assert_ne!(review_diff(&a, &agent)["diff"]["snapshot"], d["snapshot"]);
+    git(&dir, &["checkout", "--detach", "-q"]);
+    assert!(review_diff(&a, &agent)["diff"]["snapshot"].is_null());
+    git(&dir, &["checkout", "-q", "-"]);
+    assert!(review_diff(&a, &agent)["diff"]["snapshot"].is_string());
+    fs::write(path, "a".repeat(100000)).unwrap();
+    let big = review_diff(&a, &agent);
+    assert_eq!(big["diff"]["truncated"], true);
+    assert!(big["diff"]["snapshot"].is_null());
+}
+
+#[test]
+fn run_review_verification_requires_trust_and_current_evidence() {
+    let (a, agent, ws, dir) = review_checkout();
+    fs::write(
+        dir.join("dgc.json"),
+        r#"{"version":1,"scripts":{"ok":{"command":"exit 0"},"bad":{"command":"exit 7"},"write":{"command":"echo delta > generated"}}}"#,
+    )
+    .unwrap();
+    let initial = review_diff(&a, &agent);
+    let snapshot = initial["diff"]["snapshot"].as_str().unwrap();
+    let verify = |name: &str| a.run(&["review", "verify", &agent, name, "--snapshot", snapshot]);
+    assert!(!verify("ok").status.success());
+    assert_success(&a.run(&["script", "trust", "--workspace", &ws, "--yes"]));
+    for (name, expected, code) in [("bad", "failed", 7), ("ok", "passed", 0)] {
+        assert_success(&verify(name));
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let report = review_diff(&a, &agent);
+            if report["verification"] == expected {
+                let e = &report["evidence"];
+                assert_eq!(e["exit_code"], code);
+                assert_eq!(e["snapshot"], snapshot);
+                assert_eq!(e["command"], format!("exit {code}"));
+                assert!(e["environment"].as_str().unwrap().contains("/bin/sh"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "{report}");
+            sleep(Duration::from_millis(50));
+        }
+    }
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_eq!(review_diff(&a, &agent)["verification"], "passed");
+    assert_success(&verify("write"));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let report = review_diff(&a, &agent);
+        if report["evidence"]["finished_snapshot"].is_string() {
+            assert_eq!(report["verification"], "stale");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{report}");
+        sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(dir.join("generated")).unwrap();
+    assert_eq!(review_diff(&a, &agent)["verification"], "stale");
+    fs::write(dir.join("new"), "changed").unwrap();
+    assert_eq!(review_diff(&a, &agent)["verification"], "stale");
+    assert!(!verify("ok").status.success());
+}
+
+#[test]
+fn run_review_same_file_count_and_provider_start_race_require_reconfirmation() {
+    let (a, agent, _, dir) = review_checkout();
+    let path = dir.join("new");
+    fs::write(&path, "old").unwrap();
+    let report = review_diff(&a, &agent);
+    let notes = a.env.dir.path().join("draft.json");
+    fs::write(&notes,r#"[{"section":"untracked","row":1,"text":"First note"},{"section":"untracked","row":1,"text":"Second note"}]"#).unwrap();
+    let send = |report: &Value| {
+        a.run(&[
+            "review",
+            "send",
+            &agent,
+            "--notes",
+            notes.to_str().unwrap(),
+            "--snapshot",
+            report["diff"]["snapshot"].as_str().unwrap(),
+        ])
+    };
+    fs::write(&path, "new").unwrap();
+    let stale = send(&report);
+    assert!(!stale.status.success() && stderr(&stale).contains("diff changed"));
+    let wrapper = a.env.dir.path().join("bin/claude");
+    let original = fs::read_to_string(&wrapper).unwrap();
+    write_script(
+        &wrapper,
+        &original.replace("#!/bin/sh", "#!/bin/sh\nprintf race > new"),
+        0o700,
+    );
+    let changed = send(&review_diff(&a, &agent));
+    assert!(
+        !changed.status.success() && stderr(&changed).contains("diff changed"),
+        "{}",
+        stderr(&changed)
+    );
+    assert!(!stdout(&a.run(&["logs", &agent])).contains("First note"));
+    write_script(&wrapper, &original, 0o700);
+    assert_success(&send(&review_diff(&a, &agent)));
+    a.wait_state(&agent, "stopped");
+    let logs = a.run(&["logs", &agent]);
+    assert_eq!(stdout(&logs).matches("First note").count(), 1);
+    assert_eq!(stdout(&logs).matches("Second note").count(), 1);
+    let after = review_diff(&a, &agent);
+    assert_eq!(after["turn_id"], report["turn_id"]);
+    assert_eq!(after["outcome"], "succeeded");
+    assert_eq!(stdout(&logs).matches("turn started").count(), 2);
+}

@@ -58,6 +58,7 @@ use tracing::{info, warn};
 
 mod actor;
 mod ledger;
+pub(crate) mod review;
 pub(crate) mod runs;
 
 use self::actor::{Command, Launch, Start, run_actor};
@@ -1377,6 +1378,15 @@ impl AgentManager {
         let workspace_id = self.load(id)?.workspace_id;
         let gate = self.workspace_start_gate(&workspace_id);
         let _starts = gate.lock.read().await;
+        self.resume_under_gate(id, Start::Resume, None)
+    }
+
+    fn resume_under_gate(
+        &self,
+        id: &AgentId,
+        start: Start,
+        started: Option<oneshot::Sender<Result<(), AgentError>>>,
+    ) -> Result<Agent, AgentError> {
         let mut live = lock(&self.shared.live);
         let mut agent = self.load(id)?;
         let workspace = self.active_workspace(&agent.workspace_id)?;
@@ -1393,8 +1403,22 @@ impl AgentManager {
         let adapter = self.adapter(agent.provider)?;
         let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
         let queue = load_queue(&self.shared.queue_path(id))?;
+        let review = matches!(start, Start::Review { .. });
+        if review
+            && (agent
+                .provider_session_id
+                .as_deref()
+                .is_none_or(str::is_empty)
+                || !queue.is_empty()
+                || agent.auto_approve
+                || agent.mcp)
+        {
+            return Err(AgentError::InvalidState {
+                state: "review needs original session with empty queue".into(),
+            });
+        }
         agent.last_error = None;
-        agent.stop_when_idle = false;
+        agent.stop_when_idle = review;
         self.shared.store_state(&mut agent, AgentState::Starting)?;
         info!(agent_id = %agent.id, queued = queue.len(), "agent resuming");
         let launch = Launch {
@@ -1402,10 +1426,10 @@ impl AgentManager {
             agent: agent.clone(),
             cwd: workspace.path,
             mcp,
-            started: None,
+            started,
             archive_when_done: false,
             binding: None,
-            start: Start::Resume,
+            start,
             queue,
             timeouts: self.timeouts,
         };

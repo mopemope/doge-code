@@ -871,6 +871,7 @@ pub enum PermissionNotice {
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    Review(Box<super::review::Pane>),
     Runs(Box<super::runs::Browser>),
     Permission {
         permission: PendingPermission,

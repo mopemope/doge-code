@@ -35,6 +35,8 @@ pub enum WorkspaceCommand {
         #[arg(long, requires = "worktree")]
         slug: Option<String>,
     },
+    /// Print the checkout path.
+    Path { id: WorkspaceId },
     /// List active workspaces.
     Ls {
         /// Only workspaces of this project.
@@ -77,6 +79,19 @@ pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
             let workspace: Workspace = client.call(WORKSPACE_CREATE, &params).await?;
             print_workspace(&workspace, json)?;
         }
+        WorkspaceCommand::Path { id } => {
+            let ws = lookup(&mut client, &id)
+                .await?
+                .ok_or("active workspace not found")?;
+            if json {
+                write_line!(
+                    "{}",
+                    output::escape_json_line(&serde_json::json!({"path":ws.path}).to_string())
+                )?;
+            } else {
+                write_line!("{}", output::escape_line(&ws.path.to_string_lossy()))?;
+            }
+        }
         WorkspaceCommand::Ls { project } => {
             let result: serde_json::Value = client
                 .call(
@@ -108,6 +123,17 @@ pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+pub(super) async fn lookup(
+    client: &mut dgc_client::Client,
+    id: &WorkspaceId,
+) -> CliResult<Option<Workspace>> {
+    let result: serde_json::Value = client
+        .call(WORKSPACE_LIST, &WorkspaceListParams { project_id: None })
+        .await?;
+    let all: Vec<Workspace> = serde_json::from_value(result["workspaces"].clone())?;
+    Ok(all.into_iter().find(|w| w.id == *id))
 }
 
 fn print_workspace(workspace: &Workspace, json: bool) -> CliResult<()> {

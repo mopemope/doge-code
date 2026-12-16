@@ -11,6 +11,7 @@ pub mod backend;
 pub mod input;
 pub mod layout;
 pub mod render;
+mod review;
 mod runs;
 pub mod state;
 pub mod update;
@@ -49,6 +50,10 @@ pub enum ConnectionState {
 /// What an RPC call was for, so [`AppEvent::RpcDone`] can update the state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestTag {
+    Review {
+        token: dgc_protocol::ids::RunId,
+        method: &'static str,
+    },
     Runs {
         token: dgc_protocol::ids::RunId,
         mutation: bool,

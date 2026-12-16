@@ -309,9 +309,13 @@ impl DaemonDispatcher {
             RpcMethod::AgentPurge => handlers::agent_purge(agents, params).await,
             RpcMethod::AgentResume => handlers::agent_resume(agents, params).await,
             RpcMethod::AgentEvents => handlers::agent_events(agents, params),
-            RpcMethod::RunStart | RpcMethod::RunList | RpcMethod::RunRetry | RpcMethod::RunStop => {
-                self.runs.call(registered, params).await
-            }
+            RpcMethod::ReviewDiff
+            | RpcMethod::ReviewVerify
+            | RpcMethod::ReviewSend
+            | RpcMethod::RunStart
+            | RpcMethod::RunList
+            | RpcMethod::RunRetry
+            | RpcMethod::RunStop => self.runs.call(registered, params).await,
             RpcMethod::ScheduleCreate => handlers::schedule_create(schedules, params).await,
             RpcMethod::ScheduleList => handlers::schedule_list(schedules, params),
             RpcMethod::ScheduleGet => handlers::schedule_get(schedules, params),

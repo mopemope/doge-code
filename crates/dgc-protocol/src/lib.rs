@@ -7,6 +7,7 @@ pub mod event;
 pub mod ids;
 pub mod methods;
 pub mod model;
+pub mod review;
 pub mod rpc;
 pub mod run;
 

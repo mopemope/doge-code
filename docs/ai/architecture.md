@@ -210,6 +210,15 @@ or an await. Run agents are one-turn roots with dgc MCP disabled. A retry
 requires a confirmed failure and rechecks the same clean branch and commit.
 `run.list` returns one run per page with sibling cursors and omits prompt bodies.
 
+User-only `review.diff`, `review.verify` and `review.send` share the run
+service. `agent/review/diff.rs` collects bounded Git output and hashes the
+checkout, including untracked file bytes. The script supervisor writes the
+latest verification to a private `checks/<agent_id>.json` record before
+launch and after observing termination. The TUI owns unsent drafts.
+Feedback uses the admission lock and workspace gate, then the actor checks
+the snapshot after session startup. This turn has no attempt binding.
+Original outcomes come from the ledger, with text and usage filtered by turn.
+
 Since protocol 8, the daemon separates `permission.list` summaries from `permission.get`
 details. List pages use the last returned permission ID as an exclusive
 `after` cursor, even after deletion. Each page is limited to 128 entries and

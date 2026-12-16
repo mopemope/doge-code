@@ -200,13 +200,21 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
         }
         AgentCommand::Show { id } => {
             let agent: Agent = client.call(AGENT_GET, &AgentIdParams { id }).await?;
+            let ws = super::workspace::lookup(&mut client, &agent.workspace_id).await?;
+            let path = ws.as_ref().map(|w| w.path.to_string_lossy());
+            let branch = ws.as_ref().and_then(|w| w.branch.as_deref());
             if json {
-                write_line!(
-                    "{}",
-                    output::escape_json_line(&serde_json::to_string(&agent)?)
-                )?;
+                let mut result = serde_json::to_value(&agent)?;
+                result["path"] = serde_json::json!(path);
+                result["branch"] = serde_json::json!(branch);
+                write_line!("{}", output::escape_json_line(&result.to_string()))?;
             } else {
                 write_line!("{}", output::agent_details(&agent))?;
+                write_line!(
+                    "path: {}\nbranch: {}",
+                    output::escape_line(path.as_deref().unwrap_or("-")),
+                    output::escape_line(branch.unwrap_or("-"))
+                )?;
             }
         }
         AgentCommand::Send { id, behavior, text } => {

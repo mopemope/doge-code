@@ -98,6 +98,7 @@ impl Store {
             WORKSPACES_DIR,
             AGENTS_DIR,
             RUNS_DIR,
+            "checks",
             SCHEDULES_DIR,
             SCRIPT_TRUST_DIR,
         ] {
@@ -357,6 +358,23 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(io_err(trash)(err)),
         }
+    }
+
+    pub(crate) fn put_check(
+        &self,
+        id: &AgentId,
+        check: &dgc_protocol::review::Evidence,
+    ) -> Result<(), StoreError> {
+        self.put("checks", id.as_str(), check)
+    }
+
+    pub(crate) fn get_check(
+        &self,
+        id: &AgentId,
+    ) -> Result<Option<dgc_protocol::review::Evidence>, StoreError> {
+        let dir = self.state_dir.join("checks");
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        self.get("checks", id.as_str())
     }
 
     pub(crate) fn put_run(&self, run: &dgc_protocol::run::Run) -> Result<(), StoreError> {

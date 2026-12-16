@@ -6,6 +6,7 @@ pub mod handoff;
 pub mod permit;
 pub mod profile;
 pub mod project;
+pub mod review;
 pub mod runs;
 pub mod schedule;
 pub mod script;

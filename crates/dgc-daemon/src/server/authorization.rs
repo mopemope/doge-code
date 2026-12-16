@@ -23,11 +23,11 @@ impl From<RpcMethod> for Access {
             | AgentGet | AgentEvents | ScheduleList | ScheduleGet | ScriptLogs | PermissionList
             | PermissionGet | Subscribe | Unsubscribe => Self::Read,
             AgentCreate | AgentSend | AgentInterrupt | AgentArchive => Self::Descendant,
-            RunStart | RunList | RunStop | RunRetry | DaemonShutdown | ProjectAdd
-            | ProjectRemove | WorkspaceCreate | WorkspaceArchive | AgentHandoff | AgentPurge
-            | AgentResume | ScheduleCreate | SchedulePause | ScheduleResume | ScheduleRun
-            | ScheduleRemove | ScriptList | ScriptTrust | ScriptStart | ScriptStop
-            | PermissionRespond => Self::User,
+            ReviewDiff | ReviewVerify | ReviewSend | RunStart | RunList | RunStop | RunRetry
+            | DaemonShutdown | ProjectAdd | ProjectRemove | WorkspaceCreate | WorkspaceArchive
+            | AgentHandoff | AgentPurge | AgentResume | ScheduleCreate | SchedulePause
+            | ScheduleResume | ScheduleRun | ScheduleRemove | ScriptList | ScriptTrust
+            | ScriptStart | ScriptStop | PermissionRespond => Self::User,
         }
     }
 }

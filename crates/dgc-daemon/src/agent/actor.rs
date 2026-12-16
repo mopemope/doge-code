@@ -56,8 +56,16 @@ pub(super) enum Command {
 }
 
 pub(super) enum Start {
-    Create { prompt: String, turn_id: TurnId },
+    Create {
+        prompt: String,
+        turn_id: TurnId,
+    },
     Resume,
+    Review {
+        workspace: Box<dgc_protocol::model::Workspace>,
+        snapshot: String,
+        prompt: String,
+    },
 }
 
 enum Flow {
@@ -116,7 +124,7 @@ pub(super) async fn run_actor(
         timeouts,
     } = launch;
     let resume_session_id = match start {
-        Start::Resume => agent.provider_session_id.clone(),
+        Start::Resume | Start::Review { .. } => agent.provider_session_id.clone(),
         Start::Create { .. } => None,
     };
     let spec = AgentSpec {
@@ -130,7 +138,7 @@ pub(super) async fn run_actor(
     let queue_path = shared.queue_path(&agent.id);
     let mut active = match &start {
         Start::Create { turn_id, .. } => Some(turn_id.clone()),
-        Start::Resume => None,
+        Start::Resume | Start::Review { .. } => None,
     };
     let session = match bounded(timeouts.start, "start", adapter.start(spec)).await {
         Ok(session) => session,
@@ -214,6 +222,35 @@ pub(super) async fn run_actor(
         .await
         .map(|()| true),
         Start::Resume => actor.send_next_queued().await,
+        Start::Review {
+            workspace,
+            snapshot,
+            prompt,
+        } => {
+            // Provider initialization can take a minute or change the checkout.
+            // Compare again immediately before this session receives the draft.
+            if !super::review::unchanged(&workspace, &snapshot).await {
+                actor.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
+                actor.shared.finish(&mut actor.agent, AgentState::Stopped);
+                if let Some(reply) = started {
+                    let _ = reply.send(Err(AgentError::InvalidState {
+                        state: "diff changed, review again".into(),
+                    }));
+                }
+                return;
+            }
+            let turn = TurnId::generate();
+            bounded(
+                timeouts.call,
+                "send_user",
+                actor.session.send_turn(Some(turn.clone()), &prompt),
+            )
+            .await
+            .map(|()| {
+                actor.record_turn_start(turn, prompt, SendBehavior::Queue);
+                true
+            })
+        }
     };
     match begun {
         Ok(true) => {
