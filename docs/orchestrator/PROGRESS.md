@@ -23,6 +23,10 @@
 
 ## 現在の作業
 
+- 2026-12-16 PR 4（WP10）。#205 マージ後の develop `9e575dc` から `codex/run-review` を分岐。PR 2 の TurnId、PR 3 の開始コミット・停止確認・起動枠、既存の Git 子プロセス管理とスクリプト信頼判定を再利用。
+  - 最初に `scripts/test-run-review.py` で TUI の 2 作業開始 → 一方が承認待ち → 他方の成功を確認 → daemon 再起動 → 同じ Run の一覧と staged 差分を確認する手順を作り、差分表示がない状態で失敗を確認した。[Linux 端末記録](run-review-screen.txt)。再現はルートで `cargo build --workspace --locked` 後に tmux と `python3 scripts/test-run-review.py` を使用。
+  - `agent/review` が差分と試行を照合し、script が証跡を保存。CLI の diff / review と TUI の D で確認。`bash scripts/verify.sh test run_review` 6 件と `test socket_auth` 21 件が通過。同じファイル数での内容変更、再開中の変更、終了時の差分、再起動、元の結果の維持、下書きと明示送信を確認。Linux の tmux でもプレビュー後の同一ファイル変更で送信を拒否し、下書きが残ることを確認。実 Claude / Codex と macOS 実端末は未確認。
+
 - 2026-12-16 PR 3。PR 2（#204）のマージ後の develop `cd4062d` から `codex/parallel-runs` を分岐。WP11/12 はロードマップ上の計画で、複数待機や一括起動の独立した実装はこの時点では未収録。既存の WorkspaceManager、AgentManager、PR 1 の承認中継と PR 2 の台帳を利用。MCP の子、プロファイル、スケジュールの権限や待機方法は変更しない。
   - 受入条件は利用者が指定した共通 base の独立した作業が 2 件並行し、承認待ちと停止確認待ちを含む上限を守り、別作業を停止せず再起動後も履歴を確認できること。daemon の `agent/runs.rs` が起動と枠管理、workspace が git の照合、CLI の `runs` と TUI の `B` が開始・閲覧・停止・再試行を担当。
   - `bash scripts/verify.sh test parallel_runs` で 8 件、`test socket_auth` で 21 件通過。偽 Claude で 2 件の承認待ち、1 枠への制限、base の移動、停止対象の分離、別 agent の稼働・未追跡・staged・コミット済みの変更による再試行拒否、再送と復旧を確認。起動直後の停止信号を取りこぼす競合を修正した。[Linux 端末記録](parallel-runs-screen.txt)。実 Claude / Codex は未確認。
@@ -183,6 +187,8 @@
 | 最終修正 | 子の既定モード、モデル検証、Codex elicitation と MCP 内部エラーの応答 | 完了 | `fix: pin sub-agent modes and tighten MCP edges` |
 
 ## 決定事項
+
+- 2026-12-16 PR 4。利用者指定により、指摘は元セッションで別ターンとして一括送信し、検証は明示指定した信頼済み dgc.json のスクリプトに限る。最新の検証を agent ごとの 0600 ファイルに保持。環境変数は収集せず OS、アーキテクチャ、シェル、作業場所を記録。開始・終了・表示時の差分が一致し、終了値 0 を確認できた場合だけ合格。差分実体と未追跡内容をプロセス再起動後にも照合するため daemon に sha2 0.10.9 を追加。標準の std 機能でファイルを逐次ハッシュし、未追跡内容を RPC に載せない。照合不能なら操作を無効にする。
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
 

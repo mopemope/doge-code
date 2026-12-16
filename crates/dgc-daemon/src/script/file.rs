@@ -215,7 +215,7 @@ fn resolve_cwd(root: &Path, cwd: &Path) -> Result<(PathBuf, PathBuf), ScriptFile
 
 /// Pin the verified directory for spawn. Resolve internal symlinks first, then
 /// open each canonical component relative to its parent without following links.
-pub(super) fn open_cwd(root: &Path, cwd: Option<&Path>) -> Result<File, ScriptFileError> {
+pub(crate) fn open_cwd(root: &Path, cwd: Option<&Path>) -> Result<File, ScriptFileError> {
     let (root, relative) = resolve_cwd(root, cwd.unwrap_or(Path::new(".")))?;
     const FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let error = |_| invalid("cannot open verified cwd");

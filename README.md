@@ -236,6 +236,57 @@ Use `x` to stop or `r` to retry, then Enter to confirm or Esc to cancel.
 Esc closes the browser. Review pending requests from the tree with `p`.
 See the [recorded run and restart](docs/orchestrator/parallel-runs-screen.txt).
 
+## Reviewing a run
+
+Press `D` on an attempt in `B`, or on an agent or workspace in the tree.
+Use Up/Down, Page Up/Down, Home/End and Left/Right to read the patch.
+`R` reloads, Esc returns. [Recorded example](docs/orchestrator/run-review-screen.txt).
+Restart an older daemon after upgrading to pick up the new protocol 9 methods.
+
+- `dgc workspace path WS` prints the active checkout path. `dgc show AGENT`
+  includes the path and branch when available.
+- `dgc diff AGENT_OR_WS [--base REF] [--stat]` shows the current checkout in
+  four sections. Committed compares the run's pinned start commit to HEAD
+  (otherwise the recorded base or HEAD), staged compares HEAD to the index,
+  unstaged compares the index to disk, and untracked lists non-ignored paths.
+  Retries share a checkout. Earlier turns retain their recorded results but
+  the patch is live. Use the agent ID to see the original attempt's outcome,
+  unverified model text and per-turn token counts. Missing counts are
+  unknown (`null` in JSON). Older events outside the recent event window
+  can be unavailable. The model preview is limited to 4 KiB.
+- Use `dgc --json diff AGENT` to obtain `diff.snapshot` or copy the Snapshot
+  from the full text view. Each section is limited to 24 KiB. Stats,
+  truncated patches and uncheckable untracked files (including symlinks,
+  more than 1,024 files or over 32 MiB total) are preview only. A changed
+  worktree branch or a dirty submodule also prevents a complete snapshot.
+
+**Verification.** Inspect and trust the checkout's `dgc.json` with
+`dgc script trust --workspace WS`. Press `v`, enter the script name and
+press Enter, or use `dgc review verify AGENT SCRIPT --snapshot HASH`.
+This starts the named script asynchronously. Reload to inspect the latest
+check. Its private record includes the turn, script, command, directory,
+OS, architecture, shell, times, exit status and start/end snapshot hashes.
+Only an observed, uninterrupted exit 0 with matching start, end and current
+snapshots passes. A nonzero exit fails. Missing evidence, a stopped check,
+an outdated snapshot and no check are distinct from a pass. A model's
+report never counts as verification.
+
+**Feedback.** On a patch row press `c`, type a note and press Enter to
+keep it locally. Use `u` to undo the last note, `s` to preview all notes,
+then Enter to send or Esc to go back. Leaving the pane with drafts asks
+before discarding them. Drafts live only in this TUI. From the CLI use
+`dgc review send AGENT --snapshot HASH --notes FILE`. FILE holds a JSON
+array such as `[{"section":"staged","row":7,"text":"Handle empty input"}]`.
+Count rows from 1 within committed, staged, unstaged or untracked, including
+Git headers. Up to 64 notes fit in one 32 KiB feedback prompt.
+
+Both actions require the latest completed attempt with confirmed shutdown
+and a quiet workspace. Send resumes the same provider session for a separate
+turn, preserving the original result. dgc rechecks the patch and untracked
+contents before resuming and again before sending. If they changed, undo
+old drafts, reload and review again. If the connection breaks, inspect
+`dgc logs AGENT` before resending. Review does not merge, push or post a PR.
+
 ## Agents
 
 - `dgc run --workspace ID [--provider claude|codex] [--profile NAME] [--model M] [--mode MODE]

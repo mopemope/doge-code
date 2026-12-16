@@ -400,6 +400,12 @@ fn on_rpc_done(
     result: Result<serde_json::Value, String>,
     fx: &mut Vec<Effect>,
 ) {
+    if let RequestTag::Review { token, method } = request {
+        if let Some(Dialog::Review(pane)) = &mut state.dialog {
+            pane.done(token, method, result);
+        }
+        return;
+    }
     if let RequestTag::Runs { token, mutation } = request {
         if let Some(Dialog::Runs(browser)) = &mut state.dialog {
             browser.done(token, mutation, result, fx);
@@ -474,7 +480,8 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
                 form.error = Some(message.clone());
             }
         }
-        RequestTag::Runs { .. }
+        RequestTag::Review { .. }
+        | RequestTag::Runs { .. }
         | RequestTag::Interrupt { .. }
         | RequestTag::Resume { .. }
         | RequestTag::Archive { .. }
@@ -619,7 +626,8 @@ fn on_rpc_ok(
                 Err(_) => request_snapshot(state, fx, false),
             }
         }
-        RequestTag::Runs { .. }
+        RequestTag::Review { .. }
+        | RequestTag::Runs { .. }
         | RequestTag::Interrupt { .. }
         | RequestTag::Resume { .. }
         | RequestTag::Archive { .. }
@@ -703,6 +711,7 @@ fn on_paste(state: &mut AppState, text: &str) {
                 form.mode_editor()
             }
             Some(Dialog::Handoff(_)) => None,
+            Some(Dialog::Review(pane)) => pane.editor(),
             Some(Dialog::Runs(browser)) => browser.editor(),
             Some(Dialog::NewAgent(form)) => form.editor_mut(),
             Some(Dialog::NewWorkspace(form)) => form.editor_mut(),
@@ -776,6 +785,17 @@ fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
         'r' => agent_call(state, fx, AGENT_RESUME, |agent_id| RequestTag::Resume {
             agent_id,
         }),
+        'D' => {
+            if let Some(id) = state
+                .selected_agent()
+                .map(|a| a.id.to_string())
+                .or_else(|| cursor_workspace(state).map(|w| w.to_string()))
+            {
+                state.open_dialog(Dialog::Review(Box::new(super::review::Pane::new(
+                    id, None, fx,
+                ))));
+            }
+        }
         'B' => state.open_dialog(Dialog::Runs(Box::new(super::runs::Browser::new(
             cursor_project(state),
             fx,
@@ -1070,6 +1090,30 @@ fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
                 }
                 state.close_dialog();
                 state.focus = Focus::Tree;
+            }
+        }
+        Some(Dialog::Review(_)) => {
+            if let Some(Dialog::Review(pane)) = &mut state.dialog
+                && pane.key(key, fx)
+            {
+                if let Some(previous) = pane.previous.take() {
+                    state.dialog = Some(Dialog::Runs(previous));
+                } else {
+                    state.close_dialog();
+                }
+            }
+        }
+        Some(Dialog::Runs(current))
+            if key.printable() == Some('D') && current.review_target().is_some() =>
+        {
+            if let Some(Dialog::Runs(previous)) = state.dialog.take()
+                && let Some(target) = previous.review_target()
+            {
+                state.dialog = Some(Dialog::Review(Box::new(super::review::Pane::new(
+                    target,
+                    Some(previous),
+                    fx,
+                ))));
             }
         }
         Some(Dialog::Runs(_)) => {

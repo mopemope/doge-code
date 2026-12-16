@@ -473,7 +473,7 @@ fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     }
     let hints = match state.focus {
         Focus::Tree => {
-            "\u{2191}\u{2193} move  Enter open  i type  n agent  B runs  w workspace  p permission  \
+            "\u{2191}\u{2193} move  Enter open  i type  n agent  B runs  D diff  w workspace  p permission  \
              H handoff  x stop  r resume  A archive  R refresh  Tab mode  q quit"
         }
         Focus::Input => "Enter send  Tab mode  PgUp/PgDn scroll  Esc back",
@@ -558,6 +558,7 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
             ),
             cursor: None,
         },
+        Dialog::Review(pane) => review_body(pane, inner_width, max_inner_height),
         Dialog::Runs(browser) => runs_body(browser, inner_width, max_inner_height),
         Dialog::Handoff(form) => handoff_body(state, form, (area.width, area.height)),
         Dialog::NewAgent(form) => agent_body(form, inner_width),
@@ -897,6 +898,116 @@ fn field_line(
     )
 }
 
+fn review_body(pane: &super::review::Pane, width: usize, height: usize) -> DialogBody {
+    use super::review::Mode;
+    let mut lines = vec![Line::styled(
+        format!(
+            "{}   {} drafts",
+            escape_line(&pane.target),
+            pane.notes.len()
+        ),
+        bold(),
+    )];
+    let mut cursor = None;
+    if pane.pending.is_some() {
+        lines.push(Line::styled("Waiting for daemon…", dim()));
+    }
+    if let Some(msg) = &pane.notice {
+        lines.push(Line::styled(
+            truncate_cols(msg, width),
+            Style::default().fg(WARN),
+        ));
+    }
+    match &pane.mode {
+        Mode::Browse => lines.push(Line::styled(
+            "↑↓ row  ←→ pan  c comment  u undo  v verify  s send  R reload  Esc",
+            dim(),
+        )),
+        Mode::Discard => lines.push(Line::styled(
+            "Discard drafts? Enter discard  Esc back",
+            Style::default().fg(WARN),
+        )),
+        Mode::Send => {
+            lines.push(Line::styled(
+                "Enter send all to original session  ↑↓ scroll  Esc back",
+                Style::default().fg(WARN),
+            ));
+            let mut preview = Vec::new();
+            for note in &pane.notes {
+                let text = format!(
+                    "{} #{}  {}",
+                    note.section.label(),
+                    note.row,
+                    escape_line(&note.text)
+                );
+                preview.extend(wrapped(&text, width, Style::default()));
+            }
+            let room = height.saturating_sub(lines.len());
+            let start = pane.offset.min(preview.len().saturating_sub(room));
+            lines.extend(preview.into_iter().skip(start).take(room));
+        }
+        Mode::Verify(editor) | Mode::Comment(editor) => {
+            let verify = matches!(pane.mode, Mode::Verify(_));
+            lines.push(Line::styled(
+                if verify {
+                    "Enter runs the named trusted script   Esc cancel"
+                } else {
+                    "Enter saves locally   Esc cancel"
+                },
+                dim(),
+            ));
+            let (line, col) = field_line(
+                if verify { "Script" } else { "Note" },
+                editor,
+                true,
+                "",
+                width,
+            );
+            cursor = Some((lines.len(), col));
+            lines.push(line);
+        }
+    }
+    if !matches!(pane.mode, Mode::Send) {
+        let room = height.saturating_sub(lines.len());
+        let first = pane
+            .selected
+            .saturating_sub(room / 2)
+            .min(pane.rows.len().saturating_sub(room));
+        for (i, row) in pane.rows.iter().enumerate().skip(first).take(room) {
+            let selected = i == pane.selected;
+            let color = if row.text.starts_with('+') {
+                Color::Green
+            } else if row.text.starts_with('-') {
+                Color::Red
+            } else if row.text.starts_with("──") {
+                ACCENT
+            } else {
+                Color::Reset
+            };
+            let style = if selected {
+                bold().fg(Color::Black).bg(ACCENT)
+            } else {
+                Style::default().fg(color)
+            };
+            let text: String = row.text.chars().skip(pane.offset).collect();
+            lines.push(Line::styled(
+                format!(
+                    "{} {}",
+                    if selected { "›" } else { " " },
+                    truncate_cols(&text, width.saturating_sub(2))
+                ),
+                style,
+            ));
+        }
+    }
+    DialogBody {
+        title: " Review diff ",
+        border: ACCENT,
+        lines,
+        cursor,
+    }
+}
+
 fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> DialogBody {
     let mut lines = Vec::new();
     let mut cursor = None;
@@ -936,7 +1047,7 @@ fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> Dia
             lines.push(Line::from("Enter confirm   Esc cancel"));
         } else {
             lines.push(Line::styled(
-                "← older  → newer  ↑↓ attempt  n new  x stop  r retry  Esc close",
+                "←→ run  ↑↓ attempt  D diff  n new  x stop  r retry  Esc close",
                 dim(),
             ));
         }

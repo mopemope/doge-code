@@ -611,6 +611,53 @@ pub fn archive_text(result: &WorkspaceArchiveResult) -> String {
     text
 }
 
+pub(crate) fn review_summary(review: &dgc_protocol::review::Review) -> Vec<String> {
+    let mut lines = Vec::new();
+    if review.diff.truncated {
+        lines.push("Truncated diff — feedback disabled".into());
+    } else if review.diff.snapshot.is_none() {
+        lines.push("Preview only — no complete snapshot".into());
+    }
+    if let Some(turn) = &review.turn_id {
+        lines.push(format!(
+            "Turn {turn}  {}",
+            review
+                .outcome
+                .map_or_else(|| "pending".into(), |o| format!("{o:?}"))
+        ));
+        let count = |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+        let u = &review.usage;
+        lines.push(format!(
+            "Tokens  input {}  output {}  total {}",
+            count(u.input_tokens),
+            count(u.output_tokens),
+            count(u.total_tokens)
+        ));
+        lines.push(format!("Verification  {}", review.verification.label()));
+        if let Some(e) = &review.evidence {
+            lines.push(format!(
+                "{}  {}  exit {}  signal {}",
+                escape_line(&e.script),
+                escape_line(&e.environment),
+                e.exit_code
+                    .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+                e.signal.map_or_else(|| "-".to_owned(), |n| n.to_string())
+            ));
+            lines.push(format!("cwd  {}", escape_line(&e.cwd)));
+            lines.push(format!("command  {}", escape_line(&e.command)));
+        }
+        lines.push(format!(
+            "Model report (unverified)  {}",
+            review
+                .model_report
+                .as_deref()
+                .map(escape_line)
+                .unwrap_or_else(|| "unavailable".into())
+        ));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

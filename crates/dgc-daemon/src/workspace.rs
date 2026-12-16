@@ -316,7 +316,7 @@ pub struct WorkspaceManager {
     write_lock: Mutex<()>,
 }
 
-async fn resolve_commit(root: &Path, base: &str) -> Result<String, WorkspaceError> {
+pub(crate) async fn resolve_commit(root: &Path, base: &str) -> Result<String, WorkspaceError> {
     validate_ref_text("base ref", base)?;
     let commit_ref = format!("{base}^{{commit}}");
     let resolved = git(
@@ -438,6 +438,22 @@ impl WorkspaceManager {
             .map_err(store_error)?
             .ok_or_else(|| WorkspaceError::NotFound("project missing".into()))?;
         resolve_commit(&record.path, base).await
+    }
+
+    pub(crate) async fn check_review_checkout(&self, ws: &Workspace) -> Result<(), WorkspaceError> {
+        if ws.owned
+            && ws.isolation == Isolation::Worktree
+            && is_managed_path(&ws.path, &self.worktrees_dir)
+        {
+            let project = self.get_project(&ws.project_id)?;
+            let plan = inspect_worktree(&project, ws).await?;
+            if plan.exists && plan.registered && plan.branch_to_delete.is_some() {
+                return Ok(());
+            }
+        }
+        Err(WorkspaceError::InvalidState(
+            "run worktree registration changed".into(),
+        ))
     }
 
     pub(crate) async fn check_run_checkout(

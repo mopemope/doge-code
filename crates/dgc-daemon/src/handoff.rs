@@ -220,14 +220,19 @@ pub(crate) async fn git_state(cwd: &Path) -> (String, String) {
 }
 
 async fn git_summary(cwd: &Path, command: &str, args: &[&str]) -> String {
-    match timeout(GIT_TIMEOUT, capture_git(cwd, command, args)).await {
-        Ok(Ok(summary)) => summary,
+    match timeout(GIT_TIMEOUT, capture_git(cwd, command, args, SECTION_BYTES)).await {
+        Ok(Ok(summary)) => String::from_utf8_lossy(&summary).into_owned(),
         Ok(Err(error)) => format!("(git {command} unavailable: {error})"),
         Err(_) => format!("(git {command} unavailable: timed out after 30 s)"),
     }
 }
 
-async fn capture_git(cwd: &Path, command: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn capture_git(
+    cwd: &Path,
+    command: &str,
+    args: &[&str],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let kind = |error: io::Error| error.kind().to_string();
     let mut child = local_command("git", cwd)
         .configure(|git| {
@@ -253,7 +258,7 @@ async fn capture_git(cwd: &Path, command: &str, args: &[&str]) -> Result<String,
     let mut bytes = Vec::new();
     // Drain the rest so a large result neither allocates more nor blocks Git.
     (&mut stdout)
-        .take(SECTION_BYTES as u64)
+        .take(limit as u64)
         .read_to_end(&mut bytes)
         .await
         .map_err(kind)?;
@@ -262,7 +267,7 @@ async fn capture_git(cwd: &Path, command: &str, args: &[&str]) -> Result<String,
         .map_err(kind)?;
     let status = child.wait().await.map_err(kind)?;
     if status.success() {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes)
     } else {
         Err(status.to_string())
     }

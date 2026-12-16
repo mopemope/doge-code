@@ -48,6 +48,13 @@ enum Command {
         #[command(subcommand)]
         command: commands::profile::ProfileCommand,
     },
+    /// Compare committed, staged, unstaged and untracked work.
+    Diff(commands::review::DiffArgs),
+    /// Verify or send feedback on the reviewed snapshot.
+    Review {
+        #[command(subcommand)]
+        command: commands::review::Action,
+    },
     /// Start and inspect independent tasks in separate worktrees.
     Runs {
         #[command(subcommand)]
@@ -92,6 +99,8 @@ async fn main() -> ExitCode {
         Some(Command::Handoff(command)) => commands::handoff::run(command, cli.json).await,
         Some(Command::Agent(command)) => commands::agent::run(command, cli.json).await,
         Some(Command::Profile { command }) => commands::profile::run(command, cli.json).await,
+        Some(Command::Diff(args)) => commands::review::diff(args, cli.json).await,
+        Some(Command::Review { command }) => commands::review::action(command, cli.json).await,
         Some(Command::Runs { command }) => commands::runs::run(command, cli.json).await,
         Some(Command::Schedule { command }) => commands::schedule::run(command, cli.json).await,
         Some(Command::Heartbeat { command }) => {

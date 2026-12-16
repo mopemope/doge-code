@@ -134,6 +134,22 @@ impl Browser {
         }
     }
 
+    pub(super) fn review_target(&self) -> Option<String> {
+        if self.pending.is_some() || self.form.is_some() || self.confirmation.is_some() {
+            return None;
+        }
+        let run = self.page.as_ref()?.run.as_ref()?;
+        Some(
+            run.tasks
+                .iter()
+                .flat_map(|task| &task.attempts)
+                .nth(self.selected)?
+                .attempt
+                .agent_id
+                .to_string(),
+        )
+    }
+
     pub(super) fn editor(&mut self) -> Option<&mut LineEditor> {
         if self.pending.is_some() {
             return None;
@@ -198,6 +214,7 @@ impl Browser {
         };
         let mut attempts = run.tasks.iter().flat_map(|t| &t.attempts);
         match key.key {
+            Key::Home => self.selected = 0,
             Key::Up => self.selected = self.selected.saturating_sub(1),
             Key::Down => {
                 self.selected = (self.selected + 1).min(attempts.count().saturating_sub(1))

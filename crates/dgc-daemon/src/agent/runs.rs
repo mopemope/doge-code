@@ -22,9 +22,11 @@ use tokio::sync::{mpsc, watch};
 
 type Ticket = (RunId, AttemptId);
 pub(crate) struct Runs {
-    agents: Arc<AgentManager>,
-    workspaces: Arc<WorkspaceManager>,
-    scripts: Arc<ScriptManager>,
+    pub(super) agents: Arc<AgentManager>,
+    pub(super) workspaces: Arc<WorkspaceManager>,
+    pub(super) scripts: Arc<ScriptManager>,
+    pub(super) admission: tokio::sync::Mutex<()>,
+    pub(super) limit: usize,
     queue: mpsc::UnboundedSender<Ticket>,
 }
 fn invalid(message: &str) -> RpcError {
@@ -48,6 +50,8 @@ impl Runs {
             workspaces,
             scripts,
             queue,
+            limit,
+            admission: tokio::sync::Mutex::new(()),
         });
         let worker = runs.clone();
         let handle = tokio::spawn(async move {
@@ -57,14 +61,19 @@ impl Runs {
                     _=shutdown.wait_for(|stopped| *stopped)=>return,
                     Some(ticket)=rx.recv()=>ticket,
                 };
-                while !worker.has_capacity(limit).unwrap_or(false) {
+                let _admission = loop {
+                    let guard = worker.admission.lock().await;
+                    if worker.has_capacity(limit).unwrap_or(false) {
+                        break guard;
+                    }
+                    drop(guard);
                     tokio::select! {
                         _=shutdown.wait_for(|stopped| *stopped)=>return,
                         _=worker.agents.shared.slot_changed.notified()=>{},
                         // Retry a temporary storage failure without busy-polling.
                         _=tokio::time::sleep(Duration::from_secs(10))=>{}
                     }
-                }
+                };
                 if *shutdown.borrow() {
                     return;
                 }
@@ -88,13 +97,13 @@ impl Runs {
         (runs, handle)
     }
 
-    fn records(&self) -> Result<Vec<Run>, AgentError> {
+    pub(super) fn records(&self) -> Result<Vec<Run>, AgentError> {
         let shared = &self.agents.shared;
         let _guard = lock(&shared.ledger);
         shared.store.list_runs().map_err(unavailable)
     }
 
-    fn has_capacity(&self, limit: usize) -> Result<bool, AgentError> {
+    pub(super) fn has_capacity(&self, limit: usize) -> Result<bool, AgentError> {
         let records = self.records()?;
         let live = lock(&self.agents.shared.live);
         let count = records
@@ -118,6 +127,9 @@ impl Runs {
 
     pub(crate) async fn call(&self, method: RpcMethod, params: Value) -> Result<Value, RpcError> {
         match method {
+            RpcMethod::ReviewDiff => encode(&self.review(parse(params)?).await?),
+            RpcMethod::ReviewVerify => self.verify(parse(params)?).await,
+            RpcMethod::ReviewSend => self.feedback(parse(params)?).await,
             RpcMethod::RunStart => Ok(json!({"id":self.reserve(parse(params)?).await?})),
             RpcMethod::RunList => {
                 #[derive(serde::Deserialize)]
@@ -144,6 +156,7 @@ impl Runs {
                             "only a failed attempt with confirmed shutdown can be retried",
                         ));
                     }
+                    let _admission = self.admission.lock().await;
                     self.check_checkout(origin, task).await?;
                     let next = self.agents.reserve_retry(&id, &attempt)?;
                     self.enqueue(&id, &next)?;
@@ -219,6 +232,14 @@ impl Runs {
     }
 
     async fn check_checkout(&self, origin: &RunOrigin, task: &Task) -> Result<(), RpcError> {
+        self.check_quiet(task)?;
+        self.workspaces
+            .check_run_checkout(&task.input.workspace_id, &origin.base_commit, &branch(task))
+            .await?;
+        Ok(())
+    }
+
+    pub(super) fn check_quiet(&self, task: &Task) -> Result<(), RpcError> {
         let ws = &task.input.workspace_id;
         if self.scripts.has_running(ws) {
             return Err(invalid("workspace script still running"));
@@ -242,9 +263,6 @@ impl Runs {
                 return Err(invalid("previous provider may still be running"));
             }
         }
-        self.workspaces
-            .check_run_checkout(ws, &origin.base_commit, &branch(task))
-            .await?;
         Ok(())
     }
 
