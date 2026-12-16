@@ -393,8 +393,9 @@ fn permission_mode_changed(mode: &str) -> ProviderEvent {
 fn usage_output_tokens(event: &ProviderEvent) -> u64 {
     match event {
         ProviderEvent::TurnCompleted {
+            turn_id: None,
             usage: Some(usage),
-            completed: true,
+            outcome: dgc_protocol::event::TurnOutcome::Succeeded,
         } => usage["output_tokens"]
             .as_u64()
             .expect("usage.output_tokens"),
@@ -1334,8 +1335,9 @@ async fn claude_records_mode_from_second_turn_init() {
             expected_first.push(permission_mode_changed("default"));
         }
         expected_first.push(ProviderEvent::TurnCompleted {
+            turn_id: None,
             usage: None,
-            completed: true,
+            outcome: dgc_protocol::event::TurnOutcome::Succeeded,
         });
         assert_eq!(first, expected_first, "launch mode: {mode:?}");
         assert_eq!(
@@ -1344,8 +1346,9 @@ async fn claude_records_mode_from_second_turn_init() {
                 session_started("session"),
                 permission_mode_changed("plan"),
                 ProviderEvent::TurnCompleted {
+                    turn_id: None,
                     usage: None,
-                    completed: true
+                    outcome: dgc_protocol::event::TurnOutcome::Succeeded
                 },
             ],
             "launch mode: {mode:?}"
@@ -1383,7 +1386,7 @@ async fn claude_invalid_model_reports_error_and_completes_turn() {
     assert!(matches!(
         events[3],
         ProviderEvent::TurnCompleted {
-            completed: false,
+            outcome: dgc_protocol::event::TurnOutcome::Failed,
             ..
         }
     ));
@@ -1561,8 +1564,12 @@ impl ProviderAdapter for PermissionDuringInterruptAdapter {
 struct PermissionDuringInterruptSession(Box<dyn ProviderSession>, std::sync::OnceLock<String>);
 
 impl ProviderSession for PermissionDuringInterruptSession {
-    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
-        self.0.send_user(text)
+    fn send_turn<'a>(
+        &'a mut self,
+        turn_id: Option<dgc_protocol::ids::TurnId>,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<(), ProviderError>> {
+        self.0.send_turn(turn_id, text)
     }
 
     fn steer<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<bool, ProviderError>> {
@@ -1973,8 +1980,9 @@ async fn claude_interrupt_content_order_when_first_turn_never_started() {
             session_started("session"),
             text("next text"),
             ProviderEvent::TurnCompleted {
+                turn_id: None,
                 usage: None,
-                completed: true
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded
             },
         ]
     );
@@ -2004,8 +2012,9 @@ async fn claude_interrupt_content_order_when_empty_receipt_precedes_old_init() {
             session_started("session"),
             text("next text"),
             ProviderEvent::TurnCompleted {
+                turn_id: None,
                 usage: None,
-                completed: true
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded
             },
         ]
     );
@@ -2034,8 +2043,9 @@ async fn claude_interrupt_content_order_when_first_prompt_stays_queued() {
             session_started("session"),
             text("next text"),
             ProviderEvent::TurnCompleted {
+                turn_id: None,
                 usage: None,
-                completed: true
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded
             },
         ]
     );
@@ -2054,8 +2064,9 @@ async fn claude_interrupt_queued_prompt_after_grace_preserves_replacement() {
             session_started("session"),
             text("next text"),
             ProviderEvent::TurnCompleted {
+                turn_id: None,
                 usage: None,
-                completed: true
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded
             },
         ],
         "the old aborted result must not complete the replacement turn"
@@ -2077,8 +2088,9 @@ async fn claude_interrupt_receipt_without_queue_does_not_skip_unstarted_prompt()
             session_started("session"),
             text("next text"),
             ProviderEvent::TurnCompleted {
+                turn_id: None,
                 usage: None,
-                completed: true
+                outcome: dgc_protocol::event::TurnOutcome::Succeeded
             },
         ]
     );
@@ -2295,4 +2307,81 @@ async fn claude_login_error_surfaces_stderr_tail() {
         errors.iter().any(|m| m.contains("Not logged in")),
         "{errors:?}"
     );
+}
+
+#[tokio::test]
+async fn ledger_real_actor_binds_fake_provider_to_reserved_turn() {
+    use dgc_protocol::event::TurnOutcome;
+    use dgc_protocol::run::AttemptState;
+    let h = Harness::new(fake_adapter("simple_turn"));
+    let params = AgentCreateParams {
+        workspace_id: h.workspace.id.clone(),
+        title: "ledger".into(),
+        provider: Some(ProviderKind::Claude),
+        profile: None,
+        model: Some("haiku".into()),
+        mode: None,
+        initial_prompt: "Reply with exactly the word: pong".into(),
+        labels: BTreeMap::new(),
+        parent_id: None,
+        mcp: false,
+    };
+    let run = h
+        .manager
+        .reserve_run("lost-response", vec![params.clone()])
+        .unwrap();
+    let attempt = h.manager.run_record(&run).unwrap().tasks[0].attempts[0].clone();
+    let agent = h.manager.launch_attempt(&run, &attempt.id).await.unwrap();
+    h.wait_state(&agent, AgentState::Stopped, EVENT_WAIT).await;
+    assert_eq!(agent, attempt.agent_id);
+    let record = h.manager.run_record(&run).unwrap();
+    let final_attempt = &record.tasks[0].attempts[0];
+    assert_eq!(
+        final_attempt.state,
+        AttemptState::Finished {
+            outcome: TurnOutcome::Succeeded
+        }
+    );
+    assert!(final_attempt.stop_confirmed);
+    assert_eq!(
+        h.manager
+            .reserve_run("lost-response", vec![params])
+            .unwrap(),
+        run
+    );
+    assert_eq!(
+        h.manager.launch_attempt(&run, &attempt.id).await.unwrap(),
+        agent
+    );
+    let events = h
+        .manager
+        .events_page(&AgentEventsParams {
+            agent_id: agent,
+            since_seq: 0,
+            limit: 100,
+            tail: None,
+        })
+        .unwrap();
+    let boundaries: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                EventKind::TurnStarted | EventKind::TurnCompleted { .. }
+            )
+        })
+        .collect();
+    assert_eq!(boundaries.len(), 2);
+    assert!(
+        boundaries
+            .iter()
+            .all(|e| e.turn_id.as_ref() == Some(&attempt.turn_id))
+    );
+    assert!(matches!(
+        boundaries[1].kind,
+        EventKind::TurnCompleted {
+            outcome: TurnOutcome::Succeeded,
+            ..
+        }
+    ));
 }

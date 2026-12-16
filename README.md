@@ -57,9 +57,16 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 8.
+or a purge in progress can take longer. This release uses socket protocol 9.
 Every command that connects to the daemon requires the restart when upgrading
 from an earlier protocol. The next command starts the new daemon.
+
+Protocol 9 adds a local `turn_id` to events during a turn. In JSON,
+`turn_completed` carries an `outcome` of `succeeded`, `failed`, `interrupted`,
+or `unknown`. The CLI and TUI show the outcome in the event log. Only an
+explicit provider success counts as success. An idle agent, a previous
+answer or a clean process exit does not establish the result. Old logs
+remain readable. Completions without a recorded outcome appear as unknown.
 
 ## Quick start
 
@@ -394,7 +401,7 @@ is unavailable.
 `PERM_ID  AGENT_ID  KIND  SUMMARY` (oldest first). `dgc permit show ID` shows the
 request's details, including questions with POSIX shell quoting for choice
 labels and an example answer command, or the plan file path and text.
-With protocol 8, `permit ls --json` combines all pages into one
+Since protocol 8, `permit ls --json` combines all pages into one
 `permissions` array of summaries (ID, agent ID, kind, summary and creation
 time). Use `permit show ID --json` for a single pending request's full fields.
 Both `allow` and `answer` fetch the details again before sending. If the lookup
@@ -862,6 +869,11 @@ experiments).
 | Config (`claude_path`, `codex_path`, `events_max_bytes`, `max_agent_depth`, `archived_retention_days`, `profiles`) | `$XDG_CONFIG_HOME/dgc/config.toml` |
 | Managed worktrees | `$XDG_DATA_HOME/dgc/worktrees` (`~/.local/share/dgc/worktrees`) |
 
+The daemon's run ledger stores request IDs, task inputs (including prompts)
+and attempt history in private `runs/<id>.json` files (0600). These records
+are separate from agent history and survive agent purges. Restarting the
+daemon never resends a task whose launch or result is uncertain.
+
 Each agent's events are in `agents/<id>/events.jsonl` under the state
 directory, rotated at `events_max_bytes` (default 32 MiB). The absolute socket
 path may be at most 100 bytes. If `DGC_STATE_ROOT` makes it longer, dgc reports
@@ -971,7 +983,7 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc to socket protocol 8. Every command
+- Restart the daemon after upgrading dgc to socket protocol 9. Every command
   that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment

@@ -116,7 +116,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dgc_protocol::event::EventKind;
+use dgc_protocol::event::{EventKind, TurnOutcome};
 use dgc_protocol::model::{Decision, PermissionKind, ProviderKind};
 use dgc_protocol::{MAX_EVENT_TEXT_BYTES, chunk_text, truncate_summary};
 use serde_json::{Value, json};
@@ -468,6 +468,7 @@ struct State {
     rpcs: HashMap<u64, (Rpc, oneshot::Sender<RpcReply>)>,
     /// The running turn.
     current_turn: Option<String>,
+    local_turn: Option<dgc_protocol::ids::TurnId>,
     /// Idle-skip interrupts invalidate older, unpublished completions.
     completion_generation: u64,
     rate_limit_emitted: bool,
@@ -757,9 +758,14 @@ fn thread_id(result: &Value) -> Option<&str> {
 }
 
 impl ProviderSession for CodexSession {
-    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
+    fn send_turn<'a>(
+        &'a mut self,
+        turn_id: Option<dgc_protocol::ids::TurnId>,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<(), ProviderError>> {
         Box::pin(async move {
             let params = json!({"threadId": self.thread_id, "input": wire::text_input(text)});
+            self.shared.state().local_turn = turn_id;
             self.call(Rpc::TurnStart, params).await.map(drop)
         })
     }
@@ -1173,6 +1179,7 @@ fn notification(state: &mut State, method: &str, params: &Value) -> Vec<Provider
     match method {
         "turn/started" => {
             if let Some(turn_id) = params["turn"]["id"].as_str()
+                && state.current_turn.is_none()
                 && !state.ignores_turn(turn_id)
             {
                 state.start_turn(turn_id);
@@ -1367,6 +1374,9 @@ fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
         return Vec::new();
     };
     let suppressed = state.suppressed.remove(turn_id);
+    if !suppressed && state.current_turn.as_deref() != Some(turn_id) {
+        return Vec::new();
+    }
     let mut events = state.end_turn(turn_id);
     let usage = match state.usage.take() {
         Some((id, usage)) if id == turn_id => Some(usage),
@@ -1394,8 +1404,14 @@ fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
         events.push(ProviderEvent::Event(EventKind::Error { message }));
     }
     events.push(ProviderEvent::TurnCompleted {
+        turn_id: state.local_turn.take(),
         usage,
-        completed: turn["status"] == "completed",
+        outcome: match turn["status"].as_str() {
+            Some("completed") => TurnOutcome::Succeeded,
+            Some("failed") => TurnOutcome::Failed,
+            Some("interrupted") => TurnOutcome::Interrupted,
+            _ => TurnOutcome::Unknown,
+        },
     });
     if let Some(interrupt) = &mut state.interrupting
         && interrupt.turn_id == turn_id
@@ -1704,5 +1720,26 @@ mod tests {
         assert!(chunks.len() >= 8, "{} chunks", chunks.len());
         let joined: String = chunks.into_iter().map(|(t, _)| t).collect();
         assert_eq!(joined.len(), 32 * delta.len());
+    }
+    #[test]
+    fn stale_completion_cannot_consume_current_turn() {
+        let mut state = State::default();
+        let target = dgc_protocol::ids::TurnId::generate();
+        state.start_turn("new");
+        state.local_turn = Some(target.clone());
+        assert!(
+            turn_completed(
+                &mut state,
+                &json!({"turn":{"id":"old","status":"completed"}})
+            )
+            .is_empty()
+        );
+        let events = turn_completed(
+            &mut state,
+            &json!({"turn":{"id":"new","status":"unexpected"}}),
+        );
+        assert!(
+            matches!(events.as_slice(), [ProviderEvent::TurnCompleted { turn_id: Some(id), outcome: TurnOutcome::Unknown, .. }] if id == &target)
+        );
     }
 }

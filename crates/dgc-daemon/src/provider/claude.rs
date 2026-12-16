@@ -85,7 +85,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dgc_protocol::event::EventKind;
+use dgc_protocol::event::{EventKind, TurnOutcome};
 use dgc_protocol::model::{
     Decision, PermissionKind, PermissionQuestion, ProviderKind, QuestionAnswer,
 };
@@ -346,6 +346,7 @@ struct Settlement {
 }
 
 struct InFlightPrompt {
+    turn_id: Option<dgc_protocol::ids::TurnId>,
     uuid: Uuid,
     started: bool,
     /// An explicit empty receipt enables the init heuristic for this prompt.
@@ -738,7 +739,11 @@ impl ClaudeSession {
 }
 
 impl ProviderSession for ClaudeSession {
-    fn send_user<'a>(&'a mut self, text: &'a str) -> BoxFut<'a, Result<(), ProviderError>> {
+    fn send_turn<'a>(
+        &'a mut self,
+        turn_id: Option<dgc_protocol::ids::TurnId>,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<(), ProviderError>> {
         Box::pin(async move {
             let uuid = Uuid::new_v4();
             {
@@ -750,6 +755,7 @@ impl ProviderSession for ClaudeSession {
                     state.rate_limit_emitted = false;
                 }
                 state.prompts.push_back(InFlightPrompt {
+                    turn_id,
                     uuid,
                     started: false,
                     skip_unstarted: false,
@@ -1536,8 +1542,10 @@ fn tool_results(message: &Value) -> Vec<ProviderEvent> {
 }
 
 fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
+    let Some(prompt) = state.prompts.pop_front() else {
+        return Vec::new();
+    };
     let rate_limited = {
-        state.prompts.pop_front();
         // Requests of the finished turn can no longer be answered.
         state.permissions.clear();
         if state.swallow_results > 0 {
@@ -1583,8 +1591,14 @@ fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
         events.push(ProviderEvent::Event(EventKind::Error { message: error }));
     }
     events.push(ProviderEvent::TurnCompleted {
+        turn_id: prompt.turn_id,
         usage: message.get("usage").cloned(),
-        completed: !is_error && message["subtype"] == "success",
+        outcome: match (message["is_error"].as_bool(), message["subtype"].as_str()) {
+            (Some(true), _) => TurnOutcome::Failed,
+            (Some(false), Some("success")) => TurnOutcome::Succeeded,
+            (_, Some(s)) if s.starts_with("error_") => TurnOutcome::Failed,
+            _ => TurnOutcome::Unknown,
+        },
     });
     events
 }

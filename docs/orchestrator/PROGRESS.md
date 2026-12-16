@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-16 PR 2。PR 1（#203）マージ後の develop `2807f1b` から `codex/turn-ledger` を分岐。受入条件は今回のターンに明示された結果だけを採用し、応答喪失や再起動でも同じ予約から二重起動しないこと。
+  - provider と actor は TurnId と終了理由、protocol とイベントログは旧履歴の読み込み、store と AgentManager は Run / Task / Attempt の予約・起動・停止・復旧を担当。旧履歴・不明な終了は成功にしない。CLI / TUI のイベント表示を更新。[Linux 端末記録](turn-ledger-screen.txt)。
+  - `verify.sh test ledger`、`test turn`、`test interrupt` で偽プロバイダとテスト用セッションを使用。古い試行の遅延完了、停止前後、保存失敗、応答喪失、ランタイムの破棄からの復旧を対象とした。Linux では隔離した daemon と偽 Claude でプラン確認待ちを作り、同じ agent / turn の合成 Running レコードを保存して daemon を SIGKILL。再起動後に要確認、停止未確認、結果不明 1 件、承認取消、再送なしを確認した。実 Claude / Codex は未確認。
+  - 次は PR 3。既存 WP11/12 とこの台帳を使い、ユーザー起点の独立 worktree の並行実行、Run 用 RPC / CLI / TUI と明示的な再試行を追加する。
+
 - 2026-12-16 PR 1（WP4/6 のうち承認待ちの確認）。WP3 は PR #202 でマージ済み。develop `1c2a44e` から `codex/permission-inbox` で作業。受入条件は 1 MiB 超でも一覧と詳細を取得でき、未読・失効・通信失敗で許可せず、別端末の解決や再接続でも件数と通知が正しいこと。
   - protocol / daemon は概要ページ、ID ごとの詳細と決裁時のセッション照合、client / CLI / TUI は全ページの取得・詳細表示・再接続時の再確認を担当。18 件の大きなプラン、カーソル削除、詳細エラー、旧 ID、質問と拒否を検証。[Linux 端末記録](permission-inbox-screen.txt)。実 Claude / Codex は未確認。次は PR 2（TurnId と Run / Task / Attempt の台帳）。PR 2 以降は未着手。
   - [PR #203](https://github.com/mopemope/doge-code/pull/203) の CI で、一覧の取得後に取り消された要求をテストが詳細取得する競合を確認。要求の検索は同じ一覧応答の種別と概要で行い、取り消し後の応答が NOT_FOUND になる検証を維持した。
@@ -175,6 +180,8 @@
 ## 決定事項
 
 設計書から外れた判断、追加依存とその理由を日付付きで追記する。
+
+- 2026-12-16 PR 2。ソケットプロトコル 9 でイベントに `turn_id` と終了時の `outcome` を追加。更新時は `dgc daemon stop` で旧 daemon を停止する。予約時は型付き入力で省略時の既定値とラベル順を正規化し、タスク順とプロンプトの空白は保持。予約の戻り値は RunId。処理中に落ちた試行は要確認にし、turn の終了とプロセスの停止確認を分ける。エージェントの purge では入力を含む台帳を削除しない。
 
 - 2026-12-16 PR 1。ソケットプロトコル 8 では `permission.list` を最大 128 件・エンコード後 256 KiB の概要に限定し、`permission.get` に詳細を分離。更新後に `dgc daemon stop` が必要。ユーザーの選択により CLI は明示的な `allow` / `answer` の直前に詳細を再取得し、事前の `show` は必須にしない。TUI は端末内の BEL のみを ID ごとに一度出す。詳細取得中・失敗時は Esc まで決裁キーを受けず、再接続後は一覧の再取得と操作待ち時間の経過を待つ。
 

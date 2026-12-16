@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, SystemTime};
 
 use dgc_protocol::event::{AgentEvent, EventKind};
-use dgc_protocol::ids::{AgentId, PermissionId, WorkspaceId};
+use dgc_protocol::ids::{AgentId, PermissionId, TurnId, WorkspaceId};
 use dgc_protocol::methods::{
     AgentCreateParams, AgentEventsParams, AgentHandoffParams, AgentHandoffResult, AgentPurgeParams,
     AgentPurgeResult, AgentSendParams, HANDOFF_CHANGED, MAX_EVENTS_LIMIT, PermissionRespondParams,
@@ -57,6 +57,7 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{info, warn};
 
 mod actor;
+mod ledger;
 
 use self::actor::{Command, Launch, Start, run_actor};
 use crate::config::{DaemonConfig, ProfileConfig};
@@ -376,6 +377,7 @@ impl LogCache {
 
 /// State shared by the manager and every actor.
 struct Shared {
+    ledger: Mutex<()>,
     store: Arc<Store>,
     agents_dir: PathBuf,
     events_max_bytes: u64,
@@ -434,6 +436,7 @@ impl Shared {
         live.insert(id.clone(), sender);
         lock(&self.logs).mark_live(&id);
         let shared = Arc::clone(self);
+        let binding = launch.binding.clone();
         let actor = tokio::spawn(run_actor(Arc::clone(self), launch, commands));
         let abort = actor.abort_handle();
         let task = abort.id();
@@ -442,6 +445,11 @@ impl Shared {
             // The actor future (including the provider session) has dropped
             // by the time the join completes.
             let outcome = actor.await;
+            if outcome.is_err()
+                && let Some(binding) = binding
+            {
+                binding.lost(&shared);
+            }
             let kind = match &outcome {
                 Ok(()) => "returned",
                 Err(err) if err.is_panic() => "panic",
@@ -473,6 +481,9 @@ impl Shared {
         } else {
             warn!(agent_id = %id, kind, "agent actor stopped unexpectedly");
         }
+        if self.recover_turn(id).is_err() {
+            warn!(agent_id = %id, "cannot record lost turn");
+        }
         self.cancel_pending(id);
         self.unregister_live(&mut live, id);
         match self.store.get_agent(id) {
@@ -490,11 +501,20 @@ impl Shared {
     /// Append `kind` to the agent's log, then broadcast it. Broadcasting under
     /// the log lock keeps the live stream in `seq` order.
     fn emit(&self, id: &AgentId, kind: EventKind) -> Result<AgentEvent, AgentError> {
+        self.emit_for(id, kind, None)
+    }
+
+    fn emit_for(
+        &self,
+        id: &AgentId,
+        kind: EventKind,
+        turn_id: Option<TurnId>,
+    ) -> Result<AgentEvent, AgentError> {
         let slot = self.log_slot(id);
         let mut slot = lock(&slot);
         let event = self
             .open_log(id, &mut slot)?
-            .append(kind)
+            .append_for(kind, turn_id)
             .map_err(storage)?;
         // An error only means nobody is subscribed.
         let _ = self.events.send(event.clone());
@@ -509,14 +529,16 @@ impl Shared {
         id: &AgentId,
         text: &str,
         behavior: SendBehavior,
+        turn_id: Option<TurnId>,
     ) -> Result<(), AgentError> {
         for chunk in chunk_text(text) {
-            self.emit(
+            self.emit_for(
                 id,
                 EventKind::UserMessage {
                     text: chunk,
                     behavior,
                 },
+                turn_id.clone(),
             )?;
         }
         Ok(())
@@ -527,11 +549,13 @@ impl Shared {
     fn emit_turn_start(
         &self,
         id: &AgentId,
+        turn_id: TurnId,
         text: &str,
         behavior: SendBehavior,
     ) -> Result<(), AgentError> {
-        self.emit_user(id, text, behavior)?;
-        self.emit(id, EventKind::TurnStarted).map(drop)
+        self.emit_user(id, text, behavior, Some(turn_id.clone()))?;
+        self.emit_for(id, EventKind::TurnStarted, Some(turn_id))
+            .map(drop)
     }
 
     fn emit_or_warn(&self, id: &AgentId, kind: EventKind) {
@@ -575,6 +599,33 @@ impl Shared {
                 },
             );
         }
+    }
+
+    // New events inside a turn carry its ID even across log rotation.
+    // Never synthesize a result from an agent state or a legacy record.
+    fn recover_turn(&self, id: &AgentId) -> Result<(), AgentError> {
+        let last = {
+            let slot = self.log_slot(id);
+            let mut slot = lock(&slot);
+            self.open_log(id, &mut slot)?
+                .read_tail(1)
+                .map_err(storage)?
+                .pop()
+        };
+        if let Some(event) = last
+            && let Some(turn_id) = event.turn_id
+            && !matches!(event.kind, EventKind::TurnCompleted { .. })
+        {
+            self.emit_for(
+                id,
+                EventKind::TurnCompleted {
+                    outcome: dgc_protocol::event::TurnOutcome::Unknown,
+                    usage: None,
+                },
+                Some(turn_id),
+            )?;
+        }
+        Ok(())
     }
 
     fn recover_pending(&self, agent_id: &AgentId) -> Result<(), AgentError> {
@@ -868,6 +919,7 @@ impl AgentManager {
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         Self {
             shared: Arc::new(Shared {
+                ledger: Mutex::new(()),
                 store,
                 agents_dir: paths.state_dir.join(AGENTS_DIR),
                 events_max_bytes: config.events_max_bytes,
@@ -1083,7 +1135,7 @@ impl AgentManager {
         let gate = self.workspace_start_gate(&params.workspace_id);
         let _starts = gate.lock.read().await;
         let workspace = self.active_workspace(&params.workspace_id)?;
-        self.create_in_workspace(params, options, workspace, None)
+        self.create_in_workspace(params, options, workspace, None, None)
             .await
     }
 
@@ -1094,6 +1146,7 @@ impl AgentManager {
         options: CreateOptions,
         workspace: Workspace,
         handoff_source: Option<&AgentId>,
+        binding: Option<ledger::Binding>,
     ) -> Result<Agent, AgentError> {
         let kind = self.resolve_target(&mut params)?;
         if params.labels.len() > MAX_AGENT_LABELS
@@ -1113,11 +1166,22 @@ impl AgentManager {
         let auto_approve = adapter
             .validate_mode(params.mode.as_deref())
             .map_err(AgentError::InvalidParams)?;
-        let id = AgentId::generate();
+        let (id, turn_id) = match &binding {
+            Some(b) => (b.attempt.agent_id.clone(), b.attempt.turn_id.clone()),
+            None => (AgentId::generate(), TurnId::generate()),
+        };
         let (agent, answer) = {
             // Keep the source/parent check, initial writes and actor registration
             // in the same critical section as archive and purge.
             let mut live = lock(&self.shared.live);
+            if binding.is_some()
+                && (live.contains_key(&id)
+                    || self.shared.store.get_agent(&id).map_err(storage)?.is_some())
+            {
+                return Err(AgentError::InvalidState {
+                    state: "attempt_agent_exists".into(),
+                });
+            }
             if let Some(source) = handoff_source {
                 self.handoff_source(source)?;
             }
@@ -1163,6 +1227,7 @@ impl AgentManager {
                 .and_then(|_| {
                     self.shared.emit_turn_start(
                         &agent.id,
+                        turn_id.clone(),
                         &params.initial_prompt,
                         SendBehavior::Queue,
                     )
@@ -1175,7 +1240,7 @@ impl AgentManager {
                 return Err(err);
             }
             info!(agent_id = %agent.id, provider = ?agent.provider, auto_approve, "agent created");
-            let (started, answer) = if options.stop_when_idle {
+            let (started, answer) = if options.stop_when_idle && binding.is_none() {
                 let (started, answer) = oneshot::channel();
                 (Some(started), Some(answer))
             } else {
@@ -1188,7 +1253,9 @@ impl AgentManager {
                 mcp,
                 started,
                 archive_when_done: options.archive_when_done,
+                binding,
                 start: Start::Create {
+                    turn_id,
                     prompt: params.initial_prompt,
                 },
                 queue: VecDeque::new(),
@@ -1279,6 +1346,7 @@ impl AgentManager {
                     CreateOptions::default(),
                     workspace,
                     Some(&source.id),
+                    None,
                 )
                 .await?,
             )
@@ -1332,6 +1400,7 @@ impl AgentManager {
             mcp,
             started: None,
             archive_when_done: false,
+            binding: None,
             start: Start::Resume,
             queue,
             timeouts: self.timeouts,
@@ -1881,8 +1950,8 @@ impl AgentManager {
     /// Mark records left live at daemon startup as stopped. Cancel unresolved
     /// permissions in the latest turn within the event log's tail budget.
     pub(crate) fn recover_live_on_startup(&self) -> Result<(), AgentError> {
+        let mut first_error = self.shared.recover_runs().err();
         let live = lock(&self.shared.live);
-        let mut first_error = None;
         for mut agent in self.list()? {
             let previous = agent.state;
             if live.contains_key(&agent.id)
@@ -1898,11 +1967,13 @@ impl AgentManager {
             }
             // The actor starts handling provider events after Starting. An
             // Idle actor can log a request before saving WaitingPermission.
-            let cancelled = if previous == AgentState::Starting {
-                Ok(())
-            } else {
-                self.shared.recover_pending(&agent.id)
-            };
+            let cancelled = self.shared.recover_turn(&agent.id).and_then(|()| {
+                if previous == AgentState::Starting {
+                    Ok(())
+                } else {
+                    self.shared.recover_pending(&agent.id)
+                }
+            });
             // Keep the old state if a cancellation could not be recorded,
             // so a later restart can retry without duplicating resolutions.
             let recovered =
@@ -2138,7 +2209,12 @@ mod tests {
         );
         manager
             .shared
-            .emit_user(&source.id, "synthetic handoff input", SendBehavior::Queue)
+            .emit_user(
+                &source.id,
+                "synthetic handoff input",
+                SendBehavior::Queue,
+                None,
+            )
             .expect("source event log");
 
         let script_starts = scripts.exclude_starts().await;
@@ -2447,7 +2523,13 @@ mod tests {
         let second = purge_test_agent(&manager);
         manager
             .shared
-            .emit(&first, EventKind::TurnCompleted { usage: None })
+            .emit(
+                &first,
+                EventKind::TurnCompleted {
+                    usage: None,
+                    outcome: dgc_protocol::event::TurnOutcome::Succeeded,
+                },
+            )
             .expect("seed history");
         let original = manager.shared.agent_dir(&first);
         let observed = Arc::downgrade(&manager);

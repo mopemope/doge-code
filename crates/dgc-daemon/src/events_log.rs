@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use dgc_protocol::event::{AgentEvent, EventKind};
-use dgc_protocol::ids::{AgentId, PermissionId};
+use dgc_protocol::ids::{AgentId, PermissionId, TurnId};
 use dgc_protocol::methods::MAX_EVENTS_PAGE_BYTES;
 
 use crate::paths::{ensure_private_dir, open_owned_dir};
@@ -46,6 +46,7 @@ fn io_error(path: &Path, source: io::Error) -> EventLogError {
 
 #[derive(Debug)]
 pub struct EventLog {
+    active_turn: Option<TurnId>,
     history: EventHistory,
     agent_id: AgentId,
     max_bytes: u64,
@@ -134,6 +135,7 @@ impl EventLog {
             None => last_seq_in(&history.rotated)?.unwrap_or(0),
         };
         Ok(Self {
+            active_turn: None,
             history,
             agent_id,
             max_bytes,
@@ -152,7 +154,22 @@ impl EventLog {
     /// Stamp `kind` with the next sequence number and the current time, append
     /// it as one line, and return the stored event.
     pub fn append(&mut self, kind: EventKind) -> Result<AgentEvent, EventLogError> {
+        self.append_for(kind, None)
+    }
+
+    pub(crate) fn append_for(
+        &mut self,
+        kind: EventKind,
+        turn_id: Option<TurnId>,
+    ) -> Result<AgentEvent, EventLogError> {
+        let turn_id = turn_id.or_else(|| self.active_turn.clone());
+        match kind {
+            EventKind::TurnStarted => self.active_turn = turn_id.clone(),
+            EventKind::TurnCompleted { .. } => self.active_turn = None,
+            _ => {}
+        }
         let event = AgentEvent {
+            turn_id,
             agent_id: self.agent_id.clone(),
             seq: self.last_seq + 1,
             at: now_rfc3339(),
