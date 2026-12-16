@@ -224,7 +224,7 @@ pub fn profile_list(config: &DaemonConfig) -> Result<Value, RpcError> {
     encode(&ProfileListResult { profiles })
 }
 
-fn agent_for_response(mut agent: Agent) -> Agent {
+pub(crate) fn agent_for_response(mut agent: Agent) -> Agent {
     agent.title = truncate_title(&agent.title);
     agent
 }

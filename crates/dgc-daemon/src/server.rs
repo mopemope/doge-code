@@ -307,9 +307,9 @@ impl DaemonDispatcher {
             RpcMethod::AgentInterrupt => handlers::agent_interrupt(agents, params).await,
             RpcMethod::AgentArchive => handlers::agent_archive(agents, params).await,
             RpcMethod::AgentPurge => handlers::agent_purge(agents, params).await,
-            RpcMethod::AgentResume => handlers::agent_resume(agents, params).await,
             RpcMethod::AgentEvents => handlers::agent_events(agents, params),
-            RpcMethod::ReviewDiff
+            RpcMethod::AgentResume
+            | RpcMethod::ReviewDiff
             | RpcMethod::ReviewVerify
             | RpcMethod::ReviewSend
             | RpcMethod::RunStart

@@ -237,6 +237,14 @@ dgc runs retry "$RUN" "$FAILED_ATTEMPT"
   still match the recorded branch and base. Running agents or scripts,
   pending changes and untracked files block reuse. Inspect and preserve
   any work first. Failure and cancellation keep the worktree and history.
+- `dgc resume AGENT` and review feedback share the run limit with new tasks
+  and retries. Both require a free slot now. A retry can wait in the queue.
+  Only the latest finished attempt can resume, after confirmed shutdown,
+  with its original provider session, an empty queue and a quiet workspace.
+  A manual resume keeps its slot even when idle. Archive the agent to end
+  the session if you no longer need it. Review feedback stops after one turn.
+  Neither changes the original attempt result. After a crash, the daemon
+  needs shutdown evidence for that specific resume before reusing the slot.
 
 In the TUI select a project and press `B` to browse runs, then `n` to start
 two tasks. Enter the base and both prompts, moving with Tab. Choose the
@@ -329,8 +337,8 @@ old drafts, reload and review again. If the connection breaks, inspect
   and `ls` marks such agents `auto-approve`.
 - `dgc ls [--all]` (archived agents only with `--all`), `dgc show ID`,
   `dgc interrupt ID`, `dgc archive ID`, `dgc resume ID` (restarts a stopped or
-  failed agent, reusing its provider session when available). If the provider
-  failed to start, resume sends the original prompt from the queue. A resumed
+  failed agent, reusing its provider session when available). For agents outside runs,
+  resume sends the queued original prompt if the provider failed to start. A resumed
   agent created by a schedule stays available for follow-up input.
   In the human-readable `ls` output, children are indented under their
   parent and `mcp` marks enabled agents. If a parent is hidden, its child

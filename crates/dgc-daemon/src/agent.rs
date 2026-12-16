@@ -1259,6 +1259,7 @@ impl AgentManager {
                 started,
                 archive_when_done: options.archive_when_done,
                 binding,
+                resumed: None,
                 start: Start::Create {
                     turn_id,
                     prompt: params.initial_prompt,
@@ -1375,16 +1376,26 @@ impl AgentManager {
     /// queued message, if any, is sent; otherwise the agent becomes idle.
     /// A manual resume keeps the session available for follow-up input.
     pub async fn resume(&self, id: &AgentId) -> Result<Agent, AgentError> {
+        if self.is_run_agent(id)? {
+            return Err(AgentError::InvalidState {
+                state: "run agents require run admission".into(),
+            });
+        }
+        self.resume_standalone(id).await
+    }
+
+    async fn resume_standalone(&self, id: &AgentId) -> Result<Agent, AgentError> {
         let workspace_id = self.load(id)?.workspace_id;
         let gate = self.workspace_start_gate(&workspace_id);
         let _starts = gate.lock.read().await;
-        self.resume_under_gate(id, Start::Resume, None)
+        self.resume_under_gate(id, Start::Resume, None, None)
     }
 
     fn resume_under_gate(
         &self,
         id: &AgentId,
         start: Start,
+        target: Option<(dgc_protocol::ids::RunId, dgc_protocol::run::Attempt)>,
         started: Option<oneshot::Sender<Result<(), AgentError>>>,
     ) -> Result<Agent, AgentError> {
         let mut live = lock(&self.shared.live);
@@ -1404,7 +1415,7 @@ impl AgentManager {
         let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
         let queue = load_queue(&self.shared.queue_path(id))?;
         let review = matches!(start, Start::Review { .. });
-        if review
+        if target.is_some()
             && (agent
                 .provider_session_id
                 .as_deref()
@@ -1414,12 +1425,26 @@ impl AgentManager {
                 || agent.mcp)
         {
             return Err(AgentError::InvalidState {
-                state: "review needs original session with empty queue".into(),
+                state: "run resume needs original session with empty queue".into(),
             });
         }
+        let previous = agent.clone();
         agent.last_error = None;
         agent.stop_when_idle = review;
         self.shared.store_state(&mut agent, AgentState::Starting)?;
+        let resumed = if let Some((run_id, attempt)) = target {
+            match self.claim_resume(&run_id, &attempt) {
+                Ok(token) => Some((attempt, token)),
+                Err(error) => {
+                    let state = previous.state;
+                    agent = previous;
+                    self.shared.store_state(&mut agent, state)?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         info!(agent_id = %agent.id, queued = queue.len(), "agent resuming");
         let launch = Launch {
             adapter,
@@ -1429,6 +1454,7 @@ impl AgentManager {
             started,
             archive_when_done: false,
             binding: None,
+            resumed,
             start,
             queue,
             timeouts: self.timeouts,

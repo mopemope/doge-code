@@ -19,6 +19,10 @@ pub struct Task {
     /// Typed input normalizes omitted defaults and label key order.
     pub input: AgentCreateParams,
     pub attempts: Vec<Attempt>,
+    /// Outstanding provider startup for a follow-up on the current attempt.
+    /// Kept out of Attempt so the original result and exit evidence stay intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<crate::ids::ResumeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

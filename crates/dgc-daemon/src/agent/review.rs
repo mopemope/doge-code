@@ -1,10 +1,10 @@
 //! User-only review actions. Never attribute a follow-up to the original turn.
 mod diff;
 
-use super::{Start, runs::Runs};
+use super::runs::Runs;
 use dgc_protocol::{
     event::{EventKind, TurnOutcome},
-    ids::{AgentId, WorkspaceId},
+    ids::{AgentId, RunId, WorkspaceId},
     methods::{AgentEventsParams, MAX_EVENTS_LIMIT},
     model::Workspace,
     review::*,
@@ -75,7 +75,7 @@ fn verdict(record: Option<&Evidence>, diff: &Diff) -> Verdict {
     }
 }
 
-fn comments(diff: &Diff, notes: &[Note]) -> Result<String, RpcError> {
+pub(super) fn comments(diff: &Diff, notes: &[Note]) -> Result<String, RpcError> {
     if notes.is_empty() || notes.len() > 64 {
         return Err(invalid("expected 1 to 64 review comments"));
     }
@@ -116,41 +116,6 @@ fn comments(diff: &Diff, notes: &[Note]) -> Result<String, RpcError> {
 }
 
 impl Runs {
-    fn attempt(
-        &self,
-        id: &AgentId,
-        ws: &Workspace,
-        for_action: bool,
-    ) -> Result<Option<Attempt>, RpcError> {
-        for run in self.records()? {
-            let Some(origin) = run.origin else { continue };
-            for task in run.tasks {
-                if let Some(a) = task.attempts.iter().find(|a| a.agent_id == *id) {
-                    if task.input.workspace_id != ws.id
-                        || ws.project_id != origin.project_id
-                        || ws.base_ref.as_ref() != Some(&origin.base_commit)
-                    {
-                        return Err(invalid("run workspace changed"));
-                    }
-                    if for_action
-                        && (task.attempts.last() != Some(a)
-                            || !a.stop_confirmed
-                            || !matches!(a.state, AttemptState::Finished { .. }))
-                    {
-                        return Err(invalid(
-                            "review needs the latest completed attempt with confirmed shutdown",
-                        ));
-                    }
-                    if for_action {
-                        self.check_quiet(&task)?;
-                    }
-                    return Ok(Some(a.clone()));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     pub(super) async fn review(&self, p: DiffQuery) -> Result<Review, RpcError> {
         let agent = p.target.parse::<AgentId>().ok();
         let id = match &agent {
@@ -179,7 +144,7 @@ impl Runs {
             evidence: None,
         };
         if let Some(id) = agent
-            && let Some(attempt) = self.attempt(&id, &ws, false)?
+            && let Some((_, attempt)) = self.attempt(&id, &ws, false)?
         {
             result.turn_id = Some(attempt.turn_id.clone());
             result.outcome = match attempt.state {
@@ -221,11 +186,11 @@ impl Runs {
         Ok(result)
     }
 
-    async fn checked(
+    pub(super) async fn checked(
         &self,
         id: &AgentId,
         expected: &str,
-    ) -> Result<(Workspace, Attempt, Diff), RpcError> {
+    ) -> Result<(Workspace, (RunId, Attempt), Diff), RpcError> {
         let agent = self.agents.get(id)?;
         let ws = self.agents.active_workspace(&agent.workspace_id)?;
         let attempt = self
@@ -249,7 +214,7 @@ impl Runs {
             .agents
             .workspace_start_gate(&self.agents.get(&p.agent_id)?.workspace_id);
         let _starts = gate.write().await;
-        let (ws, attempt, _) = self.checked(&p.agent_id, &p.snapshot).await?;
+        let (ws, (_, attempt), _) = self.checked(&p.agent_id, &p.snapshot).await?;
         self.scripts
             .start_with_check(
                 &ws.id,
@@ -261,30 +226,8 @@ impl Runs {
     }
 
     pub(super) async fn feedback(&self, p: Feedback) -> Result<Value, RpcError> {
-        let answer = {
-            let _admission = self.admission.lock().await;
-            if !self.has_capacity(self.limit)? {
-                return Err(invalid("no free run slot"));
-            }
-            let gate = self
-                .agents
-                .workspace_start_gate(&self.agents.get(&p.agent_id)?.workspace_id);
-            let _starts = gate.write().await;
-            let _scripts = self.scripts.exclude_starts().await;
-            let (workspace, _, diff) = self.checked(&p.agent_id, &p.snapshot).await?;
-            let prompt = comments(&diff, &p.notes)?;
-            let (tx, rx) = oneshot::channel();
-            self.agents.resume_under_gate(
-                &p.agent_id,
-                Start::Review {
-                    workspace: Box::new(workspace),
-                    snapshot: p.snapshot,
-                    prompt,
-                },
-                Some(tx),
-            )?;
-            rx
-        };
+        let (tx, answer) = oneshot::channel();
+        self.resume_run(&p.agent_id, Some((&p, tx))).await?;
         answer
             .await
             .map_err(|_| invalid("review delivery unknown, check logs"))??;

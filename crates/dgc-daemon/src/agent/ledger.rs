@@ -4,7 +4,7 @@ use super::{
     AgentError, AgentManager, Command, CreateOptions, SESSION_SHUTDOWN_GRACE, Shared, lock,
 };
 use dgc_protocol::event::TurnOutcome;
-use dgc_protocol::ids::{AgentId, AttemptId, RunId, TaskId, TurnId};
+use dgc_protocol::ids::{AgentId, AttemptId, ResumeId, RunId, TaskId, TurnId};
 use dgc_protocol::methods::AgentCreateParams;
 use dgc_protocol::run::{Attempt, AttemptState, Run, Task};
 use tokio::sync::oneshot;
@@ -177,7 +177,7 @@ impl Binding {
 
     pub(super) fn stopped(&self, shared: &Shared) {
         // A successful session shutdown may have reaped only the leader.
-        if self.worktree_run && !shared.stop_evidence(&self.attempt) {
+        if self.worktree_run && !shared.stop_evidence(&self.attempt, None) {
             return;
         }
         if self.update(shared, |a| a.stop_confirmed = true).is_err() {
@@ -203,12 +203,15 @@ fn process_gone(pid: libc::pid_t) -> bool {
 }
 
 impl Shared {
-    fn stop_evidence(&self, a: &Attempt) -> bool {
+    fn stop_evidence(&self, a: &Attempt, resume_id: Option<&ResumeId>) -> bool {
         use crate::spawn_registry::ProviderSpawn;
         let Ok(Some(record)) = self.store.run_process(&a.agent_id) else {
             return false;
         };
-        if record.agent_id != a.agent_id || record.turn_id != a.turn_id || record.attempt_id != a.id
+        if record.resume_id.as_ref() != resume_id
+            || record.agent_id != a.agent_id
+            || record.turn_id != a.turn_id
+            || record.attempt_id != a.id
         {
             return false;
         }
@@ -220,7 +223,7 @@ impl Shared {
 }
 
 impl AgentManager {
-    fn confirmed_gone(&self, a: &Attempt) -> bool {
+    fn confirmed_gone(&self, a: &Attempt, resume_id: Option<&ResumeId>) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self
             .previous_providers
@@ -229,7 +232,7 @@ impl AgentManager {
         {
             return false;
         }
-        self.shared.stop_evidence(a)
+        self.shared.stop_evidence(a, resume_id)
     }
 
     /// Revisit only terminal attempts. The dispatcher calls this again while
@@ -240,19 +243,19 @@ impl AgentManager {
         let mut runs = self.shared.store.list_runs().map_err(unavailable)?;
         for run in runs.iter_mut().filter(|r| r.origin.is_some()) {
             let mut changed = false;
-            for a in run
-                .tasks
-                .iter_mut()
-                .filter_map(|task| task.attempts.last_mut())
-            {
-                if !a.stop_confirmed
+            for task in &mut run.tasks {
+                let Some(a) = task.attempts.last_mut() else {
+                    continue;
+                };
+                if (!a.stop_confirmed || task.resume_id.is_some())
                     && matches!(
                         a.state,
                         AttemptState::NeedsReview | AttemptState::Finished { .. }
                     )
                     && !live.contains(&a.agent_id)
-                    && self.confirmed_gone(a)
+                    && self.confirmed_gone(a, task.resume_id.as_ref())
                 {
+                    task.resume_id = None;
                     a.stop_confirmed = true;
                     changed = true;
                 }
@@ -263,6 +266,44 @@ impl AgentManager {
             }
         }
         Ok(runs)
+    }
+
+    /// Membership never changes for an existing agent, even after a retry.
+    pub(super) fn is_run_agent(&self, id: &AgentId) -> Result<bool, AgentError> {
+        let _guard = lock(&self.shared.ledger);
+        let runs = self.shared.store.list_runs().map_err(unavailable)?;
+        Ok(runs
+            .iter()
+            .filter(|r| r.origin.is_some())
+            .flat_map(|r| &r.tasks)
+            .flat_map(|t| &t.attempts)
+            .any(|a| a.agent_id == *id))
+    }
+
+    /// Called under live and the admission gates, just before actor registration.
+    /// An old run-process.json can never discharge a newly claimed resume.
+    pub(super) fn claim_resume(
+        &self,
+        run_id: &RunId,
+        attempt: &Attempt,
+    ) -> Result<ResumeId, AgentError> {
+        let _guard = lock(&self.shared.ledger);
+        let mut run = self.shared.read_run(run_id)?;
+        let task = run
+            .tasks
+            .iter_mut()
+            .find(|task| task.attempts.last() == Some(attempt))
+            .ok_or_else(|| invalid("attempt no longer current"))?;
+        if task.resume_id.is_some()
+            || !attempt.stop_confirmed
+            || !matches!(attempt.state, AttemptState::Finished { .. })
+        {
+            return Err(invalid("attempt unavailable for resume"));
+        }
+        let id = ResumeId::generate();
+        task.resume_id = Some(id.clone());
+        self.shared.store.put_run(&run).map_err(unavailable)?;
+        Ok(id)
     }
 
     /// Persist input and every initial identity before any provider side effect.
@@ -304,6 +345,7 @@ impl AgentManager {
                 id: TaskId::generate(),
                 input,
                 attempts: vec![reserved()],
+                resume_id: None,
             })
             .collect();
         Run {
@@ -436,15 +478,17 @@ impl AgentManager {
             .iter_mut()
             .find(|t| t.attempts.last().is_some_and(|a| a.id == *failed))
             .ok_or(AgentError::NotFound("current attempt"))?;
-        if !task.attempts.last().is_some_and(|a| {
-            a.stop_confirmed
-                && matches!(
-                    a.state,
-                    AttemptState::Finished {
-                        outcome: TurnOutcome::Failed
-                    }
-                )
-        }) {
+        if task.resume_id.is_some()
+            || !task.attempts.last().is_some_and(|a| {
+                a.stop_confirmed
+                    && matches!(
+                        a.state,
+                        AttemptState::Finished {
+                            outcome: TurnOutcome::Failed
+                        }
+                    )
+            })
+        {
             return Err(invalid("attempt_not_retryable"));
         }
         let next = reserved();

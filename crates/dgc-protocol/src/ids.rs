@@ -117,6 +117,7 @@ define_id!(TurnId, "turn_");
 define_id!(RunId, "run_");
 define_id!(TaskId, "task_");
 define_id!(AttemptId, "attempt_");
+define_id!(ResumeId, "resume_");
 
 define_id!(
     /// Identifies a pending permission request.

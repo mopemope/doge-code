@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-16 PR 6。#207 マージ後の develop `164c9b4`（CI 7 件成功）から `codex/run-admission` を分岐。
+  - 最初に偽プロバイダで、上限 1 で通常 resume が 2 件成功し、再試行中の同じ worktree に旧 Attempt の agent も再開できる不具合を再現。
+  - Run 所属判定を全試行に広げ、通常再開・レビュー再開・再試行の予約と起動を直列化。最新試行、停止確認、作業場所と空き枠を照合。通常再開と再試行、通常再開とレビュー送信の競合および daemon 強制終了後の古い停止証跡を回帰テストに追加。
+  - 重点検証は `bash scripts/verify.sh test` の `run_admission`、`run_review`、`slot_recovery`、`parallel_runs`、`resume`、`socket_auth`。実 Claude / Codex は未確認。
+
 - 2026-12-16 PR 5。#206 マージ後の develop `2f34cc2` から `codex/run-slot-recovery` を分岐。起動失敗と daemon クラッシュ後の実行枠の復旧に限定。通常 resume の制御統一や worktree 作成失敗の再試行は別件。
   - 最初に隔離した CLI テストを追加し、実行ファイル不在時に failed のまま stopping が続き、承認待ち 2 件で daemon を SIGKILL すると再起動後も両方の停止確認が false のままになることを確認。
   - spawn_registry と actor で起動の証拠を記録。既存の世代別プロセス回収後に ledger と runs が現行試行の停止だけを再照合する。クラッシュした試行の成否は不明のまま。自動再送せず、後続の別依頼は停止確認済みの枠だけ使える。
@@ -192,6 +197,8 @@
 | 最終修正 | 子の既定モード、モデル検証、Codex elicitation と MCP 内部エラーの応答 | 完了 | `fix: pin sub-agent modes and tighten MCP edges` |
 
 ## 決定事項
+
+- 2026-12-16 PR 6。通常再開は idle でも生存枠を使い、レビュー再開は 1 ターンで停止。どちらも満枠時は拒否。再試行は予約後に空きを待てる。元の試行結果は保持し、再開ごとに task と起動証跡に同一の ResumeId を保存する。停止を裏付ける証跡が欠ける場合は枠を維持し、自動再送しない。旧台帳では省略可能な項目とし、RPC 形式は維持。
 
 - 2026-12-16 PR 5。起動 API のエラーだけでは子の未生成を確定できない。Run の provider に限り exec 直前に PID を内部パイプへ通知し、agent の 0600 の `run-process.json` に agent / attempt / turn ID と対応づけて保存する。未起動が確定した場合か、PID と同番号のプロセスグループが両方とも存在しないと確認できた場合だけ停止確認を記録。旧版の証跡なし、読取失敗、ID 不一致、PID 再利用、照会不能は枠を維持。手動の強制解放や自動再送は追加しない。
 

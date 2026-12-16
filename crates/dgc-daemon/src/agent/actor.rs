@@ -92,6 +92,7 @@ enum Input {
 /// What an actor starts from.
 pub(super) struct Launch {
     pub(super) binding: Option<Binding>,
+    pub(super) resumed: Option<(dgc_protocol::run::Attempt, dgc_protocol::ids::ResumeId)>,
     pub(super) adapter: Arc<dyn ProviderAdapter>,
     pub(super) agent: Agent,
     /// Workspace path.
@@ -113,6 +114,7 @@ pub(super) async fn run_actor(
 ) {
     let Launch {
         binding,
+        resumed,
         adapter,
         mut agent,
         cwd,
@@ -141,8 +143,15 @@ pub(super) async fn run_actor(
         Start::Resume | Start::Review { .. } => None,
     };
     let startup = bounded(timeouts.start, "start", adapter.start(spec));
-    let result = if let Some(binding) = binding.as_ref().filter(|b| b.worktree_run) {
-        let attempt = binding.attempt.clone();
+    // A follow-up shares only process accounting with its original attempt.
+    // Never give it the original turn's completion binding.
+    let tracked = resumed.map(|(a, id)| (a, Some(id))).or_else(|| {
+        binding
+            .as_ref()
+            .filter(|b| b.worktree_run)
+            .map(|b| (b.attempt.clone(), None))
+    });
+    let result = if let Some((attempt, resume_id)) = tracked {
         let store = shared.store.clone();
         let observe = move |id: &dgc_protocol::ids::AgentId, spawn| {
             if *id == attempt.agent_id
@@ -151,6 +160,7 @@ pub(super) async fn run_actor(
                         agent_id: id.clone(),
                         attempt_id: attempt.id.clone(),
                         turn_id: attempt.turn_id.clone(),
+                        resume_id: resume_id.clone(),
                         spawn,
                     })
                     .is_err()

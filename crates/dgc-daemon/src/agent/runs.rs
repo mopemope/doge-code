@@ -1,6 +1,6 @@
 //! A single dispatcher serializes slot claims across user runs. Only the
 //! process that durably reserved an attempt may enqueue its dispatch ticket.
-use super::{AgentError, AgentManager, ledger::unavailable, lock};
+use super::{AgentError, AgentManager, Start, ledger::unavailable, lock, review};
 use crate::{
     handlers::{encode, parse},
     provider::non_auto_default_mode,
@@ -9,9 +9,10 @@ use crate::{
 };
 use dgc_protocol::{
     event::TurnOutcome,
-    ids::{AttemptId, RunId, WorkspaceId},
-    methods::{AgentCreateParams, RpcMethod, WorkspaceCreateParams},
-    model::Isolation,
+    ids::{AgentId, AttemptId, RunId, WorkspaceId},
+    methods::{AgentCreateParams, AgentIdParams, RpcMethod, WorkspaceCreateParams},
+    model::{Agent, Isolation, Workspace},
+    review::Feedback,
     rpc::{INVALID_PARAMS, INVALID_STATE, RpcError},
     run::*,
     truncate_title,
@@ -20,13 +21,14 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, watch};
 
+type StartReply = tokio::sync::oneshot::Sender<Result<(), AgentError>>;
 type Ticket = (RunId, AttemptId);
 pub(crate) struct Runs {
     pub(super) agents: Arc<AgentManager>,
     pub(super) workspaces: Arc<WorkspaceManager>,
     pub(super) scripts: Arc<ScriptManager>,
     pub(super) admission: tokio::sync::Mutex<()>,
-    pub(super) limit: usize,
+    limit: usize,
     queue: mpsc::UnboundedSender<Ticket>,
 }
 fn invalid(message: &str) -> RpcError {
@@ -63,7 +65,7 @@ impl Runs {
                 };
                 let _admission = loop {
                     let guard = worker.admission.lock().await;
-                    if worker.has_capacity(limit).unwrap_or(false) {
+                    if worker.has_capacity().unwrap_or(false) {
                         break guard;
                     }
                     drop(guard);
@@ -101,20 +103,22 @@ impl Runs {
         self.agents.reconciled_runs()
     }
 
-    pub(super) fn has_capacity(&self, limit: usize) -> Result<bool, AgentError> {
+    fn has_capacity(&self) -> Result<bool, AgentError> {
         let records = self.records()?;
         let live = lock(&self.agents.shared.live);
         let count = records
             .iter()
             .filter(|r| r.origin.is_some())
             .flat_map(|r| &r.tasks)
-            .filter_map(|t| t.attempts.last())
-            .filter(|a| {
-                a.state != AttemptState::Reserved
-                    && (!a.stop_confirmed || live.contains_key(&a.agent_id))
+            .filter(|t| {
+                t.resume_id.is_some()
+                    || t.attempts.iter().any(|a| {
+                        live.contains_key(&a.agent_id)
+                            || (a.state != AttemptState::Reserved && !a.stop_confirmed)
+                    })
             })
             .count();
-        Ok(count < limit)
+        Ok(count < self.limit)
     }
 
     fn enqueue(&self, id: &RunId, attempt: &AttemptId) -> Result<(), RpcError> {
@@ -125,6 +129,15 @@ impl Runs {
 
     pub(crate) async fn call(&self, method: RpcMethod, params: Value) -> Result<Value, RpcError> {
         match method {
+            RpcMethod::AgentResume => {
+                let AgentIdParams { id } = parse(params)?;
+                let agent = if self.agents.is_run_agent(&id)? {
+                    self.resume_run(&id, None).await?
+                } else {
+                    self.agents.resume_standalone(&id).await?
+                };
+                encode(&crate::handlers::agent_for_response(agent))
+            }
             RpcMethod::ReviewDiff => encode(&self.review(parse(params)?).await?),
             RpcMethod::ReviewVerify => self.verify(parse(params)?).await,
             RpcMethod::ReviewSend => self.feedback(parse(params)?).await,
@@ -137,37 +150,120 @@ impl Runs {
                 let query: Query = parse(params)?;
                 encode(&self.page(query.id)?)
             }
-            RpcMethod::RunRetry | RpcMethod::RunStop => {
+            RpcMethod::RunStop => {
                 let RunAction { id, attempt } = parse(params)?;
-                let mut run = self.agents.run_record(&id)?;
-                if method == RpcMethod::RunRetry && !target(&run, &attempt)?.2.stop_confirmed {
-                    // The user can retry directly without first refreshing the list.
-                    self.agents.reconciled_runs()?;
-                    run = self.agents.run_record(&id)?;
-                }
+                target(&self.agents.run_record(&id)?, &attempt)?;
+                self.agents.request_attempt_stop(&id, &attempt).await?;
+                Ok(json!({"id":id}))
+            }
+            RpcMethod::RunRetry => {
+                let RunAction { id, attempt } = parse(params)?;
+                let _admission = self.admission.lock().await;
+                let run = self
+                    .records()?
+                    .into_iter()
+                    .find(|r| r.id == id)
+                    .ok_or(AgentError::NotFound("run"))?;
                 let (origin, task, a) = target(&run, &attempt)?;
-                if method == RpcMethod::RunStop {
-                    self.agents.request_attempt_stop(&id, &attempt).await?;
-                } else {
-                    if !a.stop_confirmed
-                        || a.state
-                            != (AttemptState::Finished {
-                                outcome: TurnOutcome::Failed,
-                            })
-                    {
-                        return Err(invalid(
-                            "only a failed attempt with confirmed shutdown can be retried",
-                        ));
-                    }
-                    let _admission = self.admission.lock().await;
-                    self.check_checkout(origin, task).await?;
-                    let next = self.agents.reserve_retry(&id, &attempt)?;
-                    self.enqueue(&id, &next)?;
+                if !a.stop_confirmed
+                    || a.state
+                        != (AttemptState::Finished {
+                            outcome: TurnOutcome::Failed,
+                        })
+                {
+                    return Err(invalid(
+                        "only a failed attempt with confirmed shutdown can be retried",
+                    ));
                 }
+                let gate = self.agents.workspace_start_gate(&task.input.workspace_id);
+                let _starts = gate.write().await;
+                let _scripts = self.scripts.exclude_starts().await;
+                self.check_checkout(origin, task).await?;
+                // A retry may queue at capacity. Only the dispatcher can launch it.
+                let next = self.agents.reserve_retry(&id, &attempt)?;
+                self.enqueue(&id, &next)?;
                 Ok(json!({"id":id}))
             }
             _ => Err(invalid("unexpected run method")),
         }
+    }
+
+    pub(super) fn attempt(
+        &self,
+        id: &AgentId,
+        ws: &Workspace,
+        for_action: bool,
+    ) -> Result<Option<(RunId, Attempt)>, RpcError> {
+        for run in self.records()? {
+            let Some(origin) = run.origin else { continue };
+            for task in run.tasks {
+                if let Some(a) = task.attempts.iter().find(|a| a.agent_id == *id) {
+                    if task.input.workspace_id != ws.id
+                        || ws.project_id != origin.project_id
+                        || ws.base_ref.as_ref() != Some(&origin.base_commit)
+                    {
+                        return Err(invalid("run workspace changed"));
+                    }
+                    if for_action
+                        && (task.attempts.last() != Some(a)
+                            || !a.stop_confirmed
+                            || !matches!(a.state, AttemptState::Finished { .. }))
+                    {
+                        return Err(invalid(
+                            "run action needs the latest completed attempt with confirmed shutdown",
+                        ));
+                    }
+                    if for_action {
+                        self.check_quiet(&task)?;
+                    }
+                    return Ok(Some((run.id, a.clone())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Manual and review resumes claim a slot immediately. Keep admission
+    /// through registration, then release every gate before waiting for provider IO.
+    pub(super) async fn resume_run(
+        &self,
+        id: &AgentId,
+        feedback: Option<(&Feedback, StartReply)>,
+    ) -> Result<Agent, RpcError> {
+        let _admission = self.admission.lock().await;
+        if !self.has_capacity()? {
+            return Err(invalid("no free run slot"));
+        }
+        let ws_id = self.agents.get(id)?.workspace_id;
+        let gate = self.agents.workspace_start_gate(&ws_id);
+        let _starts = gate.write().await;
+        let _scripts = self.scripts.exclude_starts().await;
+        let (target, start, reply) = match feedback {
+            Some((p, reply)) => {
+                let (workspace, target, diff) = self.checked(id, &p.snapshot).await?;
+                let prompt = review::comments(&diff, &p.notes)?;
+                (
+                    target,
+                    Start::Review {
+                        workspace: Box::new(workspace),
+                        snapshot: p.snapshot.clone(),
+                        prompt,
+                    },
+                    Some(reply),
+                )
+            }
+            None => {
+                let ws = self.agents.active_workspace(&ws_id)?;
+                let target = self
+                    .attempt(id, &ws, true)?
+                    .ok_or_else(|| invalid("not a run agent"))?;
+                self.workspaces.check_review_checkout(&ws).await?;
+                (target, Start::Resume, None)
+            }
+        };
+        Ok(self
+            .agents
+            .resume_under_gate(id, start, Some(target), reply)?)
     }
 
     async fn reserve(&self, p: StartRun) -> Result<RunId, RpcError> {
@@ -244,6 +340,11 @@ impl Runs {
 
     pub(super) fn check_quiet(&self, task: &Task) -> Result<(), RpcError> {
         let ws = &task.input.workspace_id;
+        if task.resume_id.is_some() {
+            return Err(invalid(
+                "resumed provider still running or shutdown unconfirmed",
+            ));
+        }
         if self.scripts.has_running(ws) {
             return Err(invalid("workspace script still running"));
         }

@@ -2132,3 +2132,197 @@ fn slot_recovery_provider_exits_during_initialization() {
     let first = parallel_start(&a, &project, "init");
     parallel_wait(&a, first["id"].as_str().unwrap(), &["failed", "failed"]);
 }
+
+fn admission_run(limit: usize) -> (AgentEnv, Value) {
+    let a = AgentEnv::new("claude_run_failed", None);
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&a.env.paths.config_file)
+            .unwrap(),
+        "run_concurrency = {limit}"
+    )
+    .unwrap();
+    let project = parallel_project(&a);
+    let receipt = parallel_start(&a, &project, "admission");
+    let run = parallel_wait(&a, receipt["id"].as_str().unwrap(), &["failed", "failed"]);
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &scenario("claude_permit_plan"),
+    );
+    (a, run)
+}
+
+#[test]
+fn run_admission_manual_resume_respects_the_last_slot() {
+    let (a, run) = admission_run(1);
+    let [first, second] =
+        [0, 1].map(|i| run["tasks"][i]["attempts"][0]["agent_id"].as_str().unwrap());
+    assert_success(&a.run(&["resume", first]));
+    a.wait_state(first, "idle");
+    let blocked = a.run(&["resume", second]);
+    assert!(
+        !blocked.status.success(),
+        "second resume exceeded the one-slot limit"
+    );
+    assert_eq!(a.agent(second)["state"], "stopped");
+}
+
+#[test]
+fn run_admission_old_attempt_cannot_resume_alongside_retry() {
+    let (a, run) = admission_run(2);
+    let id = run["id"].as_str().unwrap();
+    let old = &run["tasks"][0]["attempts"][0];
+    assert_success(&a.run(&["runs", "retry", id, old["id"].as_str().unwrap()]));
+    let active = parallel_wait(&a, id, &["waiting_permission", "failed"]);
+    let blocked = a.run(&["resume", old["agent_id"].as_str().unwrap()]);
+    assert!(
+        !blocked.status.success(),
+        "old attempt reopened the retry's worktree"
+    );
+    let current = &active["tasks"][0]["attempts"][1];
+    assert_success(&a.run(&["runs", "stop", id, current["id"].as_str().unwrap()]));
+    parallel_wait(&a, id, &["interrupted", "failed"]);
+    assert!(
+        !a.run(&["resume", old["agent_id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+}
+
+fn race_run_commands(a: &AgentEnv, left: &[&str], right: &[&str]) -> (Output, Output) {
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            a.run(left)
+        });
+        barrier.wait();
+        let second = a.run(right);
+        (first.join().unwrap(), second)
+    })
+}
+
+#[test]
+fn run_admission_retry_and_resume_are_exclusive_on_one_checkout() {
+    let (a, run) = admission_run(2);
+    let id = run["id"].as_str().unwrap();
+    let old = &run["tasks"][0]["attempts"][0];
+    let agent = old["agent_id"].as_str().unwrap();
+    let (resume, retry) = race_run_commands(
+        &a,
+        &["resume", agent],
+        &["runs", "retry", id, old["id"].as_str().unwrap()],
+    );
+    assert_ne!(
+        resume.status.success(),
+        retry.status.success(),
+        "resume {} retry {}",
+        resume.status,
+        retry.status
+    );
+    if resume.status.success() {
+        a.wait_state(agent, "idle");
+        let current = parallel_wait(&a, id, &["failed", "failed"]);
+        assert_eq!(current["tasks"][0], run["tasks"][0]);
+    } else {
+        let current = parallel_wait(&a, id, &["waiting_permission", "failed"]);
+        assert_eq!(current["tasks"][0]["attempts"][0], *old);
+        assert_eq!(a.agent(agent)["state"], "stopped");
+    }
+}
+
+#[test]
+fn run_admission_review_and_manual_resume_share_last_slot() {
+    let (a, run) = admission_run(1);
+    let [first, second] =
+        [0, 1].map(|i| run["tasks"][i]["attempts"][0]["agent_id"].as_str().unwrap());
+    let path = PathBuf::from(a.agent(second)["path"].as_str().unwrap());
+    fs::write(path.join("report"), "to review").unwrap();
+    let report = review_diff(&a, second);
+    let notes = a.env.dir.path().join("notes.json");
+    fs::write(
+        &notes,
+        r#"[{"section":"untracked","row":1,"text":"review note"}]"#,
+    )
+    .unwrap();
+    let send = [
+        "review",
+        "send",
+        second,
+        "--notes",
+        notes.to_str().unwrap(),
+        "--snapshot",
+        report["diff"]["snapshot"].as_str().unwrap(),
+    ];
+    let (manual, review) = race_run_commands(&a, &["resume", first], &send);
+    assert_ne!(
+        manual.status.success(),
+        review.status.success(),
+        "manual {} review {}",
+        manual.status,
+        review.status
+    );
+    let failed = if manual.status.success() {
+        &review
+    } else {
+        &manual
+    };
+    assert!(stderr(failed).contains("no free run slot"), "{failed:?}");
+    assert_eq!(review_diff(&a, second)["outcome"], "failed");
+    let logs = a.run(&["logs", second]);
+    assert_eq!(
+        stdout(&logs).matches("review note").count(),
+        usize::from(review.status.success())
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_admission_crash_never_reuses_prior_process_evidence() {
+    let (a, run) = admission_run(1);
+    let [first, second] =
+        [0, 1].map(|i| run["tasks"][i]["attempts"][0]["agent_id"].as_str().unwrap());
+    let path = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(first)
+        .join("run-process.json");
+    let original = fs::read(&path).unwrap();
+    assert_success(&a.run(&["resume", first]));
+    a.wait_state(first, "idle");
+    let resumed = fs::read(&path).unwrap();
+    crash_slot_daemon(&a);
+    // Synthetic stale proof from the same agent, attempt and original turn.
+    fs::write(&path, original).unwrap();
+    let id = run["id"].as_str().unwrap();
+    let after = parallel_wait(&a, id, &["failed", "failed"]);
+    assert_eq!(after, run);
+    assert!(!a.run(&["resume", second]).status.success());
+    assert!(
+        !a.run(&[
+            "runs",
+            "retry",
+            id,
+            run["tasks"][0]["attempts"][0]["id"].as_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    fs::write(&path, resumed).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let reopened = a.run(&["resume", second]);
+        if reopened.status.success() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{reopened:?}");
+        sleep(Duration::from_millis(50));
+    }
+    a.wait_state(second, "idle");
+    assert_eq!(a.agent(first)["state"], "stopped");
+}
