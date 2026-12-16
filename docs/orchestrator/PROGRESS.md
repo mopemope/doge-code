@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-16 PR 5。#206 マージ後の develop `2f34cc2` から `codex/run-slot-recovery` を分岐。起動失敗と daemon クラッシュ後の実行枠の復旧に限定。通常 resume の制御統一や worktree 作成失敗の再試行は別件。
+  - 最初に隔離した CLI テストを追加し、実行ファイル不在時に failed のまま stopping が続き、承認待ち 2 件で daemon を SIGKILL すると再起動後も両方の停止確認が false のままになることを確認。
+  - spawn_registry と actor で起動の証拠を記録。既存の世代別プロセス回収後に ledger と runs が現行試行の停止だけを再照合する。クラッシュした試行の成否は不明のまま。自動再送せず、後続の別依頼は停止確認済みの枠だけ使える。
+  - 重点検証は `bash scripts/verify.sh test slot_recovery`、`test ledger`、`test parallel_runs`、`test socket_auth`。初期化中の終了、明示再試行、実際の daemon 強制終了、証跡欠落・別試行・生存 PID による枠の保持を偽プロバイダと合成記録で確認。実 Claude / Codex は未確認。
+
 - 2026-12-16 PR 4（WP10）。#205 マージ後の develop `9e575dc` から `codex/run-review` を分岐。PR 2 の TurnId、PR 3 の開始コミット・停止確認・起動枠、既存の Git 子プロセス管理とスクリプト信頼判定を再利用。
   - 最初に `scripts/test-run-review.py` で TUI の 2 作業開始 → 一方が承認待ち → 他方の成功を確認 → daemon 再起動 → 同じ Run の一覧と staged 差分を確認する手順を作り、差分表示がない状態で失敗を確認した。[Linux 端末記録](run-review-screen.txt)。再現はルートで `cargo build --workspace --locked` 後に tmux と `python3 scripts/test-run-review.py` を使用。
   - `agent/review` が差分と試行を照合し、script が証跡を保存。CLI の diff / review と TUI の D で確認。`bash scripts/verify.sh test run_review` 6 件と `test socket_auth` 21 件が通過。同じファイル数での内容変更、再開中の変更、終了時の差分、再起動、元の結果の維持、下書きと明示送信を確認。Linux の tmux でもプレビュー後の同一ファイル変更で送信を拒否し、下書きが残ることを確認。実 Claude / Codex と macOS 実端末は未確認。
@@ -187,6 +192,8 @@
 | 最終修正 | 子の既定モード、モデル検証、Codex elicitation と MCP 内部エラーの応答 | 完了 | `fix: pin sub-agent modes and tighten MCP edges` |
 
 ## 決定事項
+
+- 2026-12-16 PR 5。起動 API のエラーだけでは子の未生成を確定できない。Run の provider に限り exec 直前に PID を内部パイプへ通知し、agent の 0600 の `run-process.json` に agent / attempt / turn ID と対応づけて保存する。未起動が確定した場合か、PID と同番号のプロセスグループが両方とも存在しないと確認できた場合だけ停止確認を記録。旧版の証跡なし、読取失敗、ID 不一致、PID 再利用、照会不能は枠を維持。手動の強制解放や自動再送は追加しない。
 
 - 2026-12-16 PR 4。利用者指定により、指摘は元セッションで別ターンとして一括送信し、検証は明示指定した信頼済み dgc.json のスクリプトに限る。最新の検証を agent ごとの 0600 ファイルに保持。環境変数は収集せず OS、アーキテクチャ、シェル、作業場所を記録。開始・終了・表示時の差分が一致し、終了値 0 を確認できた場合だけ合格。差分実体と未追跡内容をプロセス再起動後にも照合するため daemon に sha2 0.10.9 を追加。標準の std 機能でファイルを逐次ハッシュし、未追跡内容を RPC に載せない。照合不能なら操作を無効にする。
 

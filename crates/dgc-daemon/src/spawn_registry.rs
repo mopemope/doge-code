@@ -5,7 +5,6 @@ use std::ffi::OsStr;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::io::{PipeReader, Read, pipe};
-#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::process::{ExitStatus, Output};
 use std::time::Duration;
@@ -245,6 +244,33 @@ pub(crate) fn provider_for(pid: Pid, info: ProcessInfo) -> Option<AgentId> {
     matches.then(|| agent.clone())
 }
 
+/// Scope the observation to one actor's provider startup. A generic adapter
+/// error (including registration failure after spawn) is not proof of no child.
+type SpawnObserver = Box<dyn Fn(&AgentId, ProviderSpawn) + Send + Sync>;
+tokio::task_local! {
+    pub(crate) static RUN_SPAWN: SpawnObserver;
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum ProviderSpawn {
+    NoChild,
+    Group { pid: libc::pid_t },
+}
+
+fn spawn_evidence(reader: impl io::Read, failed: bool) -> Option<ProviderSpawn> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(size_of::<libc::pid_t>() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() && failed {
+        return Some(ProviderSpawn::NoChild);
+    }
+    let pid = libc::pid_t::from_ne_bytes(bytes.try_into().ok()?);
+    (pid > 1).then_some(ProviderSpawn::Group { pid })
+}
+
 pub(crate) struct Command(tokio::process::Command);
 
 impl Command {
@@ -261,6 +287,39 @@ impl Command {
     }
 
     pub(crate) fn spawn(mut self, agent: Option<AgentId>) -> io::Result<Child> {
+        let Some(id) = agent
+            .as_ref()
+            .filter(|_| RUN_SPAWN.try_with(|_| ()).is_ok())
+        else {
+            return self.spawn_inner(agent);
+        };
+        // Tokio can return an error *after* the OS started a child (e.g. pipe
+        // setup). Record its group before exec, even for failed launches.
+        // The writer is close-on-exec and is dropped in the parent by spawn_inner.
+        let (reader, writer) = std::io::pipe().inspect_err(|_| {
+            let _ = RUN_SPAWN.try_with(|observe| observe(id, ProviderSpawn::NoChild));
+        })?;
+        // SAFETY: only async-signal-safe getpid and write in the child. A short
+        // write prevents exec and a partial record never confirms a stop.
+        unsafe {
+            self.0.pre_exec(move || {
+                let bytes = libc::getpid().to_ne_bytes();
+                if libc::write(writer.as_raw_fd(), bytes.as_ptr().cast(), bytes.len())
+                    != bytes.len() as isize
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(())
+            });
+        }
+        let result = self.spawn_inner(agent.clone());
+        if let Some(proof) = spawn_evidence(reader, result.is_err()) {
+            let _ = RUN_SPAWN.try_with(|observe| observe(id, proof));
+        }
+        result
+    }
+
+    fn spawn_inner(mut self, agent: Option<AgentId>) -> io::Result<Child> {
         self.0.env("DGC_SUPERVISED", "1");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut children = children();
@@ -515,4 +574,23 @@ mod tests {
         }
         check(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     }
+}
+
+#[test]
+fn slot_recovery_distinguishes_exec_from_later_setup_failure() {
+    let pid: libc::pid_t = 1234;
+    let bytes = pid.to_ne_bytes();
+    for failed in [false, true] {
+        assert!(matches!(
+            spawn_evidence(&bytes[..], failed),
+            Some(ProviderSpawn::Group { pid: 1234 })
+        ));
+        assert!(spawn_evidence(&bytes[..1], failed).is_none());
+        assert!(spawn_evidence(&[0u8; 4][..], failed).is_none());
+    }
+    assert!(spawn_evidence(io::empty(), false).is_none());
+    assert!(matches!(
+        spawn_evidence(io::empty(), true),
+        Some(ProviderSpawn::NoChild)
+    ));
 }

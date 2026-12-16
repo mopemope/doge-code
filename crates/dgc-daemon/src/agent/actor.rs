@@ -140,7 +140,31 @@ pub(super) async fn run_actor(
         Start::Create { turn_id, .. } => Some(turn_id.clone()),
         Start::Resume | Start::Review { .. } => None,
     };
-    let session = match bounded(timeouts.start, "start", adapter.start(spec)).await {
+    let startup = bounded(timeouts.start, "start", adapter.start(spec));
+    let result = if let Some(binding) = binding.as_ref().filter(|b| b.worktree_run) {
+        let attempt = binding.attempt.clone();
+        let store = shared.store.clone();
+        let observe = move |id: &dgc_protocol::ids::AgentId, spawn| {
+            if *id == attempt.agent_id
+                && store
+                    .put_run_process(&crate::store::RunProcess {
+                        agent_id: id.clone(),
+                        attempt_id: attempt.id.clone(),
+                        turn_id: attempt.turn_id.clone(),
+                        spawn,
+                    })
+                    .is_err()
+            {
+                warn!(agent_id=%id, "could not persist run process evidence");
+            }
+        };
+        crate::spawn_registry::RUN_SPAWN
+            .scope(Box::new(observe), startup)
+            .await
+    } else {
+        startup.await
+    };
+    let session = match result {
         Ok(session) => session,
         Err(err) => {
             let outcome = if matches!(err, ProviderError::TimedOut(_)) {
