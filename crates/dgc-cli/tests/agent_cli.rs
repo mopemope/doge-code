@@ -2616,6 +2616,55 @@ fn monitor_wait_checks_outcomes_and_pins_attempts() {
     );
 }
 #[test]
+fn recovery_guard_archive_preserves_failure_after_successful_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("exit-after-success.jsonl");
+    // Synthetic: the provider exits unexpectedly just after a successful result.
+    let turn = fs::read_to_string(scenario("claude_turn")).unwrap();
+    fs::write(
+        &fixture,
+        turn.replace(r#"{"expect_eof":true}"#, r#"{"exit":1}"#),
+    )
+    .unwrap();
+    let a = AgentEnv::with_claude_fixture(&fixture, None).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_state(&id, "failed");
+    assert!(
+        a.logs_json(&[&id])
+            .iter()
+            .any(|e| e["kind"]["outcome"] == "succeeded")
+    );
+    assert_eq!(a.run(&["wait", &id]).status.code(), Some(3));
+    assert_success(&a.run(&["archive", &id]));
+    let result = a.run(&["wait", &id, "--json"]);
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+}
+
+#[test]
+fn recovery_guard_failed_run_resume_before_first_send_needs_attention() {
+    let (a, agent, _, _) = review_checkout();
+    let fixture = a.env.dir.path().join("resume-failed.jsonl");
+    fs::write(&fixture, "// Synthetic startup failure\n{\"exit\":1}\n").unwrap();
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &fixture,
+    );
+    assert_success(&a.run(&["resume", &agent]));
+    a.wait_state(&agent, "failed");
+    assert_eq!(a.run(&["wait", &agent]).status.code(), Some(3));
+    let attention = json(&a.run(&["attention", "--json"]));
+    let items = attention["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["kind"] == "failed" && i["agent_id"] == agent && i["turn_id"].is_null()),
+        "{items:?}"
+    );
+}
+
+#[test]
 fn monitor_wait_all_and_any() {
     let a = AgentEnv::new("claude_turn", None).with_workspace(None);
     let first = created_id(&a.run_agent("claude", &["a"]));
@@ -2942,6 +2991,8 @@ fn review_late_mismatch_after_plain_interrupt_requires_review() {
     let attention = json(&a.run(&["attention", "--json"]));
     assert_eq!(attention["items"][0]["kind"], "needs_review");
     assert_eq!(attention["items"][0]["agent_id"], id);
+    assert_success(&a.run(&["archive", &id]));
+    assert_eq!(a.run(&["wait", &id]).status.code(), Some(5));
     let events = a.logs_json(&[&id]);
     assert_eq!(
         events

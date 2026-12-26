@@ -191,6 +191,9 @@ pub enum ProviderError {
     PermissionNotFound,
     #[error("provider session has exited")]
     Exited,
+    /// The session had already exited when send_turn checked, before any write.
+    #[error("provider exited before sending the turn")]
+    ExitedBeforeSend,
     /// The named call did not complete within its bound.
     #[error("provider {0} timed out")]
     TimedOut(&'static str),
@@ -215,6 +218,10 @@ pub trait ProviderSession: Send {
     }
 
     /// Echo the local identity on completion. Actor calls always supply an ID.
+    /// On this call only, `Protocol` means an explicit rejection and
+    /// `AmbiguousTurn` or `ExitedBeforeSend` blocks the input before writing.
+    /// The actor can restore those queued inputs. Use a transport error
+    /// (including `Exited`) for a lost reply.
     fn send_turn<'a>(
         &'a mut self,
         turn_id: Option<dgc_protocol::ids::TurnId>,

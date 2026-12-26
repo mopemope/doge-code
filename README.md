@@ -359,6 +359,8 @@ dgc runs wait "$RUN" --timeout 30m --json
   queued tasks, occupied resume slots, unconfirmed stops and recent schedule
   issues without prompt or permission bodies. A failed or unknown follow-up
   on a Run agent appears separately from the original attempt and its slot.
+  A failed resume also appears if the provider stopped before the first
+  follow-up turn. That failure has no turn ID.
   Timed rows are newest first.
   In the tree, press `!` to browse pending requests and failed agents,
   Up/Down to select and Enter to reveal the agent. The list is a snapshot.
@@ -368,7 +370,8 @@ dgc runs wait "$RUN" --timeout 30m --json
   by default (`--all`) or stops on a result with `--any`. Queued messages
   may move the agent to another turn. Queue discards after an interrupt do
   not hide its result. If the agent subsequently fails before another turn
-  starts, `wait` reports that interruption as needing review.
+  starts, `wait` reports that interruption as needing review. Archiving a
+  failed agent preserves its failure or need for review in `wait`.
   `runs wait` pins the current attempt
   of each task at the first read, even if a retry starts later.
   The JSON report includes `reason` and per-target `status` and IDs.
@@ -472,6 +475,21 @@ dgc runs wait "$RUN" --timeout 30m --json
   by the end of the wait and Claude did not explicitly identify it as queued,
   dgc stops the session for review. It does not send the replacement. Inspect
   `dgc logs AGENT` before resuming. A manual resume can send queued input.
+
+Before sending a queued message, dgc records the attempted turn in the
+agent's log and saves the remaining queue. If either step fails, it stops
+the session before sending. If the provider rejects the request or has
+already exited before the send, dgc puts the message back at the front of
+the queue. If that save fails, the turn stays failed. Check the agent's
+log and `queue.json` before resuming. If the connection breaks during a
+send or the send times out,
+the outcome is unknown. Check `dgc logs AGENT` before resuming. A resume
+can send the remaining messages but will not repeat the uncertain one.
+
+If an interrupt stops the turn but dgc cannot save the empty queue, the
+command reports an error and dgc stops the session without sending a
+replacement. Check the agent's `queue.json` before resuming. It may still
+contain messages you intended to discard.
 
 Claude results with mismatched or merged input IDs, deferred tools or a
 zero-turn success report an unknown outcome. dgc stops that session and
@@ -993,8 +1011,8 @@ interrupts and then sends, which also discards the queue. A successful send
 with `steer` or `interrupt` returns the input to `queue`. When the daemon
 accepts a message the status bar says what happened to it for a few seconds:
 `queued — delivered when the turn ends`, `sent`, `steered` or
-`interrupted and sent`. A queued message appears in the stream only when it is
-delivered (or shown as discarded). If the send fails, the mode stays selected,
+`interrupted and sent`. A queued message appears in the stream when dgc
+attempts to send it or discards it. If the send fails, the mode stays selected,
 the text returns to an empty input, and the error shows in the status bar. If the
 agent you were typing to is archived or disappears, the input keeps its text and shows
 `no target — select an agent`; leave with `Esc` and pick another agent. The

@@ -89,16 +89,20 @@ async fn observe(client: &mut Client, a: &Agent) -> CliResult<Value> {
         AgentState::Idle | AgentState::Stopped | AgentState::Archived | AgentState::Failed
     ) {
         let event = latest_completion(client, &a.id).await?;
+        // Archiving changes the state but preserves the last session's error.
+        // Only a new session clears it.
+        let failed = a.state == AgentState::Failed
+            || (a.state == AgentState::Archived && a.last_error.is_some());
         let result = match event.as_ref().map(|e| &e.kind) {
             Some(EventKind::TurnCompleted { outcome, .. }) => match outcome {
-                TurnOutcome::Succeeded if a.state != AgentState::Failed => "succeeded",
+                TurnOutcome::Succeeded if !failed => "succeeded",
                 TurnOutcome::Succeeded | TurnOutcome::Failed => "failed",
                 // A late provider failure can invalidate the interrupt receipt.
-                TurnOutcome::Interrupted if a.state == AgentState::Failed => "needs_review",
+                TurnOutcome::Interrupted if failed => "needs_review",
                 TurnOutcome::Interrupted => "interrupted",
                 TurnOutcome::Unknown => "needs_review",
             },
-            _ if a.state == AgentState::Failed => "failed",
+            _ if failed => "failed",
             _ => "needs_review",
         };
         item["status"] = json!(result);
@@ -333,12 +337,12 @@ pub async fn overview(attention: bool, storage: bool, json: bool) -> CliResult<E
                 AgentState::Idle | AgentState::Failed | AgentState::Stopped
             ) {
                 let mut item = observe(&mut client, a).await?;
-                // A manual resume or review can fail on the same agent. The
-                // Run ledger describes only the original attempt's turn.
+                // A resume can fail before its first turn. With no turn ID,
+                // suppress idle resumes, but keep an actual session failure.
                 if let Some(original) = run_turns.get(&a.id)
                     && item["turn_id"]
                         .as_str()
-                        .is_none_or(|id| id == original.as_str())
+                        .map_or(a.state != AgentState::Failed, |id| id == original.as_str())
                 {
                     continue;
                 }

@@ -1425,6 +1425,10 @@ async fn claude_unexpected_exit_emits_exited_once() {
         .await
         .expect("event channel stayed open after Exited");
     assert!(rest.is_none(), "{rest:?}");
+    assert!(matches!(
+        session.send_user("next").await,
+        Err(ProviderError::ExitedBeforeSend)
+    ));
 }
 
 /// AgentManager with only the Claude adapter, and one active workspace.
