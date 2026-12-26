@@ -1,0 +1,147 @@
+┌ dgc ─────────────────────────────────┐┌ stream ──────────────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                                ││select an agent (↑↓, Enter) to see its stream                                                 │
+│  ▾ ws dgc/task_01a2b13cdbb5727c83e58…││                                                                                              │
+│    ! claude Review plan              ││                                                                                              │
+│  ▾ ws dgc/task_01a2b13cdbb5727c83e58…││                                                                                              │
+│    ■ claude Report                   ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││           ┌ Runs ────────────────────────────────────────────────────────────────┐           │
+│                                      ││           │←→ run  ↑↓ attempt  D diff  n new  x stop  r retry  Esc close         │           │
+│                                      ││           │run_01a2b13cdbb5727c83e58d6db1ba9147  main                            │           │
+│                                      ││           │Slots 1/2   Base a3a8861e97c45345d49aea1f8b6de02b6a8f01f5             │           │
+│                                      ││           │› T1 #1  waiting for approval  agt_…6862c4  Review plan               │           │
+│                                      ││           │  T2 #1  succeeded             agt_…690fcb  Report                    │           │
+│                                      ││           │Task     task_01a2b13cdbb5727c83e58d65644bb2af  active                │           │
+│                                      ││           │Attempt  attempt_01a2b13cdbb5727c83e58d6683ea21bc                     │           │
+│                                      ││           │Workspace ws_01a2b13cdbb5727c83e58d63f09e9424                         │           │
+│                                      ││           └──────────────────────────────────────────────────────────────────────┘           │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      │└──────────────────────────────────────────────────────────────────────────────────────────────┘
+│                                      │┌ send: queue│steer│interrupt ─────────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                       │
+└──────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 2 agents · pending: approvals 0  questions 0  plans 1
+
+┌ dgc ─────────────────────────────────┐┌ stream ──────────────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                                ││select an agent (↑↓, Enter) to see its stream                                                 │
+│  ▾ ws dgc/task_01a2b13cdbb5727c83e58…││                                                                                              │
+│    ■ claude Review plan              ││                                                                                              │
+│  ▾ ws dgc/task_01a2b13cdbb5727c83e58…││                                                                                              │
+│    ■ claude Report                   ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││           ┌ Runs ────────────────────────────────────────────────────────────────┐           │
+│                                      ││           │←→ run  ↑↓ attempt  D diff  n new  x stop  r retry  Esc close         │           │
+│                                      ││           │run_01a2b13cdbb5727c83e58d6db1ba9147  main                            │           │
+│                                      ││           │Slots 0/2   Base a3a8861e97c45345d49aea1f8b6de02b6a8f01f5             │           │
+│                                      ││           │› T1 #1  interrupted           agt_…6862c4  Review plan               │           │
+│                                      ││           │  T2 #1  succeeded             agt_…690fcb  Report                    │           │
+│                                      ││           │Task     task_01a2b13cdbb5727c83e58d65644bb2af  no slot held          │           │
+│                                      ││           │Attempt  attempt_01a2b13cdbb5727c83e58d6683ea21bc                     │           │
+│                                      ││           │Workspace ws_01a2b13cdbb5727c83e58d63f09e9424                         │           │
+│                                      ││           └──────────────────────────────────────────────────────────────────────┘           │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      │└──────────────────────────────────────────────────────────────────────────────────────────────┘
+│                                      │┌ send: queue│steer│interrupt ─────────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                       │
+└──────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 2 agents · pending: approvals 0  questions 0  plans 0
+
+┌ dgc ─────────────────────────────────┐┌ stream ──────────────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                                ││select an agent (↑↓, Enter) to see its stream                                                 │
+│  ▾ ws dgc/task_01a2b13cdbb5727c83e58…││                                                                                              │
+│    ■ claude Review plan              ││                                                                                              │
+│  ▾ ws dgc/task_01a2b13cdbb5727c83e58…││                                                                                              │
+│    ■ claude Report                   ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││           ┌ Review diff ─────────────────────────────────────────────────────────┐           │
+│                                      ││           │agt_01a2b13cdbb5727c83e58d6bfa690fcb   0 drafts                       │           │
+│                                      ││           │↑↓ row  ←→ pan  c comment  u undo  v verify  s send  R reload  Esc    │           │
+│                                      ││           │› Turn turn_01a2b13cdbb5727c83e58d6ce68c85c6  Succeeded               │           │
+│                                      ││           │  Tokens  input unknown  output 1  total unknown                      │           │
+│                                      ││           │  Verification  not run                                               │           │
+│                                      ││           │  Model report (unverified)  pong                                     │           │
+│                                      ││           │  Base a3a8861e97c45345d49aea1f8b6de02b6a8f01f5 → a3a8861e97c45345d49…│           │
+│                                      ││           │  ── Committed ──                                                     │           │
+│                                      ││           │  ── Staged ──                                                        │           │
+│                                      ││           │  diff --git a/result.txt b/result.txt                                │           │
+│                                      ││           │  new file mode 100644                                                │           │
+│                                      ││           │  index 0000000000000000000000000000000000000000..56a2dd8452b16d7da97…│           │
+│                                      ││           │  --- /dev/null                                                       │           │
+│                                      ││           │  +++ b/result.txt                                                    │           │
+│                                      ││           │  @@ -0,0 +1 @@                                                       │           │
+│                                      ││           │  +review-marker                                                      │           │
+│                                      ││           │  ── Unstaged ──                                                      │           │
+│                                      ││           │  ── Untracked ──                                                     │           │
+│                                      ││           └──────────────────────────────────────────────────────────────────────┘           │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      │└──────────────────────────────────────────────────────────────────────────────────────────────┘
+│                                      │┌ send: queue│steer│interrupt ─────────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                       │
+└──────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 2 agents · pending: approvals 0  questions 0  plans 0
+
+┌ dgc ─────────────────────────────────┐┌ stream ──────────────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                                ││select an agent (↑↓, Enter) to see its stream                                                 │
+│  ▾ ws dgc/task_01a2b13cdbb5727c83e58…││                                                                                              │
+│    ■ claude Review plan              ││                                                                                              │
+│  ▾ ws dgc/task_01a2b13cdbb5727c83e58…││                                                                                              │
+│    ■ claude Report                   ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││           ┌ Review diff ─────────────────────────────────────────────────────────┐           │
+│                                      ││           │agt_01a2b13cdbb5727c83e58d6bfa690fcb   1 drafts                       │           │
+│                                      ││           │Enter send all to original session  ↑↓ scroll  Esc back               │           │
+│                                      ││           │Staged #7  Check empty input                                          │           │
+│                                      ││           └──────────────────────────────────────────────────────────────────────┘           │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      │└──────────────────────────────────────────────────────────────────────────────────────────────┘
+│                                      │┌ send: queue│steer│interrupt ─────────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                       │
+└──────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 2 agents · pending: approvals 0  questions 0  plans 0

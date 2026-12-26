@@ -75,8 +75,19 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
             let single = id.is_some();
             let mut runs = Vec::new();
             loop {
-                let page: RunPage = client.call(RUN_LIST, &json!({"id":id})).await?;
-                if let Some(run) = page.run {
+                let page: RunPage = client
+                    .call(RUN_LIST, &json!({"id":id,"batch":!single}))
+                    .await?;
+                if !single
+                    && page
+                        .older
+                        .as_ref()
+                        .zip(id.as_ref())
+                        .is_some_and(|(next, prev)| next >= prev)
+                {
+                    return Err("run cursor did not advance".into());
+                }
+                for run in page.run.into_iter().chain(page.more) {
                     if json {
                         runs.push(run);
                     } else {

@@ -183,6 +183,10 @@ handoffs in other workspaces proceed independently. Scheduled launches and
 script starts in every workspace wait for a running archive to finish. A
 handoff preview (`--dry-run`) can proceed while its source is available.
 
+Large workspace and Run listings are collected across byte-limited responses.
+`workspace path`, `show` and script trust look up the requested workspace
+directly. `logs --since` seeks within each retained generation.
+
 ## Parallel runs
 
 Use `dgc runs` for independent tasks in a registered Git project. Each task
@@ -330,6 +334,10 @@ dgc runs wait "$RUN" --timeout 30m --json
 - `status` summarizes starting/running, idle and failed agents, pending
   requests, queued Run tasks, global slots and schedules with recent issues.
   Counts come from several read-only calls and can change while reading.
+- `status --storage` reports logical bytes of local agent records and events,
+  Run ledgers, workspace records, schedules, scripts and daemon.log. It skips
+  symlinks and excludes checkout contents. Counts can change during a scan.
+  Agent purge leaves Run records and their original inputs in place.
 - `attention` lists approvals, questions, plans, failures, unknown outcomes,
   queued tasks, occupied resume slots, unconfirmed stops and recent schedule
   issues without prompt or permission bodies. Timed rows are newest first.

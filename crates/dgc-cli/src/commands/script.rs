@@ -11,10 +11,8 @@ use dgc_protocol::ids::WorkspaceId;
 use dgc_protocol::methods::{
     MAX_SCRIPT_LOG_BYTES, SCRIPT_LIST, SCRIPT_LOGS, SCRIPT_START, SCRIPT_STOP, SCRIPT_TRUST,
     ScriptFileState, ScriptListParams, ScriptListResult, ScriptLogsParams, ScriptLogsResult,
-    ScriptNameParams, ScriptStatus, ScriptTrustParams, ScriptTrustState, WORKSPACE_LIST,
-    WorkspaceListParams,
+    ScriptNameParams, ScriptStatus, ScriptTrustParams, ScriptTrustState,
 };
-use dgc_protocol::model::Workspace;
 use dgc_protocol::rpc::INVALID_STATE;
 use serde_json::{Value, json};
 
@@ -249,13 +247,8 @@ fn file_problem(list: &ScriptListResult) -> String {
 }
 
 async fn workspace_path(client: &mut Client, id: &WorkspaceId) -> CliResult<PathBuf> {
-    let mut result: Value = client
-        .call(WORKSPACE_LIST, &WorkspaceListParams::default())
-        .await?;
-    let workspaces: Vec<Workspace> = serde_json::from_value(result["workspaces"].take())?;
-    workspaces
-        .into_iter()
-        .find(|workspace| &workspace.id == id)
+    super::workspace::lookup(client, id)
+        .await?
         .map(|workspace| workspace.path)
         .ok_or_else(|| format!("workspace {id} is no longer available").into())
 }

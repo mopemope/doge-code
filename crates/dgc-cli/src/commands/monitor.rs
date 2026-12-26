@@ -244,7 +244,7 @@ fn report(reason: &str, targets: Vec<Value>, json: bool) -> CliResult<ExitCode> 
     }))
 }
 
-pub async fn overview(attention: bool, json: bool) -> CliResult<ExitCode> {
+pub async fn overview(attention: bool, storage: bool, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let agents = list_agents(&mut client, Default::default()).await?;
     let permissions = list_permissions(&mut client, None).await?;
@@ -257,9 +257,19 @@ pub async fn overview(attention: bool, json: bool) -> CliResult<ExitCode> {
     let mut cursor = None;
     let mut capacity = None;
     loop {
-        let page: RunPage = client.call(RUN_LIST, &json!({"id":cursor})).await?;
+        let page: RunPage = client
+            .call(RUN_LIST, &json!({"id":cursor,"batch":true}))
+            .await?;
         capacity.get_or_insert((page.slots_used, page.slot_limit));
-        if let Some(run) = page.run {
+        if page
+            .older
+            .as_ref()
+            .zip(cursor.as_ref())
+            .is_some_and(|(next, prev)| next >= prev)
+        {
+            return Err("run cursor did not advance".into());
+        }
+        for run in page.run.into_iter().chain(page.more) {
             for task in run.tasks {
                 let Some(view) = task.attempts.last() else {
                     continue;
@@ -347,16 +357,60 @@ pub async fn overview(attention: bool, json: bool) -> CliResult<ExitCode> {
             .iter()
             .filter(|i| i["kind"] == "schedule_issue")
             .count();
-        if json {
-            write_line!(
-                "{}",
-                json!({"running":running,"idle":idle,"failed":failed,"pending":pending,"queued":queued,"slots_used":used,"slot_limit":limit,"schedule_issues":issues})
-            )?;
+        let usage = if storage {
+            Some(storage_report(&super::resolve_paths()?.state_dir)?)
         } else {
+            None
+        };
+        if json {
+            let mut summary = json!({"running":running,"idle":idle,"failed":failed,"pending":pending,"queued":queued,"slots_used":used,"slot_limit":limit,"schedule_issues":issues});
+            if let Some(usage) = usage {
+                summary["storage_bytes"] = usage;
+            }
+            write_line!("{}", summary)?;
+        } else {
+            if let Some(usage) = usage {
+                write_line!("Retained bytes  {usage}")?;
+            }
             write_line!(
                 "Agents  {running} running  {idle} idle  {failed} failed\nPermissions  {pending} pending\nRuns  {used}/{limit} slots  {queued} queued\nSchedules  {issues} with recent issues"
             )?;
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+// Count logical sizes only, never opening the logs or inspecting worktrees.
+// Stop at known state depths. A rotation or purge can remove a listed file.
+fn storage_report(root: &std::path::Path) -> std::io::Result<Value> {
+    fn size(path: &std::path::Path, depth: u8) -> std::io::Result<u64> {
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        if meta.is_file() {
+            return Ok(meta.len());
+        }
+        if !meta.is_dir() || depth == 0 {
+            return Ok(0);
+        }
+        let mut bytes = 0u64;
+        for entry in path.read_dir()? {
+            bytes = bytes.saturating_add(size(&entry?.path(), depth - 1)?);
+        }
+        Ok(bytes)
+    }
+    let mut report = json!({});
+    for (name, depth) in [
+        ("agents", 2),
+        ("runs", 1),
+        ("workspaces", 1),
+        ("schedules", 1),
+        ("scripts", 2),
+        ("daemon.log", 0),
+    ] {
+        report[name] = json!(size(&root.join(name), depth)?);
+    }
+    Ok(report)
 }

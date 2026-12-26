@@ -2613,3 +2613,62 @@ fn monitor_wait_all_and_any() {
         assert_eq!(result["targets"].as_array().unwrap().len(), 2);
     }
 }
+
+#[test]
+fn paging_workspace_and_storage_span_a_frame() {
+    let a = AgentEnv::new("claude_turn", None).with_workspace(None);
+    let root = &a.env.paths.state_dir;
+    let dir = root.join("workspaces");
+    let mut record: Value =
+        serde_json::from_slice(&fs::read(dir.join(format!("{}.json", a.workspace))).unwrap())
+            .unwrap();
+    for _ in 0..80 {
+        let id = dgc_protocol::ids::WorkspaceId::generate();
+        record["data"]["id"] = id.to_string().into();
+        record["data"]["path"] = format!("/tmp/{}", "x".repeat(15000)).into();
+        fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    }
+    let rows = json(&a.run(&["workspace", "ls", "--json"]));
+    assert_eq!(rows["workspaces"].as_array().unwrap().len(), 81);
+    assert_success(&a.run(&["workspace", "path", &a.workspace]));
+    let sizes = json(&a.run(&["status", "--storage", "--json"]))["storage_bytes"].clone();
+    assert!(sizes["workspaces"].as_u64().unwrap() > 1_048_576);
+    std::os::unix::fs::symlink(&dir, root.join("agents/ignored")).unwrap();
+    assert_eq!(
+        json(&a.run(&["status", "--storage", "--json"]))["storage_bytes"]["agents"],
+        sizes["agents"]
+    );
+}
+
+#[test]
+fn paging_runs_preserves_each_attempt_across_pages() {
+    use dgc_protocol::ids::RunId;
+    let (a, run) = admission_run(1);
+    let dir = a.env.paths.state_dir.join("runs");
+    let id = run["id"].as_str().unwrap();
+    let mut record: Value =
+        serde_json::from_slice(&fs::read(dir.join(format!("{id}.json"))).unwrap()).unwrap();
+    for i in 0..100 {
+        let new = RunId::generate();
+        record["data"]["id"] = new.to_string().into();
+        record["data"]["request_id"] = format!("copy-{i}").into();
+        record["data"]["tasks"][0]["input"]["title"] = "x".repeat(11000).into();
+        fs::write(
+            dir.join(format!("{new}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    }
+    let list = json(&a.run(&["runs", "ls", "--json"]));
+    let rows = list["runs"].as_array().unwrap();
+    assert_eq!(rows.len(), 101);
+    assert!(
+        rows.windows(2)
+            .all(|w| w[0]["id"].as_str() > w[1]["id"].as_str())
+    );
+    assert_eq!(rows.last().unwrap(), &run);
+}

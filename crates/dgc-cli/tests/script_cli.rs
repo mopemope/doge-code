@@ -516,7 +516,11 @@ fn trust_preview_steps(
     }]});
     [
         (SCRIPT_LIST, json!({"workspace_id": workspace}), Ok(list)),
-        (WORKSPACE_LIST, json!({"project_id": null}), Ok(workspaces)),
+        (
+            WORKSPACE_LIST,
+            json!({"project_id":null,"id":workspace}),
+            Ok(workspaces),
+        ),
     ]
 }
 

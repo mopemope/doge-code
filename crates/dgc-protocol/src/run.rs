@@ -73,9 +73,11 @@ pub struct RunAction {
     pub attempt: AttemptId,
 }
 
-/// One run per page. Do not send the stored prompts or other launch inputs.
+/// One run by default, plus more rows for a batch request. Do not send the stored prompts or other launch inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunPage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<RunView>,
     #[serde(default)]
     pub slots_used: usize,
     #[serde(default)]

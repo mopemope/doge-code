@@ -71,7 +71,49 @@ pub async fn workspace_create(
 
 pub async fn workspace_list(manager: &WorkspaceManager, params: Value) -> Result<Value, RpcError> {
     let params: WorkspaceListParams = parse(params)?;
-    Ok(json!({ "workspaces": manager.list_workspaces(params.project_id.as_ref()).await? }))
+    use dgc_protocol::{
+        methods::WorkspaceListResult,
+        model::{Workspace, WorkspaceState},
+    };
+    let rows = if let Some(id) = params.id {
+        match manager.get_workspace(&id) {
+            Ok(w)
+                if w.id == id
+                    && w.state == WorkspaceState::Active
+                    && params
+                        .project_id
+                        .as_ref()
+                        .is_none_or(|p| p == &w.project_id) =>
+            {
+                vec![w]
+            }
+            Ok(_) | Err(crate::workspace::WorkspaceError::NotFound(_)) => Vec::new(),
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        manager.list_workspaces(params.project_id.as_ref()).await?
+    };
+    let mut workspaces: Vec<Workspace> = Vec::new();
+    let mut bytes = 128;
+    let mut next = None;
+    for w in rows
+        .into_iter()
+        .filter(|w| params.after.as_ref().is_none_or(|a| a < &w.id))
+    {
+        bytes += serde_json::to_vec(&w)
+            .map_err(|_| RpcError::new(INTERNAL, "cannot encode workspace"))?
+            .len()
+            + 1;
+        if bytes > 768 * 1024 {
+            let last = workspaces
+                .last()
+                .ok_or_else(|| RpcError::new(INTERNAL, "workspace too large"))?;
+            next = Some(last.id.clone());
+            break;
+        }
+        workspaces.push(w);
+    }
+    encode(&WorkspaceListResult { workspaces, next })
 }
 
 impl From<AgentError> for RpcError {

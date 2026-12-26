@@ -327,6 +327,40 @@ pub async fn list_agents(
     }
 }
 
+/// Collect active workspaces without assuming a single frame can hold them.
+pub async fn list_workspaces(
+    client: &mut Client,
+    mut params: dgc_protocol::methods::WorkspaceListParams,
+) -> Result<Vec<dgc_protocol::model::Workspace>, ClientError> {
+    use dgc_protocol::methods::{WORKSPACE_LIST, WorkspaceListResult};
+    let mut rows = Vec::new();
+    loop {
+        let page: WorkspaceListResult = client.call(WORKSPACE_LIST, &params).await?;
+        let empty = page.workspaces.is_empty();
+        for w in page.workspaces {
+            if params.after.as_ref().is_some_and(|a| a >= &w.id)
+                || params.id.as_ref().is_some_and(|id| id != &w.id)
+                || params
+                    .project_id
+                    .as_ref()
+                    .is_some_and(|id| id != &w.project_id)
+            {
+                return Err(ClientError::Protocol("invalid workspace.list row".into()));
+            }
+            params.after = Some(w.id.clone());
+            rows.push(w);
+        }
+        let Some(next) = page.next else {
+            return Ok(rows);
+        };
+        if empty || params.after != Some(next) || params.id.is_some() {
+            return Err(ClientError::Protocol(
+                "invalid workspace.list cursor".into(),
+            ));
+        }
+    }
+}
+
 pub async fn list_permissions(
     client: &mut Client,
     agent_id: Option<AgentId>,

@@ -165,9 +165,11 @@ impl Runs {
                 #[derive(serde::Deserialize)]
                 struct Query {
                     id: Option<RunId>,
+                    #[serde(default)]
+                    batch: bool,
                 }
                 let query: Query = parse(params)?;
-                encode(&self.page(query.id)?)
+                encode(&self.page(query.id, query.batch)?)
             }
             RpcMethod::RunStop => {
                 let RunAction { id, attempt } = parse(params)?;
@@ -469,7 +471,7 @@ impl Runs {
         Ok(())
     }
 
-    fn page(&self, id: Option<RunId>) -> Result<RunPage, AgentError> {
+    fn page(&self, id: Option<RunId>, batch: bool) -> Result<RunPage, AgentError> {
         let mut records = self.records()?;
         records.retain(|r| r.origin.is_some());
         records.reverse();
@@ -480,14 +482,17 @@ impl Runs {
                 .ok_or(AgentError::NotFound("run"))?,
             None => 0,
         };
-        let older = records.get(index + 1).map(|r| r.id.clone());
+        let mut older = None;
         let newer = index
             .checked_sub(1)
             .and_then(|i| records.get(i))
             .map(|r| r.id.clone());
         let slots = self.slots(&records);
-        let pending = lock(&self.agents.shared.permissions);
-        let run = records.into_iter().nth(index).and_then(|run| {
+        let pending: std::collections::HashSet<_> = lock(&self.agents.shared.permissions)
+            .values()
+            .map(|p| p.permission.agent_id.clone())
+            .collect();
+        let mut rows = records.into_iter().skip(index).filter_map(|run| {
             Some(RunView {
                 slots_used: slots.len(),
                 slot_limit: self.limit,
@@ -501,9 +506,7 @@ impl Runs {
                             .attempts
                             .into_iter()
                             .map(|attempt| {
-                                let waiting = pending
-                                    .values()
-                                    .any(|p| p.permission.agent_id == attempt.agent_id);
+                                let waiting = pending.contains(&attempt.agent_id);
                                 AttemptView {
                                     status: status(&attempt, waiting),
                                     attempt,
@@ -524,8 +527,31 @@ impl Runs {
                     .collect(),
             })
         });
+        let mut bytes = 256;
+        let mut run = None;
+        let mut more = Vec::new();
+        for row in &mut rows {
+            if !batch && run.is_some() {
+                older = Some(row.id);
+                break;
+            }
+            bytes += serde_json::to_vec(&row)
+                .map_err(|_| AgentError::Storage("cannot encode run".into()))?
+                .len()
+                + 1;
+            if bytes > 768 * 1024 && run.is_some() {
+                older = Some(row.id);
+                break;
+            }
+            if run.is_none() {
+                run = Some(row)
+            } else {
+                more.push(row)
+            }
+        }
         Ok(RunPage {
             run,
+            more,
             older,
             newer,
             slots_used: slots.len(),

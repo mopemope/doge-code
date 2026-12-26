@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use dgc_protocol::ids::{ProjectId, WorkspaceId};
 use dgc_protocol::methods::{
-    WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WORKSPACE_LIST, WorkspaceArchiveParams,
-    WorkspaceArchiveResult, WorkspaceCreateParams, WorkspaceListParams,
+    WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WorkspaceArchiveParams, WorkspaceArchiveResult,
+    WorkspaceCreateParams, WorkspaceListParams,
 };
 use dgc_protocol::model::{Isolation, Workspace};
 
@@ -93,19 +93,22 @@ pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
             }
         }
         WorkspaceCommand::Ls { project } => {
-            let result: serde_json::Value = client
-                .call(
-                    WORKSPACE_LIST,
-                    &WorkspaceListParams {
-                        project_id: project,
-                    },
-                )
-                .await?;
+            let workspaces = dgc_client::list_workspaces(
+                &mut client,
+                WorkspaceListParams {
+                    project_id: project,
+                    ..Default::default()
+                },
+            )
+            .await?;
             if json {
-                write_line!("{result}")?;
+                write_line!(
+                    "{}",
+                    output::escape_json_line(
+                        &serde_json::json!({"workspaces":workspaces}).to_string()
+                    )
+                )?;
             } else {
-                let workspaces: Vec<Workspace> =
-                    serde_json::from_value(result["workspaces"].clone())?;
                 for workspace in &workspaces {
                     write_line!("{}", output::workspace_line(workspace))?;
                 }
@@ -129,11 +132,15 @@ pub(super) async fn lookup(
     client: &mut dgc_client::Client,
     id: &WorkspaceId,
 ) -> CliResult<Option<Workspace>> {
-    let result: serde_json::Value = client
-        .call(WORKSPACE_LIST, &WorkspaceListParams { project_id: None })
-        .await?;
-    let all: Vec<Workspace> = serde_json::from_value(result["workspaces"].clone())?;
-    Ok(all.into_iter().find(|w| w.id == *id))
+    Ok(dgc_client::list_workspaces(
+        client,
+        WorkspaceListParams {
+            id: Some(id.clone()),
+            ..Default::default()
+        },
+    )
+    .await?
+    .pop())
 }
 
 fn print_workspace(workspace: &Workspace, json: bool) -> CliResult<()> {

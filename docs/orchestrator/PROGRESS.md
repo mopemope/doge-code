@@ -23,6 +23,10 @@
 
 ## 現在の作業
 
+- 2026-12-26 第4段階完了。workspace.list に ID 指定とカーソル、Run 一覧にバイト上限付き一括取得、ログにファイル世代内の二分探索を導入。status --storage はファイルの論理サイズだけを集計。履歴は削除しない。Rust 1.99.0 の paging、parallel_runs、events_log、workspace、script_trust、rust（1,122件）、tui-deps と [再起動後の端末記録](paged-workspace-screen.txt) 成功。
+  - 一時データでの release CLI 実測。400 Run の一覧は中央値 2,306.31 → 12.10 ms、7万行の末尾 --since は 75.17 → 3.33 ms。全件ログは単発 2.99 → 0.60 秒。3,001 workspace の一覧（1,200,268 bytes）・単体参照とも成功。保存形式の変更なし。単一の Run が通信上限を超える場合と、一覧のページ間の同時変更は別課題。
+- 次は第5段階。期限付き停止の保留・候補のプレビュー、ファイル入力と一覧の絞り込み、worktree の削除前確認。自動承認・自動再送・暗黙の削除をしないことを偽プロバイダーと一時 Git で確認する。
+
 - 2026-12-26 第3段階完了。CLI の status / attention / wait / runs wait と TUI の ! 一覧。既存の run --follow の終了コードを維持。wait は agent が落ち着いた時点の直近結果、runs wait は初回取得時の試行 ID を確認。要確認・承認待ちは即時返却、期限切れでも作業を続行。Rust 1.99.0 で monitor_、schedule、permission、parallel_runs_tui、rust（1,119件）、tui-deps 成功。[偽プロバイダーの端末記録](attention-screen.txt)。実機・macOS は未確認。
 - 次は第4段階。Run / workspace 一覧のバイト制限つきページ、単体取得、ログの途中読み出し、保管量の可視化を実装。複数フレーム、壊れた行、ローテーション、大量の一時記録で検証する。
 
