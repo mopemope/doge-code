@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use dgc_protocol::ids::{ProjectId, WorkspaceId};
 use dgc_protocol::methods::{
-    WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WORKSPACE_LIST, WorkspaceArchiveParams,
-    WorkspaceArchiveResult, WorkspaceCreateParams, WorkspaceListParams,
+    WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WorkspaceArchiveParams, WorkspaceArchiveResult,
+    WorkspaceCreateParams, WorkspaceListParams,
 };
 use dgc_protocol::model::{Isolation, Workspace};
 
@@ -52,6 +52,12 @@ pub enum WorkspaceCommand {
         /// uncommitted changes or commits.
         #[arg(long)]
         force: bool,
+        /// Show archive checks without stopping scripts or agents.
+        #[arg(long, conflicts_with = "force")]
+        dry_run: bool,
+        /// Additionally check reachability from REF without changing the archive base.
+        #[arg(long, requires = "dry_run")]
+        into: Option<String>,
     },
 }
 
@@ -93,25 +99,69 @@ pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
             }
         }
         WorkspaceCommand::Ls { project } => {
-            let result: serde_json::Value = client
-                .call(
-                    WORKSPACE_LIST,
-                    &WorkspaceListParams {
-                        project_id: project,
-                    },
-                )
-                .await?;
+            let workspaces = dgc_client::list_workspaces(
+                &mut client,
+                WorkspaceListParams {
+                    project_id: project,
+                    ..Default::default()
+                },
+            )
+            .await?;
             if json {
-                write_line!("{result}")?;
+                write_line!(
+                    "{}",
+                    output::escape_json_line(
+                        &serde_json::json!({"workspaces":workspaces}).to_string()
+                    )
+                )?;
             } else {
-                let workspaces: Vec<Workspace> =
-                    serde_json::from_value(result["workspaces"].clone())?;
                 for workspace in &workspaces {
                     write_line!("{}", output::workspace_line(workspace))?;
                 }
             }
         }
-        WorkspaceCommand::Archive { id, force } => {
+        WorkspaceCommand::Archive {
+            id,
+            dry_run: true,
+            into,
+            ..
+        } => {
+            use dgc_protocol::methods::{ArchivePreviewParams, WORKSPACE_ARCHIVE_PREVIEW};
+            let p: serde_json::Value = client
+                .call(
+                    WORKSPACE_ARCHIVE_PREVIEW,
+                    &ArchivePreviewParams { id, into },
+                )
+                .await?;
+            if json {
+                write_line!("{}", output::escape_json_line(&p.to_string()))?;
+            } else {
+                let field = |v: &serde_json::Value| output::escape_line(v.as_str().unwrap_or("-"));
+                write_line!("Dry run  {}  {}", field(&p["id"]), field(&p["path"]))?;
+                write_line!(
+                    "Recorded base {}  allowed {}  worktree {}  branch {} ({})",
+                    field(&p["base"]),
+                    p["allowed"] == true,
+                    field(&p["worktree"]),
+                    field(&p["branch"]),
+                    field(&p["branch_action"])
+                )?;
+                if p["reason"].is_string() {
+                    write_line!("{}", field(&p["reason"]))?;
+                }
+                let comparison = &p["comparison"];
+                if !comparison.is_null() {
+                    write_line!(
+                        "Comparison only  {} @ {}  clean and reachable {}  {}",
+                        field(&comparison["into"]),
+                        field(&comparison["commit"]),
+                        comparison["clean_and_reachable"] == true,
+                        field(&comparison["reason"])
+                    )?;
+                }
+            }
+        }
+        WorkspaceCommand::Archive { id, force, .. } => {
             let result: WorkspaceArchiveResult = client
                 .call(WORKSPACE_ARCHIVE, &WorkspaceArchiveParams { id, force })
                 .await?;
@@ -129,11 +179,15 @@ pub(super) async fn lookup(
     client: &mut dgc_client::Client,
     id: &WorkspaceId,
 ) -> CliResult<Option<Workspace>> {
-    let result: serde_json::Value = client
-        .call(WORKSPACE_LIST, &WorkspaceListParams { project_id: None })
-        .await?;
-    let all: Vec<Workspace> = serde_json::from_value(result["workspaces"].clone())?;
-    Ok(all.into_iter().find(|w| w.id == *id))
+    Ok(dgc_client::list_workspaces(
+        client,
+        WorkspaceListParams {
+            id: Some(id.clone()),
+            ..Default::default()
+        },
+    )
+    .await?
+    .pop())
 }
 
 fn print_workspace(workspace: &Workspace, json: bool) -> CliResult<()> {

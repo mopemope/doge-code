@@ -30,17 +30,17 @@ pub(super) async fn unchanged(ws: &Workspace, expected: &str) -> bool {
 }
 
 fn usage(value: &Value) -> Usage {
-    // Codex's total is cumulative across the thread. Only last is per-turn.
+    // Older Codex logs have only thread totals and the last model call.
     Usage {
         input_tokens: value["input_tokens"]
             .as_u64()
-            .or_else(|| value["last"]["inputTokens"].as_u64()),
+            .or_else(|| value["turn"]["inputTokens"].as_u64()),
         output_tokens: value["output_tokens"]
             .as_u64()
-            .or_else(|| value["last"]["outputTokens"].as_u64()),
+            .or_else(|| value["turn"]["outputTokens"].as_u64()),
         total_tokens: value["total_tokens"]
             .as_u64()
-            .or_else(|| value["last"]["totalTokens"].as_u64()),
+            .or_else(|| value["turn"]["totalTokens"].as_u64()),
     }
 }
 
@@ -240,7 +240,9 @@ mod tests {
     use super::*;
     #[test]
     fn run_review_usage_preserves_zero_and_ignores_thread_totals() {
-        let u = usage(&json!({"last":{"inputTokens":0}, "total":{"totalTokens":300}}));
+        let u = usage(
+            &json!({"turn":{"inputTokens":0}, "last":{"outputTokens":7}, "total":{"totalTokens":300}}),
+        );
         assert_eq!(u.input_tokens, Some(0));
         assert_eq!(u.output_tokens, None);
         assert_eq!(u.total_tokens, None);

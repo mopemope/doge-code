@@ -241,6 +241,9 @@ pub struct QuestionAnswer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPermission {
+    /// True only if the provider supports this exact scope on this request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_scope: bool,
     pub id: PermissionId,
     pub agent_id: AgentId,
     pub kind: PermissionKind,
@@ -296,6 +299,7 @@ impl PendingPermission {
             kind,
             summary: truncate_summary(&summary),
             raw: limit_raw(raw),
+            session_scope: false,
             created_at,
             questions: None,
             body: None,

@@ -515,6 +515,13 @@ impl WorkspaceManager {
             .ok_or_else(|| {
                 WorkspaceError::NotFound(format!("unknown project {}", params.project_id))
             })?;
+        if let Some(id) = &reserved
+            && self.store.get_workspace(id).map_err(store_error)?.is_some()
+        {
+            return Err(WorkspaceError::InvalidState(
+                "reserved workspace already exists".into(),
+            ));
+        }
         let mut workspace = match params.isolation {
             Isolation::Local => {
                 if params.branch.is_some() || params.base_ref.is_some() || params.slug.is_some() {
@@ -727,6 +734,66 @@ impl WorkspaceManager {
         workspace: &Workspace,
         force: bool,
     ) -> Result<Removal, WorkspaceError> {
+        let candidate = self.removal_candidate(workspace).await?;
+        if !force && let Removal::Remove(plan) = &candidate {
+            ensure_nothing_lost(plan, workspace).await?;
+        }
+        Ok(candidate)
+    }
+
+    /// An independent read-only RPC, never a flag an older daemon could
+    /// ignore on an archive call. The recorded base always governs deletion.
+    pub(crate) async fn preview_archive(
+        &self,
+        id: &WorkspaceId,
+        into: Option<&str>,
+    ) -> Result<serde_json::Value, WorkspaceError> {
+        let _guard = self.write_lock.lock().await;
+        let ws = self.get_workspace(id)?;
+        if ws.state == WorkspaceState::Archived {
+            return Err(WorkspaceError::InvalidState(
+                "workspace already archived".into(),
+            ));
+        }
+        let mut preview = serde_json::json!({
+            "id":ws.id, "path":ws.path, "base":ws.base_ref, "branch":ws.branch,
+            "dry_run":true, "allowed":true, "worktree":"keep", "branch_action":"keep"
+        });
+        let Removal::Remove(plan) = self.removal_candidate(&ws).await? else {
+            if into.is_some() {
+                return Err(WorkspaceError::invalid(
+                    "comparison needs a managed worktree",
+                ));
+            }
+            return Ok(preview);
+        };
+        if let Some(reason) = archive_blocker(&plan, &ws).await? {
+            preview["allowed"] = false.into();
+            preview["reason"] = reason.into();
+        } else {
+            if plan.needs_git_remove() {
+                preview["worktree"] = "remove".into();
+            }
+            if plan.branch_to_delete.is_some() {
+                preview["branch_action"] = "try_safe_delete".into();
+            }
+        }
+        if let Some(target) = into {
+            if !plan.exists || !plan.registered {
+                return Err(WorkspaceError::InvalidState(
+                    "comparison needs a registered checkout".into(),
+                ));
+            }
+            let commit = resolve_commit(&plan.repo, target).await?;
+            let mut comparison = ws.clone();
+            comparison.base_ref = Some(commit.clone());
+            let reason = archive_blocker(&plan, &comparison).await?;
+            preview["comparison"] = serde_json::json!({"into":target,"commit":commit,"clean_and_reachable":reason.is_none(),"reason":reason});
+        }
+        Ok(preview)
+    }
+
+    async fn removal_candidate(&self, workspace: &Workspace) -> Result<Removal, WorkspaceError> {
         if !workspace.owned || workspace.isolation != Isolation::Worktree {
             return Ok(Removal::KeepOnDisk);
         }
@@ -753,9 +820,6 @@ impl WorkspaceManager {
             return Ok(Removal::KeepOnDisk);
         }
         let plan = inspect_worktree(&project, workspace).await?;
-        if !force {
-            ensure_nothing_lost(&plan, workspace).await?;
-        }
         Ok(Removal::Remove(plan))
     }
 
@@ -851,6 +915,17 @@ async fn inspect_worktree(
         registered: entry.is_some(),
         branch_to_delete,
     })
+}
+
+async fn archive_blocker(
+    plan: &RemovalPlan,
+    ws: &Workspace,
+) -> Result<Option<String>, WorkspaceError> {
+    match ensure_nothing_lost(plan, ws).await {
+        Ok(()) => Ok(None),
+        Err(WorkspaceError::InvalidState(message)) => Ok(Some(message)),
+        Err(err) => Err(err),
+    }
 }
 
 /// Refuse (`INVALID_STATE`) when removing the worktree and its branch would

@@ -355,7 +355,7 @@ fn read_page_from(
     let mut bytes = 2usize;
     let mut full = false;
     for path in paths {
-        for_each_event(path, |event, line_len| {
+        for_each_event(path, since_seq, |event, line_len| {
             if event.seq <= since_seq {
                 return true;
             }
@@ -512,11 +512,44 @@ fn for_each_event_reverse(
     Ok(end - offset)
 }
 
+/// Skip a prefix only when a decoded event establishes a lower bound.
+/// Leave at most a short sequential scan in the common case. A malformed
+/// probe falls back to the last safe boundary, preserving corrupt-line handling.
+fn seek_page(reader: &mut BufReader<File>, since: u64) -> io::Result<()> {
+    let mut lower = 0;
+    let mut upper = reader.get_ref().metadata()?.len();
+    let mut line = Vec::new();
+    while upper.saturating_sub(lower) > 16 * 1024 {
+        let middle = lower + (upper - lower) / 2;
+        reader.seek(SeekFrom::Start(middle))?;
+        reader.skip_until(b'\n')?;
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            upper = middle;
+            continue;
+        }
+        let Ok(event) = serde_json::from_slice::<AgentEvent>(&line) else {
+            break;
+        };
+        if event.seq <= since {
+            lower = reader.stream_position()?;
+            if event.seq == since {
+                break;
+            }
+        } else {
+            upper = middle;
+        }
+    }
+    reader.seek(SeekFrom::Start(lower))?;
+    Ok(())
+}
+
 /// Call `f` for each valid event in `path` (with the byte length of its
 /// trimmed line, which is its serialized size), in file order, until it
 /// returns false. A missing file is empty; a symlink is an error.
 fn for_each_event(
     path: &Path,
+    since: u64,
     mut f: impl FnMut(AgentEvent, usize) -> bool,
 ) -> Result<(), EventLogError> {
     let Some(file) = open_read(path)? else {
@@ -527,6 +560,11 @@ fn for_each_event(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut reader = BufReader::new(file);
+    // Probe complete lines on this handle only. Appends have increasing seq
+    // and a rotation never invalidates offsets within an open file.
+    if since > 0 {
+        seek_page(&mut reader, since).map_err(|e| io_error(path, e))?;
+    }
     let mut buf = Vec::new();
     let mut line_no = 0usize;
     loop {
@@ -558,6 +596,46 @@ fn for_each_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paging_seek_matches_full_scan_with_gaps_rotation_and_bad_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = EventHistory::open(dir.path()).unwrap();
+        let agent_id = AgentId::generate();
+        let mut expected = Vec::new();
+        for (path, range) in [(&history.rotated, 1..431), (&history.current, 431..934)] {
+            let mut f = File::create(path).unwrap();
+            for i in range {
+                if i % 37 == 0 {
+                    writeln!(f, "broken").unwrap();
+                    continue;
+                }
+                let e = AgentEvent {
+                    agent_id: agent_id.clone(),
+                    turn_id: None,
+                    seq: i * 2,
+                    at: "now".into(),
+                    kind: EventKind::AssistantText {
+                        text: "x".repeat((i % 13 * 75) as usize),
+                        final_: false,
+                    },
+                };
+                writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
+                expected.push(e);
+            }
+        }
+        for since in [
+            0, 1, 2, 344, 359, 855, 860, 861, 862, 1311, 1852, 1866, 9999,
+        ] {
+            let want: Vec<_> = expected
+                .iter()
+                .filter(|e| e.seq > since)
+                .take(19)
+                .cloned()
+                .collect();
+            assert_eq!(history.page(since, 19).unwrap(), want, "since {since}");
+        }
+    }
 
     /// In-memory log file whose writes can fail after a short write.
     struct FakeFile {

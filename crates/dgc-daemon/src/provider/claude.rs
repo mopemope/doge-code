@@ -32,7 +32,7 @@
 //!   - An oversized stdout line → `Error` and the session continues.
 //!   - Anything else (hook and thinking-token `system` lines, unknown types)
 //!     is ignored with a debug log of its type.
-//! - Decisions: Allow and AllowForSession → `allow` with `updatedInput` = the
+//! - Decisions: Allow → `allow` with `updatedInput` = the
 //!   original tool input (no session-wide rule is sent); Deny → `deny` with a
 //!   fixed message.
 //! - Interrupt: with no turn in flight (its `result` already arrived) nothing
@@ -54,13 +54,8 @@
 //!   While the old turn remains tracked, its `result` is swallowed and
 //!   its permission requests are answered `deny`. After the deadline,
 //!   remaining content is dropped until the result or an inferred boundary.
-//!   With an explicit empty list, after the wait and a replacement send, dgc
-//!   can use the first `system/init` as the replacement's start. A late init
-//!   from a prompt the CLI already took can cross that boundary, causing
-//!   dgc to attribute its result to the replacement. The old init and
-//!   result arrived within the wait in the recorded runs. A slow
-//!   `UserPromptSubmit` hook could delay the init past that wait. An absent
-//!   receipt or omission from a non-empty list does not enable the heuristic.
+//!   If an unstarted input has neither a matching queue receipt nor a
+//!   result at the deadline, stop the session before sending a replacement.
 //!   A second interrupt gets its own wait.
 //!   Content from the previous expired window stays suppressed until its
 //!   result or until an init is treated as the replacement's start.
@@ -349,8 +344,8 @@ struct InFlightPrompt {
     turn_id: Option<dgc_protocol::ids::TurnId>,
     uuid: Uuid,
     started: bool,
-    /// An explicit empty receipt enables the init heuristic for this prompt.
-    skip_unstarted: bool,
+    /// The provider explicitly identified this queued prompt.
+    queued: bool,
 }
 
 struct InitialPermissionMode {
@@ -379,6 +374,9 @@ struct State {
     pending: VecDeque<BufferedEvent>,
     /// `result`s still to arrive for interrupted turns; they are dropped.
     swallow_results: usize,
+    /// A result lost its input identity. Do not accept another prompt even
+    /// if an interrupt invalidates the queued completion before publication.
+    review_required: bool,
     /// Deadline for the interrupt control call itself, including denials.
     interrupting: Option<Instant>,
     settlement: Option<Settlement>,
@@ -446,30 +444,12 @@ impl State {
     }
 
     fn apply_interrupt_receipt(&mut self, receipt: Option<&[Value]>) {
-        match receipt {
-            // The CLI may already have taken an unlisted prompt. Keep it
-            // during settlement and allow the init fallback after the wait.
-            Some([]) => {
-                for prompt in self.prompts.iter_mut().skip(self.swallow_results) {
-                    if !prompt.started {
-                        prompt.skip_unstarted = true;
-                    }
-                }
-            }
-            Some(queued) => {
-                // A match is positive evidence for the specific prompt.
-                for uuid in queued
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(|id| Uuid::try_parse(id).ok())
-                {
-                    if let Some(prompt) = self.prompts.iter_mut().find(|prompt| prompt.uuid == uuid)
-                    {
-                        prompt.skip_unstarted = false;
-                    }
-                }
-            }
-            None => {}
+        for prompt in self.prompts.iter_mut().skip(self.swallow_results) {
+            prompt.queued = receipt.is_some_and(|queued| {
+                queued.iter().any(|id| {
+                    id.as_str().and_then(|s| Uuid::try_parse(s).ok()) == Some(prompt.uuid)
+                })
+            });
         }
     }
 
@@ -551,6 +531,9 @@ impl Shared {
         let write = async {
             let mut stdin = self.stdin.lock().await;
             let stdin = stdin.as_mut().ok_or(ProviderError::Exited)?;
+            if message["type"] == "user" && self.state().review_required {
+                return Err(ProviderError::AmbiguousTurn);
+            }
             write_line(stdin, message).await
         };
         timeout_at(deadline, write)
@@ -751,6 +734,9 @@ impl ProviderSession for ClaudeSession {
                 if state.exited {
                     return Err(ProviderError::Exited);
                 }
+                if state.review_required {
+                    return Err(ProviderError::AmbiguousTurn);
+                }
                 if state.prompts.is_empty() {
                     state.rate_limit_emitted = false;
                 }
@@ -758,7 +744,7 @@ impl ProviderSession for ClaudeSession {
                     turn_id,
                     uuid,
                     started: false,
-                    skip_unstarted: false,
+                    queued: false,
                 });
             }
             let written = self.shared.write(&wire::user_message(text, uuid)).await;
@@ -782,6 +768,9 @@ impl ProviderSession for ClaudeSession {
             let deadline = Instant::now() + INTERRUPT_TIMEOUT;
             let outstanding: Vec<String> = {
                 let mut state = self.shared.state();
+                if state.review_required {
+                    return Err(ProviderError::AmbiguousTurn);
+                }
                 if state.prompts.is_empty() {
                     // The reader applied the result but may still be waiting
                     // to publish it. Invalidate it under the same lock used
@@ -831,6 +820,17 @@ impl ProviderSession for ClaudeSession {
                     self.shared.control_changed.notify_one();
                     break;
                 }
+            }
+            let mut state = self.shared.state();
+            if state.review_required
+                || state
+                    .prompts
+                    .iter()
+                    .take(state.swallow_results)
+                    .any(|p| !p.started && !p.queued)
+            {
+                state.review_required = true;
+                return Err(ProviderError::AmbiguousTurn);
             }
             Ok(())
         })
@@ -1177,8 +1177,7 @@ async fn handle_line(shared: &Shared, text: &str) -> bool {
 }
 
 /// With a replacement in flight, infer a boundary from the next init for
-/// prompts already started or covered by an explicit empty receipt. The
-/// first init can still belong to an interrupted prompt the CLI already took.
+/// prompts already started. An unstarted input is never skipped on init.
 fn turn_started(state: &mut State) {
     // An init can identify the target of a stacked interrupt even though
     // that target is already counted among the swallowed results.
@@ -1191,7 +1190,7 @@ fn turn_started(state: &mut State) {
             .prompts
             .iter()
             .take(preceding)
-            .take_while(|prompt| prompt.started || prompt.skip_unstarted)
+            .take_while(|prompt| prompt.started)
             .count()
     } else {
         0
@@ -1241,7 +1240,7 @@ fn control_response(state: &mut State, message: &Value) {
                 .prompts
                 .iter()
                 .skip(prior_results)
-                .any(|prompt| !prompt.started && !prompt.skip_unstarted)
+                .any(|prompt| !prompt.started && !prompt.queued)
             {
                 warn!(
                     request_id,
@@ -1424,9 +1423,7 @@ impl PendingTool {
                     .ok_or_else(invalid_permission_response)?;
                 Ok(wire::permission_allow(id, updated))
             }
-            (PermissionKind::Question | PermissionKind::Plan, Decision::AllowForSession) => {
-                Err(invalid_permission_response())
-            }
+            (_, Decision::AllowForSession) => Err(invalid_permission_response()),
             _ => Ok(wire::permission_allow(id, self.input.clone())),
         }
     }
@@ -1545,6 +1542,38 @@ fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
     let Some(prompt) = state.prompts.pop_front() else {
         return Vec::new();
     };
+    // A merged or mismatched result cannot establish this one input's outcome.
+    // Older CLI versions do not echo an input ID.
+    let matches_id =
+        |id: &Value| id.as_str().and_then(|s| Uuid::try_parse(s).ok()) == Some(prompt.uuid);
+    let mismatch = message
+        .get("user_message_uuid")
+        .is_some_and(|id| !id.is_null() && !matches_id(id))
+        || message.get("user_message_uuids").is_some_and(|ids| {
+            !ids.is_null()
+                && !ids
+                    .as_array()
+                    .is_some_and(|ids| ids.len() == 1 && matches_id(&ids[0]))
+        });
+    if mismatch {
+        // Validate even results we expect to discard. A merged result may
+        // be the only completion the replacement will ever receive.
+        state.review_required = true;
+        state.permissions.clear();
+        state.settlement = None;
+        state.prompts.clear();
+        if state.swallow_results > 0 {
+            // No replacement may be active. Never publish another completion
+            // for the interrupted turn. The actor ends any replacement itself.
+            state.swallow_results = 0;
+            return vec![ProviderEvent::AmbiguousTurn];
+        }
+        return vec![ProviderEvent::TurnCompleted {
+            turn_id: prompt.turn_id,
+            usage: None,
+            outcome: TurnOutcome::Unknown,
+        }];
+    }
     let rate_limited = {
         // Requests of the finished turn can no longer be answered.
         state.permissions.clear();
@@ -1574,6 +1603,8 @@ fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
         state.rate_limit_emitted = false;
         rate_limited
     };
+    let deferred =
+        message["stop_reason"] == "tool_deferred" || !message["deferred_tool_use"].is_null();
     let mut events = Vec::with_capacity(3);
     events.extend(rate_limited);
     let is_error = message["is_error"].as_bool().unwrap_or(false);
@@ -1590,15 +1621,19 @@ fn turn_result(state: &mut State, message: &Value) -> Vec<ProviderEvent> {
         };
         events.push(ProviderEvent::Event(EventKind::Error { message: error }));
     }
+    let outcome = match (message["is_error"].as_bool(), message["subtype"].as_str()) {
+        _ if deferred => TurnOutcome::Unknown,
+        (Some(true), _) => TurnOutcome::Failed,
+        (Some(false), Some("success")) if message["num_turns"] == 0 => TurnOutcome::Unknown,
+        (Some(false), Some("success")) => TurnOutcome::Succeeded,
+        (_, Some(s)) if s.starts_with("error_") => TurnOutcome::Failed,
+        _ => TurnOutcome::Unknown,
+    };
+    state.review_required |= outcome == TurnOutcome::Unknown;
     events.push(ProviderEvent::TurnCompleted {
         turn_id: prompt.turn_id,
         usage: message.get("usage").cloned(),
-        outcome: match (message["is_error"].as_bool(), message["subtype"].as_str()) {
-            (Some(true), _) => TurnOutcome::Failed,
-            (Some(false), Some("success")) => TurnOutcome::Succeeded,
-            (_, Some(s)) if s.starts_with("error_") => TurnOutcome::Failed,
-            _ => TurnOutcome::Unknown,
-        },
+        outcome,
     });
     events
 }

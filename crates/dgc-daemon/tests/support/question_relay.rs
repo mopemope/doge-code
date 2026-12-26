@@ -45,7 +45,8 @@ fn scenario(steps: impl IntoIterator<Item = Value>) -> String {
         ],
         steps.into_iter().map(|step| step.to_string()).collect(),
         vec![
-            json!({"send": {"type": "result", "subtype": "success"}}).to_string(),
+            json!({"send": {"type": "result", "subtype": "success", "is_error": false}})
+                .to_string(),
             json!({"expect_eof":true}).to_string(),
         ],
     ]

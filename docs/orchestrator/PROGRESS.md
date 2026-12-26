@@ -23,6 +23,24 @@
 
 ## 現在の作業
 
+- 2026-12-26 `codex/orchestrator-reliability` → `develop`（1495113）第1〜5段階のレビュー修正完了。独立レビューと修正後の再レビューを実施。偽プロバイダーで修正前に次の5件を再現し、修正後に通過。
+  - Claude の中断待ち中の入力 ID 不一致、置換前後の結合結果、置換なしの中断後に遅れた不一致。結果を破棄する前に照合し、送信を止めて要確認を通知。中断済みターンの完了は二重記録しない。
+  - 多数のキュー破棄に隠れた中断を `wait` / `attention` で取得。途中に履歴の欠落や新しいターンがあれば過去の完了を使わない。Run の再開後に失敗した追加ターンは元の試行と別に表示。
+  - Linux、Rust 1.99.0 で `bash scripts/verify.sh test` の review_interrupt 3件、review_late_ 2件、monitor_ 5件、interrupt 56件、`rust`（fmt、Clippy、1,132件成功・補助3件対象外）、`tui-deps` 成功。実 Claude Code / Codex は未確認。プロトコル v10 のため導入時に daemon の再起動が必要。
+
+- 2026-12-26 `codex/orchestrator-reliability`（起点 `develop` 1495113）第1〜5段階の実装・Linux 検証完了。第5段階では停止の期限待ち、再開候補の表示、ファイル・標準入力と送信後の追跡、agent / Run の絞り込み、worktree の削除前確認を追加。実行中の利用者の daemon は操作していない。導入時はプロトコル10に合わせて再起動が必要。
+  - Rust 1.99.0。最終コードで `bash scripts/verify.sh test` の operations_ 5件、socket_auth 21件、archive 65件、`rust`（fmt、Clippy、1,127件成功・補助3件対象外）、`tui-deps` 成功。途中の並行ビルドで rustdoc が参照する rlib が一時的に見つからず、単独で一式を再実行して成功。`guidance` はガイド・ログ検査と Python 40件。リリース版でファイル入力、wait と runs wait、archive --dry-run --into、status --storage、停止完了を一時環境で確認。
+  - 未確認は実 Claude Code / Codex と macOS。次の実機検証候補は Codex の解消通知と Claude の中断時の ID 対応。Codex の実験的質問形式は実記録を確認するまで保留。対象ごとのコマンドは [README](../../README.md#monitoring-and-waiting) を参照。
+
+- 2026-12-26 第4段階完了。workspace.list に ID 指定とカーソル、Run 一覧にバイト上限付き一括取得、ログにファイル世代内の二分探索を導入。status --storage はファイルの論理サイズだけを集計。履歴は削除しない。Rust 1.99.0 の paging、parallel_runs、events_log、workspace、script_trust、rust（1,122件）、tui-deps と [再起動後の端末記録](paged-workspace-screen.txt) 成功。
+  - 一時データでの release CLI 実測。400 Run の一覧は中央値 2,306.31 → 12.10 ms、7万行の末尾 --since は 75.17 → 3.33 ms。全件ログは単発 2.99 → 0.60 秒。3,001 workspace の一覧（1,200,268 bytes）・単体参照とも成功。保存形式の変更なし。単一の Run が通信上限を超える場合と、一覧のページ間の同時変更は別課題。
+
+- 2026-12-26 第3段階完了。CLI の status / attention / wait / runs wait と TUI の ! 一覧。既存の run --follow の終了コードを維持。wait は agent が落ち着いた時点の直近結果、runs wait は初回取得時の試行 ID を確認。要確認・承認待ちは即時返却、期限切れでも作業を続行。Rust 1.99.0 で monitor_、schedule、permission、parallel_runs_tui、rust（1,119件）、tui-deps 成功。[偽プロバイダーの端末記録](attention-screen.txt)。実機・macOS は未確認。
+
+- 2026-12-26 第2段階完了。再開・停止未確認の枠を元の試行とは別に表示し、作成前に失敗した worktree の再試行は開始時のコミットを維持。Codex の使用量は累積値の差分。再開直後、基準欠落、減少時は不明とする。記録済みの複数回呼び出しで 65,264 tokens を確認。Rust 1.99.0 で run_recovery、run_admission、parallel_runs、run_review、rust（1,114件）、tui-deps 成功。[偽プロバイダーの端末記録](run-slots-screen.txt)。実機・macOS は未確認。
+
+- 2026-12-26 第1段階完了。プロトコル v10。非対応のセッション許可を隠し、CLI と daemon は要求を保留して拒否。Claude の結果を識別できない場合は要確認で終了し、未送信キューを維持。Rust 1.99.0 で `verify.sh test` の permission、interrupt、question_relay、claude_review_required と `rust`（1,111件）、`tui-deps`、`guidance`（40件）成功。[偽 Codex の端末記録](network-approval-screen.txt)。実プロバイダーと macOS は未確認。
+
 - 2026-12-16 PR 6。#207 マージ後の develop `164c9b4`（CI 7 件成功）から `codex/run-admission` を分岐。
   - 最初に偽プロバイダで、上限 1 で通常 resume が 2 件成功し、再試行中の同じ worktree に旧 Attempt の agent も再開できる不具合を再現。
   - Run 所属判定を全試行に広げ、通常再開・レビュー再開・再試行の予約と起動を直列化。最新試行、停止確認、作業場所と空き枠を照合。通常再開と再試行、通常再開とレビュー送信の競合および daemon 強制終了後の古い停止証跡を回帰テストに追加。
@@ -197,6 +215,11 @@
 | 最終修正 | 子の既定モード、モデル検証、Codex elicitation と MCP 内部エラーの応答 | 完了 | `fix: pin sub-agent modes and tighten MCP edges` |
 
 ## 決定事項
+
+- 2026-12-26 第2〜5段階。Codex の使用量は差分を確定できない場合に推定しない。wait は成功と idle を区別する新しいコマンドとし、既存の run --follow の意味を変えない。Run 入力の保管量は削除なしで確認可能。依頼 ID の再利用防止が必要なため、台帳の自動削除は行わない。
+- 2026-12-26 第5段階。停止とアーカイブのプレビューは旧 daemon に追加フラグを無視されないよう、専用の利用者限定 RPC を採用。--into は比較だけに使い、削除条件は記録済み base を維持。再開候補は停止・失敗一覧であり、再開可能性の保証はしない。一括の自動再開はしない。
+
+- 2026-12-26 第1段階。ユーザー指定によりセッション許可のない要求では TUI の s を表示・受理せず、CLI の --session は理由付きで拒否。許可可能な要求だけ session_scope を送る。ソケットプロトコル10へ更新、再起動が必要。Claude 中断時に未開始かつ対応するキュー証拠・結果のない場合は置換を送らず要確認で停止する。旧結果の混入と自動再送を防ぐため。明示された入力 ID の不一致や結合、ゼロターン成功、実行保留も成功としない。実機での UUID 返却・中断順は未検証。
 
 - 2026-12-16 PR 6。通常再開は idle でも生存枠を使い、レビュー再開は 1 ターンで停止。どちらも満枠時は拒否。再試行は予約後に空きを待てる。元の試行結果は保持し、再開ごとに task と起動証跡に同一の ResumeId を保存する。停止を裏付ける証跡が欠ける場合は枠を維持し、自動再送しない。旧台帳では省略可能な項目とし、RPC 形式は維持。
 

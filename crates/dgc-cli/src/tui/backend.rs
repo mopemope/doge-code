@@ -34,9 +34,9 @@ use dgc_protocol::methods::{
     AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_HANDOFF, AGENT_INTERRUPT, AGENT_RESUME,
     AGENT_SEND, AgentEventsParams, AgentListParams, HANDOFF_CHANGED, MAX_EVENTS_LIMIT,
     NOTIFY_EVENT, NOTIFY_LAGGED, PERMISSION_RESPOND, PROJECT_LIST, SubscribeParams,
-    WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WORKSPACE_LIST, WorkspaceListParams,
+    WORKSPACE_ARCHIVE, WORKSPACE_CREATE, WorkspaceListParams,
 };
-use dgc_protocol::model::{Project, Workspace};
+use dgc_protocol::model::Project;
 use dgc_protocol::rpc::{INVALID_STATE, NOT_FOUND, Notification};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -572,10 +572,10 @@ impl Backend {
         let mut projects: Value = self
             .bounded(limit, client.call(PROJECT_LIST, &json!({})))
             .await?;
-        let mut workspaces: Value = self
+        let workspaces = self
             .bounded(
                 limit,
-                client.call(WORKSPACE_LIST, &WorkspaceListParams::default()),
+                dgc_client::list_workspaces(client, WorkspaceListParams::default()),
             )
             .await?;
         let agents = self
@@ -585,7 +585,6 @@ impl Backend {
             .bounded(limit, dgc_client::list_permissions(client, None))
             .await?;
         let projects: Vec<Project> = serde_json::from_value(projects["projects"].take())?;
-        let workspaces: Vec<Workspace> = serde_json::from_value(workspaces["workspaces"].take())?;
         Ok(AppEvent::Snapshot {
             projects,
             workspaces,

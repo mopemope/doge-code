@@ -343,7 +343,8 @@ fn permission_keys(
             }
             choices
         }
-        _ => vec![Allow, Session],
+        _ if permission.session_scope => vec![Allow, Session],
+        _ => vec![Allow],
     };
     keys.push(Deny);
     if can_explain {

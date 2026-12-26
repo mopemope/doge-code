@@ -871,6 +871,11 @@ pub enum PermissionNotice {
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    /// Stable snapshot: live events cannot move the row under the cursor.
+    Attention {
+        rows: Vec<(AgentId, String)>,
+        selected: usize,
+    },
     Review(Box<super::review::Pane>),
     Runs(Box<super::runs::Browser>),
     Permission {

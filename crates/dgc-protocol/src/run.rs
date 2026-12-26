@@ -27,6 +27,9 @@ pub struct Task {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attempt {
+    /// Only set when dispatch failed before the provider launch claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<FailureStage>,
     pub id: AttemptId,
     pub agent_id: AgentId,
     pub turn_id: TurnId,
@@ -70,9 +73,15 @@ pub struct RunAction {
     pub attempt: AttemptId,
 }
 
-/// One run per page. Do not send the stored prompts or other launch inputs.
+/// One run by default, plus more rows for a batch request. Do not send the stored prompts or other launch inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunPage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<RunView>,
+    #[serde(default)]
+    pub slots_used: usize,
+    #[serde(default)]
+    pub slot_limit: usize,
     pub run: Option<RunView>,
     pub older: Option<RunId>,
     pub newer: Option<RunId>,
@@ -80,6 +89,10 @@ pub struct RunPage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunView {
+    #[serde(default)]
+    pub slots_used: usize,
+    #[serde(default)]
+    pub slot_limit: usize,
     pub id: RunId,
     #[serde(flatten)]
     pub origin: RunOrigin,
@@ -88,6 +101,8 @@ pub struct RunView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskView {
+    #[serde(default)]
+    pub slot: Option<Slot>,
     pub id: TaskId,
     pub title: String,
     pub workspace_id: WorkspaceId,
@@ -127,6 +142,40 @@ impl AttemptStatus {
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
             Self::NeedsReview => "outcome unknown (review)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureStage {
+    WorktreeCreation,
+    Checkout,
+}
+
+impl FailureStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorktreeCreation => "worktree creation failed before launch",
+            Self::Checkout => "checkout validation failed before launch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Slot {
+    Active,
+    Resumed,
+    StopUnconfirmed,
+}
+
+impl Slot {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Resumed => "resumed session",
+            Self::StopUnconfirmed => "stop unconfirmed",
         }
     }
 }

@@ -23,8 +23,17 @@ pub enum Command {
         #[arg(long = "task", required = true)]
         tasks: Vec<String>,
     },
+    /// Wait for the attempts current at the first observation.
+    Wait {
+        id: RunId,
+        #[arg(long, value_parser=super::monitor::duration)]
+        timeout: Option<std::time::Duration>,
+    },
     /// List runs, newest first.
-    Ls,
+    Ls {
+        #[arg(long)]
+        project: Option<ProjectId>,
+    },
     /// Show task and attempt history.
     Show { id: RunId },
     /// Stop only the current attempt of one task.
@@ -36,6 +45,9 @@ pub enum Command {
 pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let (method, params) = match command {
+        Command::Wait { id, timeout } => {
+            return super::monitor::wait_run(client, id, timeout, json).await;
+        }
         Command::Start {
             project,
             base,
@@ -58,7 +70,11 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         Command::Retry { id, attempt } => {
             (RUN_RETRY, serde_json::to_value(RunAction { id, attempt })?)
         }
-        Command::Show { .. } | Command::Ls => {
+        Command::Show { .. } | Command::Ls { .. } => {
+            let filter = match &command {
+                Command::Ls { project } => project.clone(),
+                _ => None,
+            };
             let mut id = match command {
                 Command::Show { id } => Some(id),
                 _ => None,
@@ -66,16 +82,32 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
             let single = id.is_some();
             let mut runs = Vec::new();
             loop {
-                let page: RunPage = client.call(RUN_LIST, &json!({"id":id})).await?;
-                if let Some(run) = page.run {
+                let page: RunPage = client
+                    .call(RUN_LIST, &json!({"id":id,"batch":!single}))
+                    .await?;
+                if !single
+                    && page
+                        .older
+                        .as_ref()
+                        .zip(id.as_ref())
+                        .is_some_and(|(next, prev)| next >= prev)
+                {
+                    return Err("run cursor did not advance".into());
+                }
+                for run in page.run.into_iter().chain(page.more) {
+                    if filter.as_ref().is_some_and(|p| p != &run.origin.project_id) {
+                        continue;
+                    }
                     if json {
                         runs.push(run);
                     } else {
                         write_line!(
-                            "{}  {} @ {}",
+                            "{}  {} @ {}  slots {}/{}",
                             run.id,
                             escape_line(&run.origin.base),
-                            escape_line(&run.origin.base_commit)
+                            escape_line(&run.origin.base_commit),
+                            run.slots_used,
+                            run.slot_limit
                         )?;
                         for task in run.tasks {
                             write_line!(
@@ -84,8 +116,14 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
                                 task.workspace_id,
                                 escape_line(&task.title)
                             )?;
+                            if let Some(slot) = task.slot {
+                                write_line!("    slot: {}", slot.label())?;
+                            }
                             for view in task.attempts {
                                 let a = view.attempt;
+                                if let Some(stage) = a.failure_stage {
+                                    write_line!("    {}", stage.label())?;
+                                }
                                 write_line!(
                                     "    {}  {}  {}  {}{}",
                                     a.id,

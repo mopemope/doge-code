@@ -473,7 +473,7 @@ fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     }
     let hints = match state.focus {
         Focus::Tree => {
-            "\u{2191}\u{2193} move  Enter open  i type  n agent  B runs  D diff  w workspace  p permission  \
+            "\u{2191}\u{2193} move  Enter open  i type  ! attention  n agent  B runs  D diff  w workspace  p permission  \
              H handoff  x stop  r resume  A archive  R refresh  Tab mode  q quit"
         }
         Focus::Input => "Enter send  Tab mode  PgUp/PgDn scroll  Esc back",
@@ -558,6 +558,32 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
             ),
             cursor: None,
         },
+        Dialog::Attention { rows, selected } => {
+            let mut lines = vec![Line::from("↑↓ select   Enter go to agent   Esc close")];
+            if !state.permissions_ready {
+                lines.push(Line::from("Pending requests unknown"));
+            }
+            if rows.is_empty() {
+                lines.push(Line::from(
+                    "No pending requests or failed agents in this view",
+                ));
+            }
+            let visible = max_inner_height.saturating_sub(lines.len());
+            let start = (*selected + 1).saturating_sub(visible);
+            for (i, (_, row)) in rows.iter().enumerate().skip(start).take(visible) {
+                lines.push(if i == *selected {
+                    Line::styled(format!("> {row}"), Style::default().fg(ACCENT))
+                } else {
+                    Line::from(format!("  {row}"))
+                });
+            }
+            DialogBody {
+                title: "Attention",
+                border: ACCENT,
+                lines,
+                cursor: None,
+            }
+        }
         Dialog::Review(pane) => review_body(pane, inner_width, max_inner_height),
         Dialog::Runs(browser) => runs_body(browser, inner_width, max_inner_height),
         Dialog::Handoff(form) => handoff_body(state, form, (area.width, area.height)),
@@ -1060,7 +1086,9 @@ fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> Dia
                         bold(),
                     ));
                     lines.push(Line::from(format!(
-                        "Base {}",
+                        "Slots {}/{}   Base {}",
+                        run.slots_used,
+                        run.slot_limit,
                         escape_line(&run.origin.base_commit)
                     )));
                     let rows: Vec<_> = run
@@ -1096,7 +1124,13 @@ fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> Dia
                         ));
                     }
                     if let Some((_, _, task, view)) = rows.get(browser.selected) {
-                        lines.push(Line::from(format!("Task     {}", task.id)));
+                        let detail = view
+                            .attempt
+                            .failure_stage
+                            .map(|s| s.label())
+                            .or_else(|| task.slot.map(|s| s.label()))
+                            .unwrap_or("no slot held");
+                        lines.push(Line::from(format!("Task     {}  {detail}", task.id)));
                         lines.push(Line::from(format!("Attempt  {}", view.attempt.id)));
                         lines.push(Line::from(format!("Workspace {}", task.workspace_id)));
                     }
@@ -1318,14 +1352,16 @@ mod tests {
     }
 
     fn permission(agent_id: &AgentId, summary: &str) -> PendingPermission {
-        PendingPermission::new(
+        let mut permission = PendingPermission::new(
             PermissionId::generate(),
             agent_id.clone(),
             PermissionKind::Command,
             summary.to_owned(),
             serde_json::Value::Null,
             String::new(),
-        )
+        );
+        permission.session_scope = true;
+        permission
     }
 
     fn text_event(agent_id: &AgentId, seq: u64, text: &str) -> AgentEvent {

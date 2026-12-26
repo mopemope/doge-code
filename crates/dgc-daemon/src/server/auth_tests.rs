@@ -39,6 +39,7 @@ fn fixture(root: &Path) -> (DaemonDispatcher, Arc<Store>) {
         Arc::new(ScriptManager::new(&paths.state_dir, workspaces.clone()).expect("scripts"));
     (
         DaemonDispatcher {
+            launches: Default::default(),
             runs: crate::agent::runs::Runs::start(
                 agents.clone(),
                 workspaces.clone(),
@@ -82,6 +83,8 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
     let scoped = [AGENT_CREATE, AGENT_SEND, AGENT_INTERRUPT, AGENT_ARCHIVE];
     let denied = [
         DAEMON_SHUTDOWN,
+        DAEMON_DRAIN,
+        WORKSPACE_ARCHIVE_PREVIEW,
         PROJECT_ADD,
         PROJECT_REMOVE,
         WORKSPACE_CREATE,

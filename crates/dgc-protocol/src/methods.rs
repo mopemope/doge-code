@@ -42,6 +42,8 @@ macro_rules! rpc_methods {
 rpc_methods! {
     Hello => HELLO = "hello",
     DaemonStatus => DAEMON_STATUS = "daemon.status",
+    DaemonDrain => DAEMON_DRAIN = "daemon.drain",
+    WorkspaceArchivePreview => WORKSPACE_ARCHIVE_PREVIEW = "workspace.archivePreview",
     DaemonShutdown => DAEMON_SHUTDOWN = "daemon.shutdown",
     ProjectAdd => PROJECT_ADD = "project.add",
     ProjectList => PROJECT_LIST = "project.list",
@@ -127,9 +129,26 @@ pub struct ProjectRemoveParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WorkspaceListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<WorkspaceId>,
     /// Only workspaces of this project; all projects when absent.
     #[serde(default)]
     pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceListResult {
+    pub workspaces: Vec<Workspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivePreviewParams {
+    pub id: WorkspaceId,
+    pub into: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +237,11 @@ pub struct ScheduleListResult {
 /// Listing omits prompt bodies and history, which can be fetched with `schedule.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleListEntry {
+    /// Most recent consecutive skipped, missed or failed firings.
+    #[serde(default)]
+    pub consecutive_issues: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_issue_at: Option<i64>,
     pub id: ScheduleId,
     pub name: Option<String>,
     pub target: ScheduleTarget,

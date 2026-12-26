@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use dgc_protocol::methods::{
-    AgentPurgeParams, DAEMON_SHUTDOWN, DaemonStatus, HELLO, HelloParams, ProviderStatus, RpcMethod,
+    AgentPurgeParams, DAEMON_DRAIN, DAEMON_SHUTDOWN, DaemonStatus, HELLO, HelloParams,
+    ProviderStatus, RpcMethod,
 };
 use dgc_protocol::model::ProviderKind;
 use dgc_protocol::rpc::{
@@ -235,6 +236,7 @@ fn encode<T: Serialize>(message: &T) -> Option<String> {
 
 /// Routes method calls to their handlers.
 pub struct DaemonDispatcher {
+    launches: tokio::sync::RwLock<()>,
     config: DaemonConfig,
     started_at: String,
     shutdown: watch::Sender<bool>,
@@ -282,6 +284,29 @@ impl DaemonDispatcher {
                 format!("unknown method: {}", clip_error_detail(method)),
             )
         })?;
+        // Drain takes the exclusive side across its last check and the
+        // shutdown acknowledgment. Recheck shutdown before admitting a launch.
+        let _launch = if matches!(
+            registered,
+            RpcMethod::AgentCreate
+                | RpcMethod::AgentResume
+                | RpcMethod::AgentSend
+                | RpcMethod::AgentHandoff
+                | RpcMethod::ReviewSend
+                | RpcMethod::ReviewVerify
+                | RpcMethod::RunStart
+                | RpcMethod::RunRetry
+                | RpcMethod::ScheduleRun
+                | RpcMethod::ScriptStart
+        ) {
+            let guard = self.launches.read().await;
+            if *self.shutdown.borrow() {
+                return Err(RpcError::new(INVALID_STATE, "daemon shutting down"));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let workspaces = self.workspaces.as_ref();
         let agents = &self.agents;
         let schedules = &self.schedules;
@@ -289,6 +314,14 @@ impl DaemonDispatcher {
         match registered {
             RpcMethod::DaemonStatus => self.daemon_status(),
             RpcMethod::DaemonShutdown => Ok(json!({})),
+            RpcMethod::DaemonDrain => self.drain_status(),
+            RpcMethod::WorkspaceArchivePreview => {
+                let p: dgc_protocol::methods::ArchivePreviewParams = handlers::parse(params)?;
+                workspaces
+                    .preview_archive(&p.id, p.into.as_deref())
+                    .await
+                    .map_err(Into::into)
+            }
             RpcMethod::ProjectAdd => handlers::project_add(workspaces, params).await,
             RpcMethod::ProjectList => handlers::project_list(workspaces).await,
             RpcMethod::ProjectRemove => handlers::project_remove(workspaces, params).await,
@@ -337,6 +370,27 @@ impl DaemonDispatcher {
             RpcMethod::Unsubscribe => handlers::unsubscribe(conn, params),
             RpcMethod::Hello => Err(RpcError::new(INVALID_STATE, "hello was already completed")),
         }
+    }
+
+    fn drain_status(&self) -> Result<Value, RpcError> {
+        use dgc_protocol::model::AgentState;
+        let busy = self
+            .agents
+            .list()?
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.state,
+                    AgentState::Starting | AgentState::Running | AgentState::WaitingPermission
+                )
+            })
+            .count();
+        let pending = self.agents.pending_permissions(None).len();
+        let queued = self.runs.unfinished_count()?;
+        let scripts = self.scripts.running_count();
+        Ok(
+            json!({"ready":busy+pending+queued+scripts==0,"busy":busy,"pending":pending,"unfinished_attempts":queued,"scripts":scripts}),
+        )
     }
 
     fn daemon_status(&self) -> Result<Value, RpcError> {
@@ -477,6 +531,7 @@ pub(crate) async fn run_daemon_with_cleanup(
         shutdown.subscribe(),
     );
     let dispatcher = Arc::new(DaemonDispatcher {
+        launches: Default::default(),
         runs,
         config,
         started_at,
@@ -911,13 +966,39 @@ async fn session(
                 continue;
             }
         };
+        // A failed probe is read-only. Keep new submissions, the scheduler
+        // and the Run dispatcher out until the success reply is flushed.
+        let drain = request.method == DAEMON_DRAIN && ctx.context.permits(RpcMethod::DaemonDrain);
+        let guards = if drain {
+            let acquired = dispatcher
+                .launches
+                .try_write()
+                .ok()
+                .zip(dispatcher.schedules.try_exclude_runs())
+                .zip(dispatcher.runs.try_exclude_dispatch());
+            if acquired.is_none() {
+                let busy = Response::ok(request.id, json!({"ready":false,"transition":true}));
+                if !ctx.send_response(&busy, false).await {
+                    return;
+                }
+                continue;
+            }
+            acquired
+        } else {
+            None
+        };
         let response = match dispatcher.call(ctx, &request.method, request.params).await {
             // `null` cannot round-trip through `Response.result`.
             Ok(Value::Null) => Response::ok(request.id, json!({})),
             Ok(value) => Response::ok(request.id, value),
             Err(error) => Response::err(request.id, error),
         };
-        let stop_after = request.method == DAEMON_SHUTDOWN && response.error.is_none();
+        let stop_after = response.error.is_none()
+            && (request.method == DAEMON_SHUTDOWN
+                || (drain && response.result.as_ref().is_some_and(|v| v["ready"] == true)));
+        if !stop_after {
+            drop(guards);
+        }
         if !ctx.send_response(&response, stop_after).await {
             return;
         }

@@ -374,8 +374,7 @@ struct Actor {
     /// An exit seen while draining events after an interrupt; handled by
     /// the main loop before anything else.
     deferred_exit: Option<(bool, String)>,
-    /// Message of a provider call that timed out; the main loop fails the
-    /// agent once the current command has been answered.
+    /// A fatal provider error to apply after answering the current command.
     wedged: Option<String>,
     /// Disabled for an unsuccessful or interrupted scheduled turn.
     archive_when_done: bool,
@@ -441,9 +440,9 @@ impl Actor {
         }
     }
 
-    /// Remember a timed-out call so the main loop fails the agent.
+    /// Fail the actor on a timeout or loss of turn identity.
     fn note<T>(&mut self, result: Result<T, ProviderError>) -> Result<T, ProviderError> {
-        if let Err(err @ ProviderError::TimedOut(_)) = &result {
+        if let Err(err @ (ProviderError::TimedOut(_) | ProviderError::AmbiguousTurn)) = &result {
             self.wedged = Some(err.to_string());
         }
         result
@@ -698,6 +697,9 @@ impl Actor {
     async fn interrupt_session(&mut self) -> Result<(), AgentError> {
         let interrupted = bounded(self.timeouts.call, "interrupt", self.session.interrupt()).await;
         if let Err(err) = self.note(interrupted) {
+            if matches!(err, ProviderError::AmbiguousTurn) {
+                return Err(provider(err));
+            }
             self.shared.cancel_pending(&self.agent.id);
             self.shared.emit_or_warn(
                 &self.agent.id,
@@ -711,6 +713,11 @@ impl Actor {
         let mut interrupted_usage = None;
         for event in self.session.drain_interrupt_events() {
             match event {
+                ProviderEvent::AmbiguousTurn => {
+                    return self
+                        .note(Err(ProviderError::AmbiguousTurn))
+                        .map_err(provider);
+                }
                 ProviderEvent::TurnCompleted { usage, .. } => interrupted_usage = usage,
                 ProviderEvent::PermissionRequested { .. }
                 | ProviderEvent::PermissionCancelled { .. } => {
@@ -854,6 +861,9 @@ impl Actor {
                 }
                 Flow::Continue
             }
+            ProviderEvent::AmbiguousTurn => {
+                self.fail(ProviderError::AmbiguousTurn.to_string()).await
+            }
             ProviderEvent::TurnCompleted {
                 turn_id,
                 usage,
@@ -899,6 +909,7 @@ impl Actor {
             raw,
             now_rfc3339(),
         );
+        permission.session_scope = details.session_scope;
         permission.questions = details.questions;
         permission.body = details.body;
         permission.body_truncated = details.body_truncated;
@@ -924,6 +935,11 @@ impl Actor {
             return Flow::Continue;
         }
         self.end(outcome, usage);
+        if self.agent.provider == ProviderKind::Claude && outcome == TurnOutcome::Unknown {
+            return self
+                .fail("turn outcome unknown; review required before resuming".into())
+                .await;
+        }
         if !matches!(
             self.agent.state,
             AgentState::Running | AgentState::WaitingPermission
@@ -995,6 +1011,9 @@ fn validate_permission_response(
         )
     {
         return Err("questions and plans cannot be approved for the session");
+    }
+    if response.decision == Decision::AllowForSession && !permission.session_scope {
+        return Err("session approval unavailable for this request; use a one-time decision");
     }
     let Some(questions) = questions else {
         return Ok(());

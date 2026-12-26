@@ -57,7 +57,7 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 9.
+or a purge in progress can take longer. This release uses socket protocol 10. Protocol 10 distinguishes requests that support session approval.
 Every command that connects to the daemon requires the restart when upgrading
 from an earlier protocol. The next command starts the new daemon.
 
@@ -105,6 +105,13 @@ with status 1 without recording trust.
   it in the background in a new session and returns once it answers.
 - `start` starts it in the background unless it is already running; `stop` asks
   it to shut down and waits until it has released its socket and lock.
+- `dgc daemon stop --drain 10m` waits for running or starting agents,
+  pending permissions, unfinished Run tasks and running scripts. It prints
+  changing counts to stderr. Other clients can keep working while it waits.
+  On a busy timeout it leaves the daemon running and exits 124. Once idle,
+  the usual shutdown and socket/lock wait apply. A protocol mismatch stops
+  the drain request without terminating an older daemon. If the reply
+  itself times out, shutdown status is unknown.
 - `status` (starting the daemon if needed) shows its pid, protocol version,
   start time, containment mode, the `PATH` it runs with, and each provider's
   path and version (`tested` / `untested`, or `not found`).
@@ -156,6 +163,14 @@ workspaces.
   `--base`, default `HEAD`) under `<worktrees>/<repo>-<id>/<slug>`.
 - `ls` lists active workspaces.
 
+Use `dgc workspace archive ID --dry-run [--into refs/heads/main]` first.
+This read-only check leaves scripts and agents running. It shows the path,
+recorded base, removal decision and whether Git would be asked to delete
+the branch safely. With `--into`, the comparison separately checks the work
+against the specified ref. A clean and merged comparison does not authorize
+deletion. Check `allowed` in JSON for the recorded-base decision. The real
+archive checks again. Preview cannot be combined with `--force`.
+
 Archiving a workspace stops its scripts before checking worktree safety. If
 that check refuses the archive, the scripts stay stopped and the agents
 remain unchanged. If the check passes, dgc archives the agents. For a worktree
@@ -183,6 +198,10 @@ handoffs in other workspaces proceed independently. Scheduled launches and
 script starts in every workspace wait for a running archive to finish. A
 handoff preview (`--dry-run`) can proceed while its source is available.
 
+Large workspace and Run listings are collected across byte-limited responses.
+`workspace path`, `show` and script trust look up the requested workspace
+directly. `logs --since` seeks within each retained generation.
+
 ## Parallel runs
 
 Use `dgc runs` for independent tasks in a registered Git project. Each task
@@ -195,6 +214,7 @@ the original checkout are excluded.
 dgc runs start --project "$PROJECT" --base refs/heads/main --provider claude \
   --request-id review-42 --task 'Check the CLI help' --task 'Review the parser'
 dgc runs ls
+dgc runs ls --project "$PROJECT"
 dgc runs show "$RUN"
 dgc runs show "$RUN" --json
 dgc runs stop "$RUN" "$ATTEMPT"
@@ -245,6 +265,16 @@ dgc runs retry "$RUN" "$FAILED_ATTEMPT"
   the session if you no longer need it. Review feedback stops after one turn.
   Neither changes the original attempt result. After a crash, the daemon
   needs shutdown evidence for that specific resume before reusing the slot.
+- `runs ls`, `runs show` and the TUI show global slots used/limit and the
+  slot holder separately from the original result. A resumed session can
+  hold a slot after the original attempt ended. `runs stop` rejects ended
+  attempts. A slot with unconfirmed shutdown remains occupied.
+- If worktree creation failed before launch, remove the cause (for example
+  a conflicting branch) and use `runs retry` with the failed attempt ID.
+  Setup uses the pinned commit again only when all prior attempts failed at
+  creation and there is no workspace record. Partial checkouts, dirty trees
+  and unknown outcomes still require inspection.
+  [Terminal recording](docs/orchestrator/run-slots-screen.txt).
 
 In the TUI select a project and press `B` to browse runs, then `n` to start
 two tasks. Enter the base and both prompts, moving with Tab. Choose the
@@ -259,7 +289,7 @@ See the [recorded run and restart](docs/orchestrator/parallel-runs-screen.txt).
 Press `D` on an attempt in `B`, or on an agent or workspace in the tree.
 Use Up/Down, Page Up/Down, Home/End and Left/Right to read the patch.
 `R` reloads, Esc returns. [Recorded example](docs/orchestrator/run-review-screen.txt).
-Restart an older daemon after upgrading to pick up the new protocol 9 methods.
+Restart an older daemon after upgrading to pick up the new methods.
 
 - `dgc workspace path WS` prints the active checkout path. `dgc show AGENT`
   includes the path and branch when available.
@@ -270,7 +300,10 @@ Restart an older daemon after upgrading to pick up the new protocol 9 methods.
   Retries share a checkout. Earlier turns retain their recorded results but
   the patch is live. Use the agent ID to see the original attempt's outcome,
   unverified model text and per-turn token counts. Missing counts are
-  unknown (`null` in JSON). Older events outside the recent event window
+  unknown (`null` in JSON). For Codex, `usage.turn` holds the change in
+  cumulative thread counters across the turn, including multiple model calls.
+  Older logs, the first turn after resume, missing baselines and decreases
+  can leave counts unknown. Older events outside the recent event window
   can be unavailable. The model preview is limited to 4 KiB.
 - Use `dgc --json diff AGENT` to obtain `diff.snapshot` or copy the Snapshot
   from the full text view. Each section is limited to 24 KiB. Stats,
@@ -305,7 +338,61 @@ contents before resuming and again before sending. If they changed, undo
 old drafts, reload and review again. If the connection breaks, inspect
 `dgc logs AGENT` before resending. Review does not merge, push or post a PR.
 
+## Monitoring and waiting
+
+```sh
+dgc status
+dgc attention --json
+dgc wait "$A" "$B" --any --timeout 30s
+dgc runs wait "$RUN" --timeout 30m --json
+```
+
+- `status` summarizes starting/running, idle and failed agents, pending
+  requests, queued Run tasks, global slots and schedules with recent issues.
+  Counts come from several read-only calls and can change while reading.
+- `status --storage` reports logical bytes of local agent records and events,
+  Run ledgers, workspace records, schedules, scripts and daemon.log. It skips
+  symlinks and excludes checkout contents. Counts can change during a scan.
+  Agent purge leaves Run records and their original inputs in place.
+- `attention` lists approvals, questions, plans, failures, unknown outcomes,
+  queued tasks, occupied resume slots, unconfirmed stops and recent schedule
+  issues without prompt or permission bodies. A failed or unknown follow-up
+  on a Run agent appears separately from the original attempt and its slot.
+  Timed rows are newest first.
+  In the tree, press `!` to browse pending requests and failed agents,
+  Up/Down to select and Enter to reveal the agent. The list is a snapshot.
+  Reopen it to refresh. Use `B` for Run details.
+  [Terminal recording](docs/orchestrator/attention-screen.txt).
+- `wait` checks the latest result when each agent settles. It waits for all
+  by default (`--all`) or stops on a result with `--any`. Queued messages
+  may move the agent to another turn. Queue discards after an interrupt do
+  not hide its result. If the agent subsequently fails before another turn
+  starts, `wait` reports that interruption as needing review.
+  `runs wait` pins the current attempt
+  of each task at the first read, even if a retry starts later.
+  The JSON report includes `reason` and per-target `status` and IDs.
+- Exit codes are 0 for explicit success, 3 for failure, 4 for a pending
+  permission, 5 for an unknown result, 6 for interruption, 124 for timeout.
+  Unknown results and permission requests return immediately, even with
+  `--all`. Use `--timeout` with s/m/h/d. A lost connection is an error.
+  Waiting never answers a request, cancels work or retries. Old records
+  without a turn result cannot establish success.
+
 ## Agents
+
+- `run` and `send` accept `--file PATH` or `--file -` (standard input)
+  in place of positional text. The file must contain nonempty UTF-8.
+  Newlines are preserved. The encoded request must fit the 1 MiB frame.
+- `dgc send ID --file task.md --follow` prints the send receipt and follows
+  new events until the agent settles, with the same idle exit rule as
+  `run --follow`. This is an agent stream. Queued, interrupted and steered
+  messages may share it. Use `wait` to check the latest outcome.
+- `dgc ls --workspace WS --state waiting_permission` filters the agent list.
+  Either option can be used alone. `--state archived` includes archived agents.
+- After restarting, `dgc resume --all --dry-run` lists stopped and failed
+  agents to inspect. It never starts agents. Run constraints, provider
+  availability and queued input still need review before `resume ID`.
+  Bulk resume without a preview is unavailable.
 
 - `dgc run --workspace ID [--provider claude|codex] [--profile NAME] [--model M] [--mode MODE]
   [--title T] [--mcp] [--follow] PROMPT` starts an agent and prints its id (`--json`:
@@ -335,7 +422,7 @@ old drafts, reload and review again. If the connection breaks, inspect
   `full-access`) let the provider act without asking: `run` always prints a
   `warning: ... auto-approve ...` line on stderr for them (also with `--json`),
   and `ls` marks such agents `auto-approve`.
-- `dgc ls [--all]` (archived agents only with `--all`), `dgc show ID`,
+- `dgc ls [--all]` (archived agents with `--all` or `--state archived`), `dgc show ID`,
   `dgc interrupt ID`, `dgc archive ID`, `dgc resume ID` (restarts a stopped or
   failed agent, reusing its provider session when available). For agents outside runs,
   resume sends the queued original prompt if the provider failed to start. A resumed
@@ -380,17 +467,17 @@ old drafts, reload and review again. If the connection breaks, inspect
   turn. dgc suppresses delayed completions identified as belonging to an
   interrupted Claude or Codex turn. dgc sends each Claude input with a UUID
   and keeps tracking an interrupted input whose UUID appears in
-  `still_queued`. An empty list can mean Claude cancelled the input while
-  queued or already took it and will still send its init and aborted result.
-  If the wait ends without that result, an explicit empty list lets dgc
-  treat the first `system/init` after sending a replacement as its start.
-  This is a heuristic. A slow `UserPromptSubmit` hook could delay the old init
-  until after the wait. dgc could then mistake it for the replacement's init
-  and attribute the old result to the replacement.
-  The observed old init and result arrived within the wait. The boundary can
-  also be ambiguous when the response omits `still_queued` and the old
-  unstarted input never produces a result. See the open receipt cases in
-  [PROGRESS.md](docs/orchestrator/PROGRESS.md#決定事項).
+  `still_queued`. When an input has neither started nor returned a result
+  by the end of the wait and Claude did not explicitly identify it as queued,
+  dgc stops the session for review. It does not send the replacement. Inspect
+  `dgc logs AGENT` before resuming. A manual resume can send queued input.
+
+Claude results with mismatched or merged input IDs, deferred tools or a
+zero-turn success report an unknown outcome. dgc stops that session and
+leaves queued messages for review. This also applies if a mismatched result
+arrives after the interrupt wait ends. If a replacement has already started,
+its outcome is unknown. A run shows an unknown attempt as needing review.
+Automatic archival on schedule completion requires a successful turn.
 
 ### Sub-agents (MCP)
 
@@ -470,8 +557,7 @@ MCP calls follow the provider's normal approval flow. dgc relays supported
 approval requests from parents and children through the usual CLI and TUI
 permission controls. Codex MCP tool approvals show the server, tool and
 argument summary. Use `dgc permit ls`, then `dgc permit allow ID` or
-`dgc permit deny ID`. An approval covers one call, including when the
-session option is chosen. dgc declines MCP input forms and URL requests,
+`dgc permit deny ID`. An approval covers one call. Session approval is unavailable for MCP tool requests. dgc declines MCP input forms and URL requests,
 cancels tool approval requests outside an active turn, and records an error
 in the agent's events for those requests. The local socket's peer UID
 is the security boundary. On Linux and macOS, the daemon also applies the
@@ -538,12 +624,18 @@ If Claude sent no plan text, the request still accepts approval or denial.
   multi-select question. `--other` can accompany choices on a multi-select
   question or serve as the sole answer to either kind of question.
 - `dgc permit allow ID [--session]` approves an ordinary request or plan.
-  Session approval applies to ordinary requests where the provider supports
-  it. Questions require `dgc permit answer`. An unrecognized question format
+  `permit show` indicates when session approval is available
+  (`session_scope: true` in JSON). Only explicit Codex session choices and
+  Codex sandbox permission grants support it. An unsupported `--session`
+  fails and leaves the request pending. Questions require `dgc permit answer`. An unrecognized question format
   can only be denied.
 - `dgc permit deny ID [--message TEXT]` refuses a request. Only Claude requests
   accept an optional reason, which Claude receives as the tool error text.
   A blank reason uses the standard denial message.
+
+Codex managed network requests show the protocol, destination and the supplied
+reason. A matching Codex resolution withdraws an outstanding request even if
+the turn continues. [Terminal example](docs/orchestrator/network-approval-screen.txt).
 
 Requests stay pending until answered, cancelled by the provider, interrupted,
 or the daemon stops. A summary longer than 4 KiB is cut and ends with
@@ -937,7 +1029,7 @@ a wrapped continuation.
 |---|---|---|
 | Claude question | `Enter` submits after every question has an answer. | `1`–`9` selects a single answer or moves the cursor in a multiple-choice question. `Space` toggles that choice. `Tab` / `Shift-Tab` moves between questions. `o` opens Other. |
 | Claude plan | `a` approves this plan. | The escaped plan path, when present, appears before the body. A missing body shows `Claude sent no plan text`. A body capped at 64 KiB ends with a truncation notice. |
-| Other request | `a` allows once. `s` allows for the session where supported. | The daemon marks summaries it capped at 4 KiB. |
+| Other request | `a` allows once. Only requests supporting session approval show and accept `s`. | The daemon marks summaries it capped at 4 KiB. |
 
 Use `↑` `↓` or `PgUp` / `PgDn` to scroll. Approval and question submission
 require every row of the request to have been visible contiguously from the
@@ -1106,7 +1198,7 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc to socket protocol 9. Every command
+- Restart the daemon after upgrading dgc to socket protocol 10. Every command
   that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment

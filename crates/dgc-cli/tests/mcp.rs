@@ -1468,6 +1468,7 @@ fn socket_auth_managed_mcp_can_create_and_wait_for_its_child() {
                 assistant_text("pong"),
                 json!({"send":{"type":"result","subtype":"success","is_error":false,"session_id":"managed-child"}}),
                 json!({"expect":{"type":"user"}}),
+                json!({"send":{"type":"system","subtype":"init","session_id":"managed-child"}}),
                 json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
                 json!({"capture":"interrupt","path":"/request_id"}),
                 json!({"send":{"type":"control_response","response":{"subtype":"success","request_id":"${interrupt}","response":{}}}}),

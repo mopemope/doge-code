@@ -1974,18 +1974,14 @@ async fn claude_interrupt_content_order_when_first_turn_never_started() {
         "interrupt_before_init",
         &[(r#"["__STILL_QUEUED__"]"#, "[]")],
     );
-    assert_eq!(
-        interrupt_before_init_events(&dir, &path, &[]).await,
-        [
-            session_started("session"),
-            text("next text"),
-            ProviderEvent::TurnCompleted {
-                turn_id: None,
-                usage: None,
-                outcome: dgc_protocol::event::TurnOutcome::Succeeded
-            },
-        ]
-    );
+    let adapter = fake_adapter_at(&path);
+    let mut session = start(&adapter, spec(&dir, None, None)).await;
+    session.send_user("first").await.expect("send first");
+    let outcome = timeout(Duration::from_secs(5), session.interrupt())
+        .await
+        .expect("bounded interrupt");
+    assert!(matches!(outcome, Err(ProviderError::AmbiguousTurn)));
+    shutdown_quietly(session).await;
 }
 
 #[tokio::test]
@@ -2081,19 +2077,14 @@ async fn claude_interrupt_receipt_without_queue_does_not_skip_unstarted_prompt()
         "interrupt_queued_prompt_after_grace",
         &[(r#"{"still_queued":"${queued}"}"#, "{}")],
     );
-    assert_eq!(
-        interrupt_before_init_events(&dir, &path, &[]).await,
-        [
-            session_started("session"),
-            session_started("session"),
-            text("next text"),
-            ProviderEvent::TurnCompleted {
-                turn_id: None,
-                usage: None,
-                outcome: dgc_protocol::event::TurnOutcome::Succeeded
-            },
-        ]
-    );
+    let adapter = fake_adapter_at(&path);
+    let mut session = start(&adapter, spec(&dir, None, None)).await;
+    session.send_user("first").await.expect("send first");
+    let outcome = timeout(Duration::from_secs(5), session.interrupt())
+        .await
+        .expect("bounded interrupt");
+    assert!(matches!(outcome, Err(ProviderError::AmbiguousTurn)));
+    shutdown_quietly(session).await;
 }
 
 #[tokio::test]

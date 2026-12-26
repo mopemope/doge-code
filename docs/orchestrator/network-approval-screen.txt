@@ -1,0 +1,36 @@
+┌ dgc ─────────────────────────────────┐┌ agt_…d72b70 codex waiting_permission Read docs ──────────────────────────────────────────────┐
+│▾ demo                                ││[1] state: starting                                                                           │
+│  ▾ ws local                          ││[2] user (queue): Read docs                                                                   │
+│    ! codex Read docs                 ││[3] turn started                                                                              │
+│                                      ││[4] state: running                                                                            │
+│                                      ││[5] permission requested perm_01a2b12de4117326b38955c00746b83a (command): network: https      │
+│                                      ││docs.example.org (reason: Read docs)                                                          │
+│                                      ││[6] state: waiting_permission                                                                 │
+│                                      ││[7] permission requested perm_01a2b12de4117326b38955c17097b941 (command): gate                │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││           ┌ Permission ──────────────────────────────────────────────────────────┐           │
+│                                      ││           │agent: agt_…d72b70  codex  Read docs                                  │           │
+│                                      ││           │                                                                      │           │
+│                                      ││           │kind: command                                                         │           │
+│                                      ││           │ network: https docs.example.org (reason: Read docs)                  │           │
+│                                      ││           │keys enabled shortly                                                  │           │
+│                                      ││           │[a]llow  [d]eny  [Esc] close                                          │           │
+│                                      ││           └──────────────────────────────────────────────────────────────────────┘           │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      │└──────────────────────────────────────────────────────────────────────────────────────────────┘
+│                                      │┌ send: queue│steer│interrupt ─────────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                       │
+└──────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 2  questions 0  plans 0
