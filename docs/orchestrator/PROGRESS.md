@@ -23,14 +23,16 @@
 
 ## 現在の作業
 
+- 2026-12-26 PR #209 マージ後の `develop`（`9d96b4b`）で実機確認を完了。`codex/verify-providers-209` で `dgc daemon status` の検証済みバージョンを Claude Code 2.1.358 と codex-cli 0.180.0 に更新。過去の通信記録には収録時のバージョンを残した。確認範囲と未確認項目は[検証記録](#検証記録)を参照。
+
 - 2026-12-26 `codex/orchestrator-reliability` → `develop`（1495113）第1〜5段階のレビュー修正完了。独立レビューと修正後の再レビューを実施。偽プロバイダーで修正前に次の5件を再現し、修正後に通過。
   - Claude の中断待ち中の入力 ID 不一致、置換前後の結合結果、置換なしの中断後に遅れた不一致。結果を破棄する前に照合し、送信を止めて要確認を通知。中断済みターンの完了は二重記録しない。
   - 多数のキュー破棄に隠れた中断を `wait` / `attention` で取得。途中に履歴の欠落や新しいターンがあれば過去の完了を使わない。Run の再開後に失敗した追加ターンは元の試行と別に表示。
-  - Linux、Rust 1.99.0 で `bash scripts/verify.sh test` の review_interrupt 3件、review_late_ 2件、monitor_ 5件、interrupt 56件、`rust`（fmt、Clippy、1,132件成功・補助3件対象外）、`tui-deps` 成功。実 Claude Code / Codex は未確認。プロトコル v10 のため導入時に daemon の再起動が必要。
+  - Linux、Rust 1.99.0 で `bash scripts/verify.sh test` の review_interrupt 3件、review_late_ 2件、monitor_ 5件、interrupt 56件、`rust`（fmt、Clippy、1,132件成功・補助3件対象外）、`tui-deps` 成功。この時点では実 Claude Code / Codex は未確認。プロトコル v10 のため導入時に daemon の再起動が必要。
 
 - 2026-12-26 `codex/orchestrator-reliability`（起点 `develop` 1495113）第1〜5段階の実装・Linux 検証完了。第5段階では停止の期限待ち、再開候補の表示、ファイル・標準入力と送信後の追跡、agent / Run の絞り込み、worktree の削除前確認を追加。実行中の利用者の daemon は操作していない。導入時はプロトコル10に合わせて再起動が必要。
   - Rust 1.99.0。最終コードで `bash scripts/verify.sh test` の operations_ 5件、socket_auth 21件、archive 65件、`rust`（fmt、Clippy、1,127件成功・補助3件対象外）、`tui-deps` 成功。途中の並行ビルドで rustdoc が参照する rlib が一時的に見つからず、単独で一式を再実行して成功。`guidance` はガイド・ログ検査と Python 40件。リリース版でファイル入力、wait と runs wait、archive --dry-run --into、status --storage、停止完了を一時環境で確認。
-  - 未確認は実 Claude Code / Codex と macOS。次の実機検証候補は Codex の解消通知と Claude の中断時の ID 対応。Codex の実験的質問形式は実記録を確認するまで保留。対象ごとのコマンドは [README](../../README.md#monitoring-and-waiting) を参照。
+  - マージ後に Codex の解消通知と Claude の中断時の入力の区別を Linux 実機で確認した。Codex の実験的質問形式は実記録を確認するまで保留。対象ごとのコマンドは [README](../../README.md#monitoring-and-waiting) を参照。
 
 - 2026-12-26 第4段階完了。workspace.list に ID 指定とカーソル、Run 一覧にバイト上限付き一括取得、ログにファイル世代内の二分探索を導入。status --storage はファイルの論理サイズだけを集計。履歴は削除しない。Rust 1.99.0 の paging、parallel_runs、events_log、workspace、script_trust、rust（1,122件）、tui-deps と [再起動後の端末記録](paged-workspace-screen.txt) 成功。
   - 一時データでの release CLI 実測。400 Run の一覧は中央値 2,306.31 → 12.10 ms、7万行の末尾 --since は 75.17 → 3.33 ms。全件ログは単発 2.99 → 0.60 秒。3,001 workspace の一覧（1,200,268 bytes）・単体参照とも成功。保存形式の変更なし。単一の Run が通信上限を超える場合と、一覧のページ間の同時変更は別課題。
@@ -112,7 +114,7 @@
 | 3 | 診断・開発時の検査（M0、M1 Task 14、プロバイダー検出テスト） | レビュー対応まで完了。長い `DGC_STATE_ROOT` の診断、閉じた stdout と `script trust` の終了コード、バージョンテスト、Clippy の検査、実行ファイルを生成するテストの競合を修正した。 |
 | 次の作業 | フェーズ A の保留項目 | Codex の `rpc_failed` のエラー文と、idle 送信時の `user (queue)` 表示を扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
-| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Part 2 で両 CLI の不正モデル、再開後ターン、MCP の親子承認、中断順序を dgc 経由で確認した。Claude 2.1.334 の空配列では、CLI が先に取り出した入力とキュー内で取り消した入力の区別がつかない。観測した開始前中断の旧 `init` と旧結果は中断要求から約 31〜57 ms で届き、1 秒の猶予内だった。遅い `UserPromptSubmit` フックなどで旧 `init` が猶予後に届くと、旧結果を置換に誤帰属しうる。フィールド省略や非空配列からの UUID 欠落時に旧結果も来なければ、置換の `TurnCompleted` が抑止され待ち続ける可能性がある。いずれも実機未観測。`--replay-user-messages` で入力開始と UUID を対応付けられるかが確認候補。Codex の他種別の承認と必須 MCP 起動失敗は保留。[検証記録](#検証記録)を参照。 |
+| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Part 2 で両 CLI の不正モデル、再開後ターン、MCP の親子承認、中断順序を確認。PR #209 後に Claude の開始直後の入力置換と後続出力の遅延、Codex の拒否後の解消通知も確認した。実際の入力 ID の結合・不一致、応答前の自発的な要求取り下げ、管理ネットワーク承認、必須 MCP 起動失敗は未確認。[検証記録](#検証記録)を参照。 |
 
 ### フェーズ B の設計準備
 
@@ -936,6 +938,15 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-26 PR #209 の実機確認。Linux x86_64、`develop` の `9d96b4b`、Rust 1.99.0 で `cargo build --release --locked -p dgc-cli`、プロトコル10。Claude Code 2.1.358 と codex-cli 0.180.0。毎回専用の `DGC_STATE_ROOT` と使い捨ての Git リポジトリを使用。通常起動は Claude `haiku` / manual、Codex `gpt-6-luna` / untrusted。Run は各プロバイダーの既定モデル。自動承認なし。
+  - 両方で `run --file`（ファイルまたは標準入力）と `send --file - --follow` の応答を区別し、別々のターンで `wait` が成功（0）。`logs --since` / `--tail` が全件取得の該当部分と一致。状態・作業場所の絞り込み、`status --storage`、`resume --all --dry-run` 後の停止維持を確認。
+  - 一時ファイルへの書き込み要求で `wait` は承認待ち（4）。`attention` と TUI の `!` に表示。両 CLI ともセッション許可のない要求で TUI の `s` は非表示・無効、`permit allow --session` は理由付きで拒否（1）し、同じ要求が保留された。明示的に拒否し、対象ファイルがないことを確認。Claude は拒否後に応答しターン成功、Codex は中断（6）。Codex の拒否後、要求 ID が一致する `serverRequest/resolved` をターン終了前に観測。
+  - Claude の承認待ち中に `daemon stop --drain 1s` は124で終了しデーモンと要求を維持。別の承認待ちで18件をキューに入れて中断すると全件破棄、追加送信0件、`wait` は6、`attention` は空。開始直後の置換では旧入力の中断と新入力の成功を別々に記録。2秒待つ入力フックを付けた場合も同様。実 CLI の中断応答の後、検証用の中継で後続出力の配送だけを1.5秒遅延させると、置換送信は拒否され、入力記録は元の1件のみ。`wait` は要確認（5）、`attention` も `needs_review`。
+  - 一時リポジトリのブランチ名の競合で Claude Run の作業場所作成を失敗させ（3）、競合解消とベース更新、デーモン再起動後に再試行。開始時のコミットを維持し元の失敗記録も保持。両 Run で `runs wait` の試行 ID と成功・停止確認、一覧の絞り込み、`workspace archive --dry-run --into` 後の作業場所の保持を確認。再起動後、双方とも元のセッション ID で追加のターンに成功し、元の試行は不変。再開枠を表示し、エージェントのアーカイブで占有数は0に戻った。アイドル時の停止待ちも成功。
+  - Codex Run のツール実行を含む初回ターンは最終呼び出し23,000に対し累積45,881トークン（入力45,826、出力55）。ターン使用量と `diff` の集計が累積値に一致。再開直後は比較の基準がなく、ターン使用量は空。
+  - 許可・中断の実機確認では標準出力の中継で通知の種類、件数、ID の一致有無等を観測。1.5秒の遅延は試験で付与した条件。未確認は Codex の管理ネットワーク要求、応答前の自発的な取り下げ、Claude が旧新の入力 ID を結合・誤対応した実例、今回の各 CLI での大規模履歴と macOS 実機。この実機確認時点では両 CLI とも旧基準で `untested` と表示された。
+  - 判定更新後にリリース版の一時デーモンで実 CLI のバージョンを再取得し、`dgc daemon status` の通常表示と JSON で両方とも `tested` を確認。旧版（Claude Code 2.1.346、codex-cli 0.173.0）も `untested` として検出できることを偽 CLI で確認。Rust 1.99.0 で `bash scripts/verify.sh test` の status_lists_provider_versions 2件、provider::resolve 4件、respond_rejects_message_for_codex 1件、`rust`（整形、Clippy、1,133件成功・補助3件対象外）と `guidance`（ガイド・ログ検査、Python 40件）成功。
 
 - 2026-12-15 WP3 Task 6 実機確認（統括者、Claude Code 2.1.347、`--model haiku` の 3 セッション、一時状態ルートと使い捨てリポジトリ、プロトコル 7 のデバッグ版）。
   - **CLI の質問:** `--mode` なしで起動した Claude の引数に `--permission-mode manual` が入った。`permit show` で 2 問（単一選択と複数選択）を表示した。`permit allow` は `this request is a question; answer it with dgc permit answer` で失敗した。大文字小文字の違うラベル（`blue`）は `select unique labels from the question's options` で拒否され、要求は残った。`permit answer --choice 1=Blue --choice 2=Mushrooms --choice 2=Olives` の回答がエージェントに届き、そのまま返答された。

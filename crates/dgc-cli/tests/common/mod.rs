@@ -14,8 +14,8 @@ use tempfile::{TempDir, tempdir};
 mod executable;
 pub use executable::write_script;
 
-pub const CLAUDE_VERSION: &str = "2.1.346 (Claude Code)";
-pub const CODEX_VERSION: &str = "codex-cli 0.173.0";
+pub const CLAUDE_VERSION: &str = "2.1.358 (Claude Code)";
+pub const CODEX_VERSION: &str = "codex-cli 0.180.0";
 
 pub fn unsupervised_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
