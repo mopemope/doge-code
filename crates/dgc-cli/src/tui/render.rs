@@ -1060,7 +1060,9 @@ fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> Dia
                         bold(),
                     ));
                     lines.push(Line::from(format!(
-                        "Base {}",
+                        "Slots {}/{}   Base {}",
+                        run.slots_used,
+                        run.slot_limit,
                         escape_line(&run.origin.base_commit)
                     )));
                     let rows: Vec<_> = run
@@ -1096,7 +1098,13 @@ fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> Dia
                         ));
                     }
                     if let Some((_, _, task, view)) = rows.get(browser.selected) {
-                        lines.push(Line::from(format!("Task     {}", task.id)));
+                        let detail = view
+                            .attempt
+                            .failure_stage
+                            .map(|s| s.label())
+                            .or_else(|| task.slot.map(|s| s.label()))
+                            .unwrap_or("no slot held");
+                        lines.push(Line::from(format!("Task     {}  {detail}", task.id)));
                         lines.push(Line::from(format!("Attempt  {}", view.attempt.id)));
                         lines.push(Line::from(format!("Workspace {}", task.workspace_id)));
                     }

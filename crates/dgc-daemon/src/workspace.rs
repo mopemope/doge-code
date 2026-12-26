@@ -515,6 +515,13 @@ impl WorkspaceManager {
             .ok_or_else(|| {
                 WorkspaceError::NotFound(format!("unknown project {}", params.project_id))
             })?;
+        if let Some(id) = &reserved
+            && self.store.get_workspace(id).map_err(store_error)?.is_some()
+        {
+            return Err(WorkspaceError::InvalidState(
+                "reserved workspace already exists".into(),
+            ));
+        }
         let mut workspace = match params.isolation {
             Isolation::Local => {
                 if params.branch.is_some() || params.base_ref.is_some() || params.slug.is_some() {

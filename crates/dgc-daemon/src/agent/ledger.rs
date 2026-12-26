@@ -18,6 +18,7 @@ pub(super) struct Binding {
 
 fn reserved() -> Attempt {
     Attempt {
+        failure_stage: None,
         id: AttemptId::generate(),
         agent_id: AgentId::generate(),
         turn_id: TurnId::generate(),

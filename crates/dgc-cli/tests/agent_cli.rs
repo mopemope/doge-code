@@ -2226,7 +2226,9 @@ fn run_admission_retry_and_resume_are_exclusive_on_one_checkout() {
     if resume.status.success() {
         a.wait_state(agent, "idle");
         let current = parallel_wait(&a, id, &["failed", "failed"]);
-        assert_eq!(current["tasks"][0], run["tasks"][0]);
+        let mut expected = run["tasks"][0].clone();
+        expected["slot"] = "resumed".into();
+        assert_eq!(current["tasks"][0], expected);
     } else {
         let current = parallel_wait(&a, id, &["waiting_permission", "failed"]);
         assert_eq!(current["tasks"][0]["attempts"][0], *old);
@@ -2301,7 +2303,10 @@ fn run_admission_crash_never_reuses_prior_process_evidence() {
     fs::write(&path, original).unwrap();
     let id = run["id"].as_str().unwrap();
     let after = parallel_wait(&a, id, &["failed", "failed"]);
-    assert_eq!(after, run);
+    let mut expected = run.clone();
+    expected["tasks"][0]["slot"] = "stop_unconfirmed".into();
+    expected["slots_used"] = 1.into();
+    assert_eq!(after, expected);
     assert!(!a.run(&["resume", second]).status.success());
     assert!(
         !a.run(&[
@@ -2516,4 +2521,45 @@ fn claude_review_required_does_not_dispatch_queued_input() {
         .unwrap()
         .contains("queued followup")
     );
+}
+#[test]
+fn run_recovery_shows_resumed_slot_without_stopping_its_new_session() {
+    let (a, run) = admission_run(1);
+    let original = &run["tasks"][0]["attempts"][0];
+    let agent = original["agent_id"].as_str().unwrap();
+    let rid = run["id"].as_str().unwrap();
+    assert_success(&a.run(&["resume", agent]));
+    a.wait_state(agent, "idle");
+    let shown = json(&a.run(&["--json", "runs", "show", rid]));
+    assert_eq!(shown["tasks"][0]["slot"], "resumed");
+    assert_eq!(shown["slots_used"], 1);
+    assert_eq!(shown["slot_limit"], 1);
+    assert_eq!(shown["tasks"][0]["attempts"][0], *original);
+    let stopped = a.run(&["runs", "stop", rid, original["id"].as_str().unwrap()]);
+    assert!(!stopped.status.success());
+    assert!(stderr(&stopped).contains("resum"));
+    assert_eq!(a.agent(agent)["state"], "idle");
+}
+
+#[test]
+fn run_recovery_recreates_only_missing_unlaunched_worktree() {
+    let a = AgentEnv::new("claude_turn", Some("codex_untrusted"));
+    let project = parallel_project(&a);
+    let repo = a.env.dir.path().join("parallel");
+    git(&repo, &["branch", "dgc"]);
+    let receipt = parallel_start(&a, &project, "setup-blocked");
+    let id = receipt["id"].as_str().unwrap();
+    let failed = parallel_wait(&a, id, &["failed", "failed"]);
+    let first = &failed["tasks"][0]["attempts"][0];
+    assert_eq!(first["failure_stage"], "worktree_creation");
+    git(&repo, &["branch", "-m", "dgc", "unblocked"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "newer"]);
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_success(&a.run(&["runs", "retry", id, first["id"].as_str().unwrap()]));
+    let retried = parallel_wait(&a, id, &["succeeded", "failed"]);
+    assert_eq!(retried["tasks"][0]["attempts"][0], *first);
+    assert_eq!(retried["tasks"][1], failed["tasks"][1]);
+    let ws = json(&a.run(&["--json", "workspace", "ls"]));
+    assert_eq!(ws["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(ws["workspaces"][0]["base_ref"], failed["base_commit"]);
 }

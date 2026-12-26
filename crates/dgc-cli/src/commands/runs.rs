@@ -72,10 +72,12 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
                         runs.push(run);
                     } else {
                         write_line!(
-                            "{}  {} @ {}",
+                            "{}  {} @ {}  slots {}/{}",
                             run.id,
                             escape_line(&run.origin.base),
-                            escape_line(&run.origin.base_commit)
+                            escape_line(&run.origin.base_commit),
+                            run.slots_used,
+                            run.slot_limit
                         )?;
                         for task in run.tasks {
                             write_line!(
@@ -84,8 +86,14 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
                                 task.workspace_id,
                                 escape_line(&task.title)
                             )?;
+                            if let Some(slot) = task.slot {
+                                write_line!("    slot: {}", slot.label())?;
+                            }
                             for view in task.attempts {
                                 let a = view.attempt;
+                                if let Some(stage) = a.failure_stage {
+                                    write_line!("    {}", stage.label())?;
+                                }
                                 write_line!(
                                     "    {}  {}  {}  {}{}",
                                     a.id,

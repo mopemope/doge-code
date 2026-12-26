@@ -80,12 +80,14 @@ impl Runs {
                     return;
                 }
                 let (id, attempt) = ticket;
-                if let Err(error) = worker.dispatch(&id, &attempt).await {
+                let mut stage = FailureStage::Checkout;
+                if let Err(error) = worker.dispatch(&id, &attempt, &mut stage).await {
                     tracing::warn!(run_id=%id,attempt_id=%attempt,error_kind=error.code,"run dispatch blocked");
                     // A failed preflight never spawned anything. A failed launch
                     // after the durable Starting claim stays uncertain.
                     let _ = worker.agents.shared.change_attempt(&id, &attempt, |a| {
                         if a.state == AttemptState::Reserved {
+                            a.failure_stage = Some(stage);
                             a.state = AttemptState::Finished {
                                 outcome: TurnOutcome::Failed,
                             };
@@ -103,22 +105,39 @@ impl Runs {
         self.agents.reconciled_runs()
     }
 
-    fn has_capacity(&self) -> Result<bool, AgentError> {
-        let records = self.records()?;
+    fn slots(&self, runs: &[Run]) -> Vec<(dgc_protocol::ids::TaskId, Slot)> {
         let live = lock(&self.agents.shared.live);
-        let count = records
-            .iter()
+        runs.iter()
             .filter(|r| r.origin.is_some())
             .flat_map(|r| &r.tasks)
-            .filter(|t| {
-                t.resume_id.is_some()
-                    || t.attempts.iter().any(|a| {
-                        live.contains_key(&a.agent_id)
-                            || (a.state != AttemptState::Reserved && !a.stop_confirmed)
+            .filter_map(|task| {
+                let active = task.attempts.iter().any(|a| live.contains_key(&a.agent_id));
+                let slot = if task.resume_id.is_some() && active {
+                    Slot::Resumed
+                } else if active
+                    || task.attempts.iter().any(|a| {
+                        matches!(a.state, AttemptState::Starting | AttemptState::Running)
+                            && !a.stop_confirmed
                     })
+                {
+                    Slot::Active
+                } else if task.resume_id.is_some()
+                    || task
+                        .attempts
+                        .iter()
+                        .any(|a| a.state != AttemptState::Reserved && !a.stop_confirmed)
+                {
+                    Slot::StopUnconfirmed
+                } else {
+                    return None;
+                };
+                Some((task.id.clone(), slot))
             })
-            .count();
-        Ok(count < self.limit)
+            .collect()
+    }
+
+    fn has_capacity(&self) -> Result<bool, AgentError> {
+        Ok(self.slots(&self.records()?).len() < self.limit)
     }
 
     fn enqueue(&self, id: &RunId, attempt: &AttemptId) -> Result<(), RpcError> {
@@ -152,7 +171,21 @@ impl Runs {
             }
             RpcMethod::RunStop => {
                 let RunAction { id, attempt } = parse(params)?;
-                target(&self.agents.run_record(&id)?, &attempt)?;
+                let run = self.agents.run_record(&id)?;
+                let (_, task, current) = target(&run, &attempt)?;
+                if task.resume_id.is_some() {
+                    return Err(invalid(
+                        "original attempt ended; inspect the resumed session before archiving its agent",
+                    ));
+                }
+                if matches!(
+                    current.state,
+                    AttemptState::Finished { .. } | AttemptState::NeedsReview
+                ) {
+                    return Err(invalid(
+                        "attempt already ended; check its stop confirmation",
+                    ));
+                }
                 self.agents.request_attempt_stop(&id, &attempt).await?;
                 Ok(json!({"id":id}))
             }
@@ -178,7 +211,25 @@ impl Runs {
                 let gate = self.agents.workspace_start_gate(&task.input.workspace_id);
                 let _starts = gate.write().await;
                 let _scripts = self.scripts.exclude_starts().await;
-                self.check_checkout(origin, task).await?;
+                if task
+                    .attempts
+                    .iter()
+                    .all(|a| a.failure_stage == Some(FailureStage::WorktreeCreation))
+                {
+                    self.check_quiet(task)?;
+                    if self
+                        .agents
+                        .shared
+                        .store
+                        .get_workspace(&task.input.workspace_id)
+                        .map_err(unavailable)?
+                        .is_some()
+                    {
+                        return Err(invalid("partial workspace exists; inspect before recovery"));
+                    }
+                } else {
+                    self.check_checkout(origin, task).await?;
+                }
                 // A retry may queue at capacity. Only the dispatcher can launch it.
                 let next = self.agents.reserve_retry(&id, &attempt)?;
                 self.enqueue(&id, &next)?;
@@ -370,7 +421,12 @@ impl Runs {
         Ok(())
     }
 
-    async fn dispatch(&self, id: &RunId, attempt: &AttemptId) -> Result<(), RpcError> {
+    async fn dispatch(
+        &self,
+        id: &RunId,
+        attempt: &AttemptId,
+        stage: &mut FailureStage,
+    ) -> Result<(), RpcError> {
         let run = self.agents.run_record(id)?;
         let (origin, task, a) = target(&run, attempt)?;
         if a.state != AttemptState::Reserved {
@@ -379,7 +435,16 @@ impl Runs {
         let ws = &task.input.workspace_id;
         let gate = self.agents.workspace_start_gate(ws);
         let _starts = gate.write().await;
-        if task.attempts.len() == 1 {
+        // Only repeat setup if every earlier attempt failed before a
+        // workspace existed. Never replace a checkout from a launched agent.
+        if task
+            .attempts
+            .iter()
+            .rev()
+            .skip(1)
+            .all(|a| a.failure_stage == Some(FailureStage::WorktreeCreation))
+        {
+            *stage = FailureStage::WorktreeCreation;
             self.workspaces
                 .create_reserved(
                     WorkspaceCreateParams {
@@ -392,6 +457,7 @@ impl Runs {
                     ws.clone(),
                 )
                 .await?;
+            *stage = FailureStage::Checkout;
         }
         // Same lock order as archive. Recheck at dispatch even if the retry
         // was accepted before another task consumed the last slot.
@@ -419,9 +485,12 @@ impl Runs {
             .checked_sub(1)
             .and_then(|i| records.get(i))
             .map(|r| r.id.clone());
+        let slots = self.slots(&records);
         let pending = lock(&self.agents.shared.permissions);
         let run = records.into_iter().nth(index).and_then(|run| {
             Some(RunView {
+                slots_used: slots.len(),
+                slot_limit: self.limit,
                 id: run.id,
                 origin: run.origin?,
                 tasks: run
@@ -442,6 +511,10 @@ impl Runs {
                             })
                             .collect();
                         TaskView {
+                            slot: slots
+                                .iter()
+                                .find(|(id, _)| id == &task.id)
+                                .map(|(_, slot)| *slot),
                             id: task.id,
                             title: task.input.title,
                             workspace_id: task.input.workspace_id,
@@ -531,6 +604,7 @@ mod tests {
     #[test]
     fn parallel_runs_stop_pending_and_unknown_are_distinct() {
         let mut a = Attempt {
+            failure_stage: None,
             id: AttemptId::generate(),
             agent_id: AgentId::generate(),
             turn_id: TurnId::generate(),

@@ -245,6 +245,16 @@ dgc runs retry "$RUN" "$FAILED_ATTEMPT"
   the session if you no longer need it. Review feedback stops after one turn.
   Neither changes the original attempt result. After a crash, the daemon
   needs shutdown evidence for that specific resume before reusing the slot.
+- `runs ls`, `runs show` and the TUI show global slots used/limit and the
+  slot holder separately from the original result. A resumed session can
+  hold a slot after the original attempt ended. `runs stop` rejects ended
+  attempts. A slot with unconfirmed shutdown remains occupied.
+- If worktree creation failed before launch, remove the cause (for example
+  a conflicting branch) and use `runs retry` with the failed attempt ID.
+  Setup uses the pinned commit again only when all prior attempts failed at
+  creation and there is no workspace record. Partial checkouts, dirty trees
+  and unknown outcomes still require inspection.
+  [Terminal recording](docs/orchestrator/run-slots-screen.txt).
 
 In the TUI select a project and press `B` to browse runs, then `n` to start
 two tasks. Enter the base and both prompts, moving with Tab. Choose the
@@ -270,7 +280,10 @@ Restart an older daemon after upgrading to pick up the new methods.
   Retries share a checkout. Earlier turns retain their recorded results but
   the patch is live. Use the agent ID to see the original attempt's outcome,
   unverified model text and per-turn token counts. Missing counts are
-  unknown (`null` in JSON). Older events outside the recent event window
+  unknown (`null` in JSON). For Codex, `usage.turn` holds the change in
+  cumulative thread counters across the turn, including multiple model calls.
+  Older logs, the first turn after resume, missing baselines and decreases
+  can leave counts unknown. Older events outside the recent event window
   can be unavailable. The model preview is limited to 4 KiB.
 - Use `dgc --json diff AGENT` to obtain `diff.snapshot` or copy the Snapshot
   from the full text view. Each section is limited to 24 KiB. Stats,

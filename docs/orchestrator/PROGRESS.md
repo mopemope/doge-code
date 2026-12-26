@@ -23,6 +23,9 @@
 
 ## 現在の作業
 
+- 2026-12-26 第2段階完了。再開・停止未確認の枠を元の試行とは別に表示し、作成前に失敗した worktree の再試行は開始時のコミットを維持。Codex の使用量は累積値の差分。再開直後、基準欠落、減少時は不明とする。記録済みの複数回呼び出しで 65,264 tokens を確認。Rust 1.99.0 で run_recovery、run_admission、parallel_runs、run_review、rust（1,114件）、tui-deps 成功。[偽プロバイダーの端末記録](run-slots-screen.txt)。実機・macOS は未確認。
+- 次は第3段階。既存の参照 RPC、CLI、TUI に要対応一覧と状態、複数 agent と Run の結果待機を追加。待機中の自動決裁・再試行なし、idle の失敗と成功を区別し、タイムアウト時に作業を止めないことを検証する。
+
 - 2026-12-26 第1段階完了。プロトコル v10。非対応のセッション許可を隠し、CLI と daemon は要求を保留して拒否。Claude の結果を識別できない場合は要確認で終了し、未送信キューを維持。Rust 1.99.0 で `verify.sh test` の permission、interrupt、question_relay、claude_review_required と `rust`（1,111件）、`tui-deps`、`guidance`（40件）成功。[偽 Codex の端末記録](network-approval-screen.txt)。実プロバイダーと macOS は未確認。
 - 次は第2段階。Run の台帳・RPC・CLI/TUI で再開中の枠と元の結果を区別し、起動前の作成失敗から明示的に再試行できること、Codex の複数回の使用量通知をターン単位に集計できることを確認する。
 

@@ -493,6 +493,9 @@ struct State {
     items: HashMap<String, ToolItem>,
     /// Uncompleted agent messages, in start order.
     messages: Vec<Message>,
+    /// Known cumulative counters at the start of the active turn.
+    /// A resumed thread and a gap in the observations have no baseline.
+    usage_base: Option<Value>,
     /// Latest token usage: (turn id, tokenUsage).
     usage: Option<(String, Value)>,
     /// Latest final `error` notification: (turn id, bounded message).
@@ -1158,6 +1161,8 @@ fn response(state: &mut State, message: &Value) -> Handled {
     let mut events = Vec::new();
     match (&rpc, &reply) {
         (Rpc::ThreadStart | Rpc::ThreadResume, Ok(result)) => {
+            state.usage_base = matches!(rpc, Rpc::ThreadStart)
+                .then(|| json!({"inputTokens":0,"outputTokens":0,"totalTokens":0}));
             if let Some(thread_id) = thread_id(result) {
                 events.push(ProviderEvent::SessionStarted {
                     session_id: thread_id.to_owned(),
@@ -1179,6 +1184,8 @@ fn response(state: &mut State, message: &Value) -> Handled {
                 if state.current_turn.as_deref() == Some(turn_id.as_str()) {
                     state.suppressed.insert(turn_id.clone());
                 }
+                state.usage_base = None;
+                state.usage = None;
                 events = state.end_turn(turn_id);
                 debug!(turn_id = %turn_id, "codex turn interrupted");
             } else if let Some(completed) = state
@@ -1240,7 +1247,9 @@ fn notification(state: &mut State, method: &str, params: &Value) -> Vec<Provider
         "item/agentMessage/delta" => message_delta(state, params),
         "item/completed" => item_completed(state, params),
         "thread/tokenUsage/updated" => {
-            if let Some(turn_id) = params["turnId"].as_str() {
+            if let Some(turn_id) = params["turnId"].as_str()
+                && state.current_turn.as_deref() == Some(turn_id)
+            {
                 state.usage = Some((turn_id.to_owned(), params["tokenUsage"].clone()));
             }
             Vec::new()
@@ -1417,6 +1426,32 @@ fn item_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
     }
 }
 
+// Use thread counter deltas, not the last model call (a turn can have
+// many). Preserve the original provider fields for event consumers.
+fn turn_usage(state: &mut State, turn_id: &str) -> Option<Value> {
+    let base = state.usage_base.take();
+    let (_, mut usage) = state.usage.take().filter(|(id, _)| id == turn_id)?;
+    let total = usage.get("total")?.as_object()?.clone();
+    state.usage_base = Some(Value::Object(total.clone()));
+    let mut delta = serde_json::Map::new();
+    if let Some(previous) = base {
+        for key in ["inputTokens", "outputTokens", "totalTokens"] {
+            if let (Some(start), Some(end)) = (
+                previous[key].as_u64(),
+                total.get(key).and_then(Value::as_u64),
+            ) {
+                let Some(count) = end.checked_sub(start) else {
+                    delta.clear();
+                    break;
+                };
+                delta.insert(key.to_owned(), Value::from(count));
+            }
+        }
+    }
+    usage["turn"] = Value::Object(delta);
+    Some(usage)
+}
+
 fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
     let turn = &params["turn"];
     let Some(turn_id) = turn["id"].as_str() else {
@@ -1428,12 +1463,10 @@ fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
         return Vec::new();
     }
     let mut events = state.end_turn(turn_id);
-    let usage = match state.usage.take() {
-        Some((id, usage)) if id == turn_id => Some(usage),
-        other => {
-            state.usage = other;
-            None
-        }
+    let usage = if suppressed {
+        None
+    } else {
+        turn_usage(state, turn_id)
     };
     let error = match state.turn_error.take() {
         Some((id, message)) if id == turn_id => Some(message),
@@ -1689,6 +1722,39 @@ fn permissions_summary(params: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn run_recovery_usage_uses_each_thread_delta_once() {
+        let mut state = State {
+            usage_base: Some(json!({"inputTokens":0,"outputTokens":0,"totalTokens":0})),
+            ..Default::default()
+        };
+        state.start_turn("first");
+        let recorded = include_str!("../../tests/fixtures/codex/command_approval_accept.jsonl");
+        for line in recorded
+            .lines()
+            .filter(|line| line.contains("thread/tokenUsage/updated"))
+        {
+            let mut msg = serde_json::from_str::<Value>(line).unwrap()["msg"]["params"].take();
+            msg["turnId"] = json!("first");
+            for _ in 0..2 {
+                notification(&mut state, "thread/tokenUsage/updated", &msg);
+            }
+        }
+        let usage = turn_usage(&mut state, "first").unwrap();
+        assert_eq!(usage["turn"]["totalTokens"], 65264);
+        assert_eq!(usage["last"]["totalTokens"], 21791);
+        let mut next = |count| {
+            state.usage = Some(("t".into(), json!({"total":{"totalTokens":count}})));
+            turn_usage(&mut state, "t").unwrap()["turn"]["totalTokens"].clone()
+        };
+        assert_eq!(next(65270), 6);
+        assert!(next(5).is_null());
+        assert_eq!(next(7), 2);
+        assert!(turn_usage(&mut state, "gap").is_none());
+        state.usage = Some(("after".into(), json!({"total":{"totalTokens":100}})));
+        assert!(turn_usage(&mut state, "after").unwrap()["turn"]["totalTokens"].is_null());
+    }
+
     use dgc_protocol::MAX_MESSAGE_BYTES;
 
     /// Assistant texts of `events`, checking every event's size bound.
