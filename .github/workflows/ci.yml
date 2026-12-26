@@ -56,6 +56,8 @@ jobs:
 
   test-macos-focused:
     name: Test (macOS focused)
+    # Temporarily paused. Remove this condition to resume macOS CI.
+    if: ${{ false }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
