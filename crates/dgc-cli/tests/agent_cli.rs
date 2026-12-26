@@ -1160,7 +1160,7 @@ fn status_lists_provider_versions() {
         claude["path"],
         a.env.dir.path().join("bin/claude").to_str().expect("utf8")
     );
-    assert_eq!(claude["version"], "2.1.346");
+    assert_eq!(claude["version"], "2.1.358");
     assert_eq!(claude["tested"], true);
     let codex = &providers[1];
     assert_eq!(codex["kind"], "codex");
@@ -1170,7 +1170,7 @@ fn status_lists_provider_versions() {
 
     let human = stdout(&a.run(&["daemon", "status"]));
     assert!(human.contains("claude: "), "{human}");
-    assert!(human.contains("2.1.346 (tested)"), "{human}");
+    assert!(human.contains("2.1.358 (tested)"), "{human}");
     assert!(human.contains("codex: not found"), "{human}");
 
     let refused = a.run_agent("codex", &["hello"]);
@@ -1180,6 +1180,19 @@ fn status_lists_provider_versions() {
         "{}",
         stderr(&refused)
     );
+}
+
+#[test]
+fn status_lists_provider_versions_for_codex() {
+    let a = AgentEnv::new("claude_turn", Some("codex_untrusted")).with_workspace(None);
+    let status = json(&a.run(&["--json", "daemon", "status"]));
+    let codex = &status["providers"][1];
+    assert_eq!(codex["kind"], "codex");
+    assert_eq!(codex["version"], "0.180.0");
+    assert_eq!(codex["tested"], true);
+
+    let human = stdout(&a.run(&["daemon", "status"]));
+    assert!(human.contains("0.180.0 (tested)"), "{human}");
 }
 
 #[test]

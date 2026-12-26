@@ -586,8 +586,9 @@ fn claude_wrapper(dir: &Path, scenario: &str) -> PathBuf {
         &wrapper,
         &format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = \"--version\" ]; then echo '2.1.346 (Claude Code)'; exit 0; fi\n\
+             if [ \"$1\" = \"--version\" ]; then echo '{} (Claude Code)'; exit 0; fi\n\
              DGC_FAKE_TIMEOUT_MS=60000 exec '{}' '{}' \"$@\"\n",
+            dgc_daemon::provider::resolve::CLAUDE_TESTED_VERSION,
             env!("CARGO_BIN_EXE_dgc-fake-provider"),
             scenario_path.display()
         ),

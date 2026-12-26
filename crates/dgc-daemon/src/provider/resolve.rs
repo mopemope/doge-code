@@ -22,10 +22,10 @@ use tracing::{info, warn};
 use crate::config::DaemonConfig;
 use crate::spawn_registry::Command;
 
-/// Claude Code version the adapter was recorded and tested against.
-pub const CLAUDE_TESTED_VERSION: &str = "2.1.346";
-/// codex-cli version the adapter was recorded and tested against.
-pub const CODEX_TESTED_VERSION: &str = "0.173.0";
+/// Claude Code version verified with the live adapter.
+pub const CLAUDE_TESTED_VERSION: &str = "2.1.358";
+/// codex-cli version verified with the live adapter.
+pub const CODEX_TESTED_VERSION: &str = "0.180.0";
 /// Bound on `<provider> --version`. The daemon probes before it accepts
 /// connections (the socket is already bound), so this plus the rest of
 /// startup must stay well below the client's `SPAWN_WAIT` and
@@ -224,20 +224,32 @@ mod tests {
     #[tokio::test]
     async fn configured_path_wins_and_version_decides_tested() {
         let tmp = tempdir().expect("tempdir");
-        let tested = script(tmp.path(), "c1", "echo '2.1.346 (Claude Code)'", 0o700);
+        let tested = script(tmp.path(), "c1", "echo '2.1.358 (Claude Code)'", 0o700);
         let status = resolve_provider(ProviderKind::Claude, Some(&tested), None).await;
         assert_eq!(status.path.as_deref(), Some(tested.as_path()));
-        assert_eq!(status.version.as_deref(), Some("2.1.346"));
+        assert_eq!(status.version.as_deref(), Some("2.1.358"));
         assert!(status.tested);
 
-        let other = script(tmp.path(), "c2", "echo 'codex-cli 0.171.0'", 0o700);
-        let status = resolve_provider(ProviderKind::Codex, Some(&other), None).await;
-        assert_eq!(status.version.as_deref(), Some("0.171.0"));
-        assert!(!status.tested);
-        assert!(
-            status.path.is_some(),
-            "an untested provider is still usable"
-        );
+        for (kind, name, banner, version) in [
+            (
+                ProviderKind::Claude,
+                "old-claude",
+                "2.1.346 (Claude Code)",
+                "2.1.346",
+            ),
+            (
+                ProviderKind::Codex,
+                "old-codex",
+                "codex-cli 0.173.0",
+                "0.173.0",
+            ),
+        ] {
+            let other = script(tmp.path(), name, &format!("echo '{banner}'"), 0o700);
+            let status = resolve_provider(kind, Some(&other), None).await;
+            assert_eq!(status.version.as_deref(), Some(version));
+            assert!(!status.tested);
+            assert_eq!(status.path.as_deref(), Some(other.as_path()));
+        }
 
         let broken = script(tmp.path(), "c3", "exit 1", 0o700);
         let status = resolve_provider(ProviderKind::Codex, Some(&broken), None).await;

@@ -622,7 +622,8 @@ async fn respond_rejects_message_for_codex() {
     executable::write_script(
         &wrapper,
         &format!(
-            "#!/bin/sh\n             if [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.173.0'; exit 0; fi\n             exec '{}' '{}' \"$@\"\n",
+            "#!/bin/sh\n             if [ \"$1\" = \"--version\" ]; then echo 'codex-cli {}'; exit 0; fi\n             exec '{}' '{}' \"$@\"\n",
+            dgc_daemon::provider::resolve::CODEX_TESTED_VERSION,
             env!("CARGO_BIN_EXE_dgc-fake-provider"),
             scenario.display()
         ),
