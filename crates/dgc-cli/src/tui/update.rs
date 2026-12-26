@@ -1244,7 +1244,9 @@ fn permission_key(state: &mut AppState, key: &KeyInput, fx: &mut Vec<Effect>) {
         Key::Char('a') if can_approve => {
             send_permission(state, fx, Decision::Allow, None, None);
         }
-        Key::Char('s') if can_approve && kind != PermissionKind::Plan => {
+        Key::Char('s')
+            if can_approve && permission.session_scope && kind != PermissionKind::Plan =>
+        {
             send_permission(state, fx, Decision::AllowForSession, None, None);
         }
         _ => {}
@@ -2338,10 +2340,21 @@ mod tests {
     }
 
     #[test]
+    fn permission_without_session_scope_ignores_s() {
+        let mut f = Fixture::new();
+        f.snapshot_with(vec![permission(&f.a1.id)]);
+        f.select_a1();
+        arm(&mut f.state);
+        assert!(press(&mut f.state, 's').is_empty());
+        assert!(!press(&mut f.state, 'a').is_empty());
+    }
+
+    #[test]
     fn permission_keys_map_to_decisions() {
         for (c, decision) in [('s', "allow_for_session"), ('d', "deny")] {
             let mut f = Fixture::new();
-            let perm = permission(&f.a1.id);
+            let mut perm = permission(&f.a1.id);
+            perm.session_scope = true;
             f.snapshot_with(vec![perm.clone()]);
             f.select_a1();
             arm(&mut f.state);
@@ -3447,7 +3460,9 @@ mod tests {
     #[test]
     fn decision_keys_are_ignored_for_three_ticks_after_a_dialog_opens() {
         let mut f = Fixture::new();
-        f.snapshot_with(vec![permission(&f.a1.id)]);
+        let mut request = permission(&f.a1.id);
+        request.session_scope = true;
+        f.snapshot_with(vec![request]);
         f.select_a1();
         assert!(f.state.dialog.is_some());
         for c in ['a', 's', 'd'] {

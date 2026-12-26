@@ -2326,3 +2326,194 @@ fn run_admission_crash_never_reuses_prior_process_evidence() {
     a.wait_state(second, "idle");
     assert_eq!(a.agent(first)["state"], "stopped");
 }
+
+#[test]
+fn permission_network_target_and_provider_withdrawal() {
+    let env = AgentEnv::new("claude_turn", Some("codex_network")).with_workspace(None);
+    let launched = env.run_agent("codex", &["--mode", "untrusted", "ping"]);
+    assert_success(&launched);
+    let agent = created_id(&launched);
+    let list = || {
+        json(&env.run(&["--json", "permit", "ls", "--agent", &agent]))["permissions"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let deadline = Instant::now() + WAIT;
+    let rows = loop {
+        let rows = list();
+        if rows.len() == 2 {
+            break rows;
+        }
+        assert!(Instant::now() < deadline, "{rows:?}");
+        sleep(Duration::from_millis(40));
+    };
+    let gate = rows.iter().find(|p| p["summary"] == "gate").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let id = rows.iter().find(|p| p["id"] != gate).unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        json(&env.run(&["--json", "permit", "show", gate]))["session_scope"],
+        true
+    );
+    let shown = stdout(&env.run(&["permit", "show", id]));
+    assert!(
+        shown.contains("https")
+            && shown.contains("docs.example.org")
+            && shown.contains("Read docs"),
+        "{shown}"
+    );
+    assert!(
+        !env.run(&["permit", "allow", id, "--session"])
+            .status
+            .success()
+    );
+    assert_eq!(list().len(), 2);
+    assert_success(&env.run(&["permit", "deny", gate]));
+    while !stdout(&env.run(&["logs", &agent])).contains("after resolution") {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(40));
+    }
+    assert!(list().is_empty());
+    assert_eq!(env.agent(&agent)["state"], "running");
+    let logs = stdout(&env.run(&["logs", &agent]));
+    assert_eq!(logs.matches("permission resolved").count(), 2);
+    assert!(logs.contains(&format!("{id}: cancelled")), "{logs}");
+    assert!(!env.run(&["permit", "allow", id]).status.success());
+}
+
+#[test]
+fn permission_claude_single_use_remains_pending_for_unsupported_scope() {
+    let (env, agent, request) = start_permission_relay("claude_permission");
+    let id = request["id"].as_str().unwrap();
+    let rejected = env.run(&["permit", "allow", id, "--session"]);
+    assert!(!rejected.status.success());
+    assert!(stderr(&rejected).contains("session approval unavailable"));
+    assert_eq!(env.wait_permission(&agent)["id"], id);
+    assert_success(&env.run(&["permit", "allow", id]));
+    env.wait_state(&agent, "idle");
+}
+
+#[test]
+fn claude_review_required_for_unattributed_interrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("early.jsonl");
+    let template = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dgc-daemon/tests/fixtures/claude/scenarios/interrupt_before_init.jsonl"),
+    )
+    .unwrap();
+    let prefix = template.split("// __AFTER_RESPONSE__").next().unwrap();
+    fs::write(
+        &fixture,
+        format!(
+            "{}\n{}",
+            prefix.replace(r#"["__STILL_QUEUED__"]"#, "[]"),
+            r#"{"sleep_ms":1350}
+{"send":{"type":"system","subtype":"init","session_id":"session"}}
+{"send":{"type":"result","is_error":true,"subtype":"error_during_execution"}}
+{"expect_eof":true}"#
+        ),
+    )
+    .unwrap();
+    let env = AgentEnv::with_claude_fixture(&fixture, Some("codex_untrusted")).with_workspace(None);
+    let id = created_id(&env.run_agent("claude", &["first"]));
+    env.wait_state(&id, "running");
+    let result = env.run(&["send", &id, "--behavior", "interrupt", "next"]);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(stderr(&result).contains("review"), "{result:?}");
+    env.wait_state(&id, "failed");
+    let logs = stdout(&env.run(&["logs", &id]));
+    assert!(
+        logs.contains("outcome unknown") && !logs.contains("user (interrupt): next"),
+        "{logs}"
+    );
+}
+
+#[test]
+fn claude_review_required_for_unexecuted_deferred_or_mismatched_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("incomplete.jsonl");
+    let template = fs::read_to_string(scenario("claude_turn")).unwrap();
+    let prefix = template
+        .split(r#"{"send":{"type":"assistant""#)
+        .next()
+        .unwrap();
+    for fields in [
+        r#""num_turns":0"#,
+        r#""stop_reason":"tool_deferred","num_turns":1"#,
+        r#""user_message_uuid":"00000000-0000-0000-0000-000000000001""#,
+    ] {
+        fs::write(
+            &fixture,
+            format!(
+                r#"// Synthetic completion
+{prefix}
+{{"send":{{"type":"result","subtype":"success","is_error":false,{fields}}}}}
+{{"expect_eof":true}}"#
+            ),
+        )
+        .unwrap();
+        let a = AgentEnv::with_claude_fixture(&fixture, Some("codex_untrusted"));
+        let project = parallel_project(&a);
+        let run = parallel_start(&a, &project, "incomplete");
+        let id = run["id"].as_str().unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let data = json(&a.run(&["--json", "runs", "show", id]));
+            let attempt = &data["tasks"][0]["attempts"][0];
+            if attempt["stop_confirmed"] == true {
+                assert_eq!(attempt["status"], "needs_review", "{fields} {attempt}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{data}");
+            sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+#[test]
+fn claude_review_required_does_not_dispatch_queued_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("question-blocked.jsonl");
+    let source = fs::read_to_string(scenario("claude_permission")).unwrap();
+    let (before, _) = source.split_once(r#"{"send":{"type":"result""#).unwrap();
+    fs::write(
+        &fixture,
+        format!(
+            r#"{before}// Synthetic: no explicit result known after a tool.
+{{"send":{{"type":"result","subtype":"success"}}}}
+{{"expect_eof":true}}"#
+        ),
+    )
+    .unwrap();
+    let env = AgentEnv::with_claude_fixture(&fixture, Some("codex_untrusted")).with_workspace(None);
+    let id = created_id(&env.run_agent("claude", &["first"]));
+    let permission = env.wait_permission(&id);
+    assert_success(&env.run(&["send", &id, "queued followup"]));
+    assert_success(&env.run(&["permit", "allow", permission["id"].as_str().unwrap()]));
+    let agent = env.wait_state(&id, "failed");
+    assert!(
+        agent["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("review required")
+    );
+    let logs = stdout(&env.run(&["logs", &id]));
+    assert_eq!(logs.matches("turn started").count(), 1);
+    assert!(!logs.contains("queued followup"));
+    assert!(
+        fs::read_to_string(
+            env.env
+                .paths
+                .state_dir
+                .join("agents")
+                .join(id)
+                .join("queue.json")
+        )
+        .unwrap()
+        .contains("queued followup")
+    );
+}

@@ -697,6 +697,11 @@ impl Actor {
     /// the main loop.
     async fn interrupt_session(&mut self) -> Result<(), AgentError> {
         let interrupted = bounded(self.timeouts.call, "interrupt", self.session.interrupt()).await;
+        if matches!(interrupted, Err(ProviderError::AmbiguousTurn)) {
+            // End this actor before anything in the queue can be dispatched.
+            self.wedged = Some(ProviderError::AmbiguousTurn.to_string());
+            return Err(provider(ProviderError::AmbiguousTurn));
+        }
         if let Err(err) = self.note(interrupted) {
             self.shared.cancel_pending(&self.agent.id);
             self.shared.emit_or_warn(
@@ -899,6 +904,7 @@ impl Actor {
             raw,
             now_rfc3339(),
         );
+        permission.session_scope = details.session_scope;
         permission.questions = details.questions;
         permission.body = details.body;
         permission.body_truncated = details.body_truncated;
@@ -924,6 +930,11 @@ impl Actor {
             return Flow::Continue;
         }
         self.end(outcome, usage);
+        if self.agent.provider == ProviderKind::Claude && outcome == TurnOutcome::Unknown {
+            return self
+                .fail("turn outcome unknown; review required before resuming".into())
+                .await;
+        }
         if !matches!(
             self.agent.state,
             AgentState::Running | AgentState::WaitingPermission
@@ -995,6 +1006,9 @@ fn validate_permission_response(
         )
     {
         return Err("questions and plans cannot be approved for the session");
+    }
+    if response.decision == Decision::AllowForSession && !permission.session_scope {
+        return Err("session approval unavailable for this request; use a one-time decision");
     }
     let Some(questions) = questions else {
         return Ok(());

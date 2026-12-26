@@ -1318,14 +1318,16 @@ mod tests {
     }
 
     fn permission(agent_id: &AgentId, summary: &str) -> PendingPermission {
-        PendingPermission::new(
+        let mut permission = PendingPermission::new(
             PermissionId::generate(),
             agent_id.clone(),
             PermissionKind::Command,
             summary.to_owned(),
             serde_json::Value::Null,
             String::new(),
-        )
+        );
+        permission.session_scope = true;
+        permission
     }
 
     fn text_event(agent_id: &AgentId, seq: u64, text: &str) -> AgentEvent {

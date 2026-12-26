@@ -57,7 +57,7 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 9.
+or a purge in progress can take longer. This release uses socket protocol 10. Protocol 10 distinguishes requests that support session approval.
 Every command that connects to the daemon requires the restart when upgrading
 from an earlier protocol. The next command starts the new daemon.
 
@@ -259,7 +259,7 @@ See the [recorded run and restart](docs/orchestrator/parallel-runs-screen.txt).
 Press `D` on an attempt in `B`, or on an agent or workspace in the tree.
 Use Up/Down, Page Up/Down, Home/End and Left/Right to read the patch.
 `R` reloads, Esc returns. [Recorded example](docs/orchestrator/run-review-screen.txt).
-Restart an older daemon after upgrading to pick up the new protocol 9 methods.
+Restart an older daemon after upgrading to pick up the new methods.
 
 - `dgc workspace path WS` prints the active checkout path. `dgc show AGENT`
   includes the path and branch when available.
@@ -380,17 +380,15 @@ old drafts, reload and review again. If the connection breaks, inspect
   turn. dgc suppresses delayed completions identified as belonging to an
   interrupted Claude or Codex turn. dgc sends each Claude input with a UUID
   and keeps tracking an interrupted input whose UUID appears in
-  `still_queued`. An empty list can mean Claude cancelled the input while
-  queued or already took it and will still send its init and aborted result.
-  If the wait ends without that result, an explicit empty list lets dgc
-  treat the first `system/init` after sending a replacement as its start.
-  This is a heuristic. A slow `UserPromptSubmit` hook could delay the old init
-  until after the wait. dgc could then mistake it for the replacement's init
-  and attribute the old result to the replacement.
-  The observed old init and result arrived within the wait. The boundary can
-  also be ambiguous when the response omits `still_queued` and the old
-  unstarted input never produces a result. See the open receipt cases in
-  [PROGRESS.md](docs/orchestrator/PROGRESS.md#決定事項).
+  `still_queued`. When an input has neither started nor returned a result
+  by the end of the wait and Claude did not explicitly identify it as queued,
+  dgc stops the session for review. It does not send the replacement. Inspect
+  `dgc logs AGENT` before resuming. A manual resume can send queued input.
+
+Claude results with mismatched or merged input IDs, deferred tools or a
+zero-turn success report an unknown outcome. dgc stops that session and
+leaves queued messages for review. A run shows the attempt as needing review.
+Automatic archival on schedule completion requires a successful turn.
 
 ### Sub-agents (MCP)
 
@@ -470,8 +468,7 @@ MCP calls follow the provider's normal approval flow. dgc relays supported
 approval requests from parents and children through the usual CLI and TUI
 permission controls. Codex MCP tool approvals show the server, tool and
 argument summary. Use `dgc permit ls`, then `dgc permit allow ID` or
-`dgc permit deny ID`. An approval covers one call, including when the
-session option is chosen. dgc declines MCP input forms and URL requests,
+`dgc permit deny ID`. An approval covers one call. Session approval is unavailable for MCP tool requests. dgc declines MCP input forms and URL requests,
 cancels tool approval requests outside an active turn, and records an error
 in the agent's events for those requests. The local socket's peer UID
 is the security boundary. On Linux and macOS, the daemon also applies the
@@ -538,12 +535,18 @@ If Claude sent no plan text, the request still accepts approval or denial.
   multi-select question. `--other` can accompany choices on a multi-select
   question or serve as the sole answer to either kind of question.
 - `dgc permit allow ID [--session]` approves an ordinary request or plan.
-  Session approval applies to ordinary requests where the provider supports
-  it. Questions require `dgc permit answer`. An unrecognized question format
+  `permit show` indicates when session approval is available
+  (`session_scope: true` in JSON). Only explicit Codex session choices and
+  Codex sandbox permission grants support it. An unsupported `--session`
+  fails and leaves the request pending. Questions require `dgc permit answer`. An unrecognized question format
   can only be denied.
 - `dgc permit deny ID [--message TEXT]` refuses a request. Only Claude requests
   accept an optional reason, which Claude receives as the tool error text.
   A blank reason uses the standard denial message.
+
+Codex managed network requests show the protocol, destination and the supplied
+reason. A matching Codex resolution withdraws an outstanding request even if
+the turn continues. [Terminal example](docs/orchestrator/network-approval-screen.txt).
 
 Requests stay pending until answered, cancelled by the provider, interrupted,
 or the daemon stops. A summary longer than 4 KiB is cut and ends with
@@ -937,7 +940,7 @@ a wrapped continuation.
 |---|---|---|
 | Claude question | `Enter` submits after every question has an answer. | `1`–`9` selects a single answer or moves the cursor in a multiple-choice question. `Space` toggles that choice. `Tab` / `Shift-Tab` moves between questions. `o` opens Other. |
 | Claude plan | `a` approves this plan. | The escaped plan path, when present, appears before the body. A missing body shows `Claude sent no plan text`. A body capped at 64 KiB ends with a truncation notice. |
-| Other request | `a` allows once. `s` allows for the session where supported. | The daemon marks summaries it capped at 4 KiB. |
+| Other request | `a` allows once. Only requests supporting session approval show and accept `s`. | The daemon marks summaries it capped at 4 KiB. |
 
 Use `↑` `↓` or `PgUp` / `PgDn` to scroll. Approval and question submission
 require every row of the request to have been visible contiguously from the
@@ -1106,7 +1109,7 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc to socket protocol 9. Every command
+- Restart the daemon after upgrading dgc to socket protocol 10. Every command
   that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment

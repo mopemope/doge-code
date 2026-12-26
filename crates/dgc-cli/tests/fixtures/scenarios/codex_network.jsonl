@@ -1,0 +1,22 @@
+// Synthetic. A second approval provides a deterministic barrier for withdrawal.
+{"expect_args":["app-server"]}
+{"expect":{"method":"initialize","id":"${ANY}"}}
+{"capture":"init","path":"/id"}
+{"send":{"id":"${init}","result":{"userAgent":"fake","platformFamily":"unix","platformOs":"linux"}}}
+{"expect":{"method":"initialized"}}
+{"expect":{"method":"thread/start","id":"${ANY}","params":{"approvalPolicy":"untrusted","sandbox":"workspace-write"}}}
+{"capture":"thread","path":"/id"}
+{"send":{"id":"${thread}","result":{"thread":{"id":"thr-cli-1"}}}}
+{"expect":{"method":"turn/start","id":"${ANY}","params":{"threadId":"thr-cli-1"}}}
+{"capture":"turn","path":"/id"}
+{"send":{"id":"${turn}","result":{"turn":{"id":"turn-cli-1","status":"inProgress","error":null}}}}
+{"send":{"method":"turn/started","params":{"threadId":"thr-cli-1","turn":{"id":"turn-cli-1","status":"inProgress","error":null}}}}
+{"send":{"id":17,"method":"item/commandExecution/requestApproval","params":{"threadId":"thr-cli-1","turnId":"turn-cli-1","itemId":"a","networkApprovalContext":{"protocol":"https","host":"docs.example.org"},"reason":"Read docs","command":"fetch","availableDecisions":["accept","cancel"]}}}
+{"send":{"method":"serverRequest/resolved","params":{"threadId":"other","requestId":17}}}
+{"send":{"id":"gate","method":"item/commandExecution/requestApproval","params":{"threadId":"thr-cli-1","turnId":"turn-cli-1","itemId":"b","command":"gate","availableDecisions":["accept","acceptForSession","decline"]}}}
+{"expect":{"id":"gate","result":{"decision":"decline"}}}
+{"send":{"method":"serverRequest/resolved","params":{"threadId":"thr-cli-1","requestId":"gate"}}}
+{"send":{"method":"serverRequest/resolved","params":{"threadId":"thr-cli-1","requestId":17}}}
+{"send":{"method":"serverRequest/resolved","params":{"threadId":"thr-cli-1","requestId":17}}}
+{"send":{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-cli-1","text":"after resolution"},"threadId":"thr-cli-1","turnId":"turn-cli-1"}}}
+{"expect_eof":true}

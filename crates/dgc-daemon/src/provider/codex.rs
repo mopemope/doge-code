@@ -93,8 +93,8 @@
 //!   - An oversized stdout line → `Error` and the session continues.
 //!   - Anything else is ignored with a debug log of its method.
 //! - Decisions use the request's `availableDecisions` when present: Allow →
-//!   `accept`; AllowForSession → `acceptForSession` if offered, else
-//!   `accept`; Deny → `decline` if offered, else `cancel`. `cancel` also
+//!   `accept`; AllowForSession → `acceptForSession` only if explicitly
+//!   offered; Deny → `decline` if offered, else `cancel`. `cancel` also
 //!   interrupts the turn on Codex's side (its `turn/completed` then arrives
 //!   with status `interrupted` and is delivered). File-change requests carry
 //!   no list, so Deny is `decline` there. Permission-profile requests answer
@@ -370,6 +370,7 @@ fn rpc_failed(method: &str, err: RpcError) -> ProviderError {
 struct Approval {
     /// The server's request id, echoed in the answer.
     server_id: Value,
+    thread_id: Option<String>,
     turn_id: String,
     request: ApprovalRequest,
 }
@@ -392,6 +393,16 @@ enum ApprovalRequest {
 }
 
 impl Approval {
+    fn session_scope(&self) -> bool {
+        match &self.request {
+            ApprovalRequest::Permissions { .. } => true,
+            ApprovalRequest::Decision {
+                offered: Some(list),
+            } => list.iter().any(|d| d == "acceptForSession"),
+            _ => false,
+        }
+    }
+
     fn offers(&self, decision: &str) -> bool {
         match &self.request {
             ApprovalRequest::Decision { offered } => offered
@@ -404,8 +415,7 @@ impl Approval {
     fn decision(&self, d: Decision) -> &'static str {
         match d {
             Decision::Allow => "accept",
-            Decision::AllowForSession if self.offers("acceptForSession") => "acceptForSession",
-            Decision::AllowForSession => "accept",
+            Decision::AllowForSession => "acceptForSession",
             Decision::Deny if self.offers("decline") => "decline",
             Decision::Deny => "cancel",
         }
@@ -575,11 +585,20 @@ impl Shared {
 
     /// Write one JSON line, bounded by [`WRITE_TIMEOUT`].
     async fn write(&self, message: &Value) -> Result<(), ProviderError> {
-        let mut line = message.to_string().into_bytes();
-        line.push(b'\n');
+        self.write_with(|| Ok(message.to_string())).await
+    }
+
+    // Take the pending approval only after acquiring the writer, so a
+    // withdrawal while waiting for stdin wins without a stale reply.
+    async fn write_with(
+        &self,
+        build: impl FnOnce() -> Result<String, ProviderError>,
+    ) -> Result<(), ProviderError> {
         let write = async {
             let mut stdin = self.stdin.lock().await;
             let stdin = stdin.as_mut().ok_or(ProviderError::Exited)?;
+            let mut line = build()?.into_bytes();
+            line.push(b'\n');
             stdin.write_all(&line).await.map_err(io_error)?;
             stdin.flush().await.map_err(io_error)
         };
@@ -893,13 +912,26 @@ impl ProviderSession for CodexSession {
                     "invalid Codex permission response".to_owned(),
                 ));
             }
-            let approval = self
-                .shared
-                .state()
-                .approvals
-                .remove(provider_request_id)
-                .ok_or(ProviderError::PermissionNotFound)?;
-            self.shared.write(&approval.answer(response.decision)).await
+            self.shared
+                .write_with(|| {
+                    let mut state = self.shared.state();
+                    let pending = state
+                        .approvals
+                        .get(provider_request_id)
+                        .ok_or(ProviderError::PermissionNotFound)?;
+                    if response.decision == Decision::AllowForSession && !pending.session_scope() {
+                        return Err(ProviderError::Protocol(
+                            "session approval unavailable".into(),
+                        ));
+                    }
+                    let approval = state
+                        .approvals
+                        .remove(provider_request_id)
+                        .ok_or(ProviderError::PermissionNotFound)?;
+                    drop(state);
+                    Ok(approval.answer(response.decision).to_string())
+                })
+                .await
         })
     }
 
@@ -1177,6 +1209,24 @@ fn notification(state: &mut State, method: &str, params: &Value) -> Vec<Provider
         return Vec::new();
     }
     match method {
+        "serverRequest/resolved" => {
+            let (Some(thread), Some(id)) = (params["threadId"].as_str(), params.get("requestId"))
+            else {
+                return Vec::new();
+            };
+            let key = id.to_string();
+            if state
+                .approvals
+                .get(&key)
+                .is_some_and(|a| a.thread_id.as_deref() == Some(thread))
+            {
+                state.approvals.remove(&key);
+                return vec![ProviderEvent::PermissionCancelled {
+                    provider_request_id: key,
+                }];
+            }
+            Vec::new()
+        }
         "turn/started" => {
             if let Some(turn_id) = params["turn"]["id"].as_str()
                 && state.current_turn.is_none()
@@ -1482,6 +1532,7 @@ async fn server_request(
         let active = kind != PermissionKind::Tool
             || (turn_id.is_some() && turn_id == state.current_turn.as_deref());
         let approval = Approval {
+            thread_id: params["threadId"].as_str().map(str::to_owned),
             server_id: id.clone(),
             turn_id: turn_id.unwrap_or("").to_owned(),
             request,
@@ -1491,6 +1542,9 @@ async fn server_request(
                 .as_str()
                 .and_then(|item_id| state.items.get(item_id));
             let summary = tool_summary.unwrap_or_else(|| match kind {
+                PermissionKind::Command if !params["networkApprovalContext"].is_null() => {
+                    network_summary(params)
+                }
                 PermissionKind::Command => params["command"]
                     .as_str()
                     .map(str::to_owned)
@@ -1502,6 +1556,7 @@ async fn server_request(
                     .filter(|summary| !summary.is_empty())
                     .unwrap_or_else(|| "file change".to_owned()),
             });
+            let session_scope = approval.session_scope();
             state
                 .approvals
                 .insert(provider_request_id.clone(), approval);
@@ -1510,7 +1565,10 @@ async fn server_request(
                 kind,
                 summary: truncate_summary(&summary),
                 raw: params.clone(),
-                details: Default::default(),
+                details: super::PermissionDetails {
+                    session_scope,
+                    ..Default::default()
+                },
             }];
         }
         approval
@@ -1524,6 +1582,20 @@ async fn server_request(
     } else {
         Vec::new()
     }
+}
+
+fn network_summary(params: &Value) -> String {
+    let context = &params["networkApprovalContext"];
+    let protocol = context["protocol"].as_str().unwrap_or("unknown protocol");
+    let host = context["host"].as_str().unwrap_or("unknown host");
+    let mut text = format!("network: {protocol} {host}");
+    if let Some(port) = context["port"].as_u64() {
+        text.push_str(&format!(":{port}"));
+    }
+    if let Some(reason) = params["reason"].as_str().filter(|r| !r.is_empty()) {
+        text.push_str(&format!(" (reason: {reason})"));
+    }
+    text
 }
 
 fn unsupported_elicitation_event() -> ProviderEvent {
@@ -1638,6 +1710,7 @@ mod tests {
     fn permission_grant_answers_follow_the_schema() {
         let requested = serde_json::json!({"network": {"enabled": true}});
         let approval = Approval {
+            thread_id: None,
             server_id: serde_json::json!(7),
             turn_id: "t".to_owned(),
             request: ApprovalRequest::Permissions {
@@ -1659,14 +1732,16 @@ mod tests {
     }
 
     #[test]
-    fn codex_elicitation_allow_for_session_accepts_once() {
+    fn codex_elicitation_is_single_use() {
         let approval = Approval {
+            thread_id: None,
             server_id: json!(7),
             turn_id: "turn-1".to_owned(),
             request: ApprovalRequest::Elicitation,
         };
+        assert!(!approval.session_scope());
         assert_eq!(
-            approval.answer(Decision::AllowForSession),
+            approval.answer(Decision::Allow),
             json!({"id": 7, "result": {"action": "accept", "content": null}})
         );
     }
@@ -1674,6 +1749,7 @@ mod tests {
     #[test]
     fn command_decisions_use_the_offered_list() {
         let approval = Approval {
+            thread_id: None,
             server_id: serde_json::json!(0),
             turn_id: "t".to_owned(),
             request: ApprovalRequest::Decision {
@@ -1682,7 +1758,7 @@ mod tests {
         };
         let decision = |d| approval.answer(d)["result"]["decision"].clone();
         assert_eq!(decision(Decision::Allow), "accept");
-        assert_eq!(decision(Decision::AllowForSession), "accept");
+        assert!(!approval.session_scope());
         assert_eq!(decision(Decision::Deny), "cancel");
     }
 

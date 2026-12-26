@@ -186,7 +186,9 @@ when its configuration omits a provider path.
 
 ## Relaying permission decisions
 
-Socket protocol 9 adds local turn IDs and explicit terminal outcomes.
+Socket protocol 10 exposes `session_scope` on actionable requests. Both the adapter and actor reject unavailable scopes. Codex withdrawals match the thread and typed server request ID. An ambiguous unstarted Claude interrupt stops the session for review before replacement.
+
+Socket protocol 9 added local turn IDs and explicit terminal outcomes.
 The actor accepts a completion once for its current ID. A provider session
 maps that ID to a Claude prompt or a Codex wire turn. Legacy completions
 default to unknown. Stop the old daemon with `dgc daemon stop` after upgrade.

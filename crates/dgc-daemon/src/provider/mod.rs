@@ -25,7 +25,8 @@
 //!   to publish. Permission requests
 //!   outstanding at interrupt are treated as cancelled; the adapter answers
 //!   them to the provider if its protocol needs that.
-//!   On `Err` the turn continues and later events, including its completion
+//!   On `AmbiguousTurn` the manager stops the session for review.
+//!   On other errors the turn continues and later events, including its completion
 //!   and new permission requests, are delivered normally.
 //! - `start` and every session method must complete in bounded time. The
 //!   manager enforces bounds (`agent::ProviderTimeouts`): a call that exceeds
@@ -108,6 +109,7 @@ impl From<Decision> for PermissionResponse {
 /// Structured fields with a provider-specific source.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PermissionDetails {
+    pub session_scope: bool,
     pub questions: Option<Vec<PermissionQuestion>>,
     pub body: Option<String>,
     pub body_truncated: bool,
@@ -180,6 +182,8 @@ pub enum ProviderError {
     Io(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
+    #[error("turn outcome unknown after interrupt; review required before resuming")]
+    AmbiguousTurn,
     #[error("permission request is no longer pending")]
     PermissionNotFound,
     #[error("provider session has exited")]

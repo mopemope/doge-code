@@ -450,6 +450,9 @@ pub fn permission_line(permission: &PermissionSummary) -> String {
 /// Show the structured question or plan details under the permission summary.
 pub fn permission_details(permission: &PendingPermission) -> String {
     let mut text = permission_line(&permission.into());
+    if permission.session_scope {
+        text.push_str("\nSession approval available (--session)");
+    }
     if let Some(questions) = &permission.questions {
         for (index, question) in questions.iter().enumerate() {
             let mode = if question.multi_select {
