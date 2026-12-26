@@ -23,6 +23,9 @@
 
 ## 現在の作業
 
+- 2026-12-26 第3段階完了。CLI の status / attention / wait / runs wait と TUI の ! 一覧。既存の run --follow の終了コードを維持。wait は agent が落ち着いた時点の直近結果、runs wait は初回取得時の試行 ID を確認。要確認・承認待ちは即時返却、期限切れでも作業を続行。Rust 1.99.0 で monitor_、schedule、permission、parallel_runs_tui、rust（1,119件）、tui-deps 成功。[偽プロバイダーの端末記録](attention-screen.txt)。実機・macOS は未確認。
+- 次は第4段階。Run / workspace 一覧のバイト制限つきページ、単体取得、ログの途中読み出し、保管量の可視化を実装。複数フレーム、壊れた行、ローテーション、大量の一時記録で検証する。
+
 - 2026-12-26 第2段階完了。再開・停止未確認の枠を元の試行とは別に表示し、作成前に失敗した worktree の再試行は開始時のコミットを維持。Codex の使用量は累積値の差分。再開直後、基準欠落、減少時は不明とする。記録済みの複数回呼び出しで 65,264 tokens を確認。Rust 1.99.0 で run_recovery、run_admission、parallel_runs、run_review、rust（1,114件）、tui-deps 成功。[偽プロバイダーの端末記録](run-slots-screen.txt)。実機・macOS は未確認。
 - 次は第3段階。既存の参照 RPC、CLI、TUI に要対応一覧と状態、複数 agent と Run の結果待機を追加。待機中の自動決裁・再試行なし、idle の失敗と成功を区別し、タイムアウト時に作業を止めないことを検証する。
 

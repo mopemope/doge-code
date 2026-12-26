@@ -710,7 +710,7 @@ fn on_paste(state: &mut AppState, text: &str) {
                 form.rearm();
                 form.mode_editor()
             }
-            Some(Dialog::Handoff(_)) => None,
+            Some(Dialog::Handoff(_) | Dialog::Attention { .. }) => None,
             Some(Dialog::Review(pane)) => pane.editor(),
             Some(Dialog::Runs(browser)) => browser.editor(),
             Some(Dialog::NewAgent(form)) => form.editor_mut(),
@@ -795,6 +795,35 @@ fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
                     id, None, fx,
                 ))));
             }
+        }
+        '!' => {
+            let mut entries = Vec::new();
+            for p in &state.permissions {
+                entries.push((
+                    &p.created_at,
+                    p.agent_id.clone(),
+                    crate::output::permission_kind(p.kind),
+                ));
+            }
+            for a in state.tree.agents_in_order() {
+                if a.state == AgentState::Failed {
+                    entries.push((&a.created_at, a.id.clone(), "failed"));
+                }
+            }
+            entries.sort_by(|a, b| b.0.cmp(a.0));
+            let rows = entries
+                .into_iter()
+                .map(|(_, id, label)| {
+                    let name = state
+                        .tree
+                        .agent(&id)
+                        .map(|a| escape_line(&a.title))
+                        .unwrap_or_default();
+                    let line = format!("{label:9} {id}  {name}");
+                    (id, line)
+                })
+                .collect();
+            state.open_dialog(Dialog::Attention { rows, selected: 0 });
         }
         'B' => state.open_dialog(Dialog::Runs(Box::new(super::runs::Browser::new(
             cursor_project(state),
@@ -1082,6 +1111,25 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
 
 fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match &state.dialog {
+        Some(Dialog::Attention { .. }) => {
+            if let Some(Dialog::Attention { rows, selected }) = &mut state.dialog {
+                match key.key {
+                    Key::Esc => state.close_dialog(),
+                    Key::Up => *selected = selected.saturating_sub(1),
+                    Key::Down => *selected = (*selected + 1).min(rows.len().saturating_sub(1)),
+                    Key::Enter => {
+                        let target = rows.get(*selected).map(|(id, _)| id.clone());
+                        state.close_dialog();
+                        if let Some(id) = target
+                            && state.tree.agent(&id).is_some()
+                        {
+                            state.tree.reveal(&NodeId::Agent(id));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         Some(Dialog::Permission { .. }) => permission_key(state, &key, fx),
         Some(Dialog::PermissionNotice(notice)) => {
             if key.key == Key::Esc && !key.ctrl && !key.alt {
@@ -3246,6 +3294,24 @@ mod tests {
         // ...but `p` brings it back.
         press(&mut f.state, 'p');
         assert!(matches!(f.state.dialog, Some(Dialog::Permission { .. })));
+    }
+
+    #[test]
+    fn monitor_attention_only_navigates_and_keeps_permission_arming() {
+        let mut f = Fixture::new();
+        let p = permission(&f.a2.id);
+        f.snapshot_with(vec![p]);
+        press(&mut f.state, '!');
+        assert!(matches!(f.state.dialog, Some(Dialog::Attention { .. })));
+        assert!(press(&mut f.state, 'a').is_empty());
+        assert!(update(&mut f.state, AppEvent::Paste("s".into())).is_empty());
+        assert_eq!(
+            press_key(&mut f.state, Key::Enter),
+            vec![load_history(&f.state, &f.a2, 0)]
+        );
+        assert_eq!(f.state.selected_agent_id(), Some(f.a2.id));
+        assert!(!f.state.dialog.as_ref().unwrap().permission_armed());
+        assert!(press(&mut f.state, 'a').is_empty());
     }
 
     #[test]

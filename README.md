@@ -318,6 +318,37 @@ contents before resuming and again before sending. If they changed, undo
 old drafts, reload and review again. If the connection breaks, inspect
 `dgc logs AGENT` before resending. Review does not merge, push or post a PR.
 
+## Monitoring and waiting
+
+```sh
+dgc status
+dgc attention --json
+dgc wait "$A" "$B" --any --timeout 30s
+dgc runs wait "$RUN" --timeout 30m --json
+```
+
+- `status` summarizes starting/running, idle and failed agents, pending
+  requests, queued Run tasks, global slots and schedules with recent issues.
+  Counts come from several read-only calls and can change while reading.
+- `attention` lists approvals, questions, plans, failures, unknown outcomes,
+  queued tasks, occupied resume slots, unconfirmed stops and recent schedule
+  issues without prompt or permission bodies. Timed rows are newest first.
+  In the tree, press `!` to browse pending requests and failed agents,
+  Up/Down to select and Enter to reveal the agent. The list is a snapshot.
+  Reopen it to refresh. Use `B` for Run details.
+  [Terminal recording](docs/orchestrator/attention-screen.txt).
+- `wait` checks the latest result when each agent settles. It waits for all
+  by default (`--all`) or stops on a result with `--any`. Queued messages
+  may move the agent to another turn. `runs wait` pins the current attempt
+  of each task at the first read, even if a retry starts later.
+  The JSON report includes `reason` and per-target `status` and IDs.
+- Exit codes are 0 for explicit success, 3 for failure, 4 for a pending
+  permission, 5 for an unknown result, 6 for interruption, 124 for timeout.
+  Unknown results and permission requests return immediately, even with
+  `--all`. Use `--timeout` with s/m/h/d. A lost connection is an error.
+  Waiting never answers a request, cancels work or retries. Old records
+  without a turn result cannot establish success.
+
 ## Agents
 
 - `dgc run --workspace ID [--provider claude|codex] [--profile NAME] [--model M] [--mode MODE]

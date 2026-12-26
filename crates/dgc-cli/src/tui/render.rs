@@ -473,7 +473,7 @@ fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     }
     let hints = match state.focus {
         Focus::Tree => {
-            "\u{2191}\u{2193} move  Enter open  i type  n agent  B runs  D diff  w workspace  p permission  \
+            "\u{2191}\u{2193} move  Enter open  i type  ! attention  n agent  B runs  D diff  w workspace  p permission  \
              H handoff  x stop  r resume  A archive  R refresh  Tab mode  q quit"
         }
         Focus::Input => "Enter send  Tab mode  PgUp/PgDn scroll  Esc back",
@@ -558,6 +558,32 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
             ),
             cursor: None,
         },
+        Dialog::Attention { rows, selected } => {
+            let mut lines = vec![Line::from("↑↓ select   Enter go to agent   Esc close")];
+            if !state.permissions_ready {
+                lines.push(Line::from("Pending requests unknown"));
+            }
+            if rows.is_empty() {
+                lines.push(Line::from(
+                    "No pending requests or failed agents in this view",
+                ));
+            }
+            let visible = max_inner_height.saturating_sub(lines.len());
+            let start = (*selected + 1).saturating_sub(visible);
+            for (i, (_, row)) in rows.iter().enumerate().skip(start).take(visible) {
+                lines.push(if i == *selected {
+                    Line::styled(format!("> {row}"), Style::default().fg(ACCENT))
+                } else {
+                    Line::from(format!("  {row}"))
+                });
+            }
+            DialogBody {
+                title: "Attention",
+                border: ACCENT,
+                lines,
+                cursor: None,
+            }
+        }
         Dialog::Review(pane) => review_body(pane, inner_width, max_inner_height),
         Dialog::Runs(browser) => runs_body(browser, inner_width, max_inner_height),
         Dialog::Handoff(form) => handoff_body(state, form, (area.width, area.height)),

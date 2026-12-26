@@ -23,6 +23,12 @@ pub enum Command {
         #[arg(long = "task", required = true)]
         tasks: Vec<String>,
     },
+    /// Wait for the attempts current at the first observation.
+    Wait {
+        id: RunId,
+        #[arg(long, value_parser=super::monitor::duration)]
+        timeout: Option<std::time::Duration>,
+    },
     /// List runs, newest first.
     Ls,
     /// Show task and attempt history.
@@ -36,6 +42,9 @@ pub enum Command {
 pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let (method, params) = match command {
+        Command::Wait { id, timeout } => {
+            return super::monitor::wait_run(client, id, timeout, json).await;
+        }
         Command::Start {
             project,
             base,

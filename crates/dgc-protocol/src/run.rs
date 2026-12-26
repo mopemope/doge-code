@@ -76,6 +76,10 @@ pub struct RunAction {
 /// One run per page. Do not send the stored prompts or other launch inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunPage {
+    #[serde(default)]
+    pub slots_used: usize,
+    #[serde(default)]
+    pub slot_limit: usize,
     pub run: Option<RunView>,
     pub older: Option<RunId>,
     pub newer: Option<RunId>,

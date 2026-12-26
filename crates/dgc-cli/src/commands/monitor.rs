@@ -1,0 +1,362 @@
+//! Read-only observation. A successful RPC or an idle agent is not a turn result.
+use super::{CliResult, connect, stdout::write_line};
+use crate::output::{escape_json_line, escape_line, state_name};
+use dgc_client::{Client, list_agents, list_permissions};
+use dgc_protocol::{
+    event::{AgentEvent, EventKind, TurnOutcome},
+    ids::{AgentId, AttemptId, RunId},
+    methods::{
+        AGENT_EVENTS, AGENT_GET, AgentEventsParams, AgentIdParams, RUN_LIST, SCHEDULE_LIST,
+        ScheduleListResult,
+    },
+    model::{Agent, AgentState},
+    run::{AttemptStatus, RunPage, Slot},
+};
+use serde_json::{Value, json};
+use std::{collections::HashSet, process::ExitCode, time::Duration};
+
+#[derive(clap::Args)]
+pub struct Wait {
+    #[arg(required=true,num_args=1..)]
+    ids: Vec<AgentId>,
+    /// Require every agent to finish (default).
+    #[arg(long, conflicts_with = "any")]
+    all: bool,
+    /// Stop on the first result.
+    #[arg(long)]
+    any: bool,
+    #[arg(long,value_parser=duration)]
+    timeout: Option<Duration>,
+}
+
+pub(super) fn duration(s: &str) -> Result<Duration, &'static str> {
+    if let Some(n) = s.strip_suffix('s') {
+        return n
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Duration::from_secs)
+            .ok_or("expected positive seconds");
+    }
+    super::parse_duration(s).map_err(|_| "expected a positive duration such as 30s, 10m, 2h or 1d")
+}
+
+fn result_of(events: &[AgentEvent]) -> (Option<&AgentEvent>, &'static str) {
+    for e in events.iter().rev() {
+        match e.kind {
+            EventKind::TurnCompleted { outcome, .. } if e.turn_id.is_some() => {
+                return (
+                    Some(e),
+                    match outcome {
+                        TurnOutcome::Succeeded => "succeeded",
+                        TurnOutcome::Failed => "failed",
+                        TurnOutcome::Interrupted => "interrupted",
+                        TurnOutcome::Unknown => "needs_review",
+                    },
+                );
+            }
+            EventKind::TurnStarted
+            | EventKind::UserMessage { .. }
+            | EventKind::StateChanged {
+                state: AgentState::Starting | AgentState::Running,
+            } => break,
+            _ => {}
+        }
+    }
+    (None, "needs_review")
+}
+
+async fn observe(client: &mut Client, a: &Agent) -> CliResult<Value> {
+    let mut item =
+        json!({"agent_id":a.id,"state":a.state,"status":state_name(a.state),"at":a.created_at});
+    if matches!(
+        a.state,
+        AgentState::Idle | AgentState::Stopped | AgentState::Archived | AgentState::Failed
+    ) {
+        let mut data: Value = client
+            .call(
+                AGENT_EVENTS,
+                &AgentEventsParams {
+                    agent_id: a.id.clone(),
+                    since_seq: 0,
+                    limit: 16,
+                    tail: Some(16),
+                },
+            )
+            .await?;
+        let events: Vec<AgentEvent> = serde_json::from_value(data["events"].take())?;
+        let (event, mut result) = result_of(&events);
+        if a.state == AgentState::Failed && (result == "succeeded" || event.is_none()) {
+            result = "failed";
+        }
+        item["status"] = json!(result);
+        if let Some(e) = event {
+            item["turn_id"] = json!(e.turn_id);
+            item["at"] = json!(e.at);
+        }
+    }
+    Ok(item)
+}
+
+pub async fn wait(args: Wait, json: bool) -> CliResult<ExitCode> {
+    let mut client = connect().await?;
+    let mut targets = Vec::new();
+    for id in args.ids {
+        if targets.iter().any(|v: &Value| v["agent_id"] == id.as_str()) {
+            return Err("duplicate agent ID".into());
+        }
+        targets.push(json!({"agent_id":id,"status":"pending"}));
+    }
+    let poll = async {
+        loop {
+            for target in &mut targets {
+                if finished(target) {
+                    continue;
+                }
+                let id = serde_json::from_value(target["agent_id"].clone())?;
+                let agent: Agent = client.call(AGENT_GET, &AgentIdParams { id }).await?;
+                *target = observe(&mut client, &agent).await?;
+            }
+            if let Some(reason) = decision(&targets, args.any) {
+                return Ok::<_, Box<dyn std::error::Error>>(reason);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let reason = with_timeout(args.timeout, poll).await?;
+    report(reason, targets, json)
+}
+
+pub(super) async fn wait_run(
+    mut client: Client,
+    id: RunId,
+    timeout: Option<Duration>,
+    json: bool,
+) -> CliResult<ExitCode> {
+    let mut pinned: Vec<AttemptId> = Vec::new();
+    let mut targets = Vec::new();
+    let poll = async {
+        loop {
+            let page: RunPage = client.call(RUN_LIST, &json!({"id":id})).await?;
+            let run = page
+                .run
+                .filter(|run| run.id == id)
+                .ok_or("run unavailable")?;
+            if pinned.is_empty() {
+                for task in &run.tasks {
+                    pinned.push(
+                        task.attempts
+                            .last()
+                            .ok_or("missing attempt")?
+                            .attempt
+                            .id
+                            .clone(),
+                    );
+                }
+            }
+            let mut current = Vec::new();
+            for attempt in &pinned {
+                let view = run
+                    .tasks
+                    .iter()
+                    .flat_map(|t| &t.attempts)
+                    .find(|a| a.attempt.id == *attempt)
+                    .ok_or("original attempt unavailable")?;
+                let a = &view.attempt;
+                current.push(json!({"run_id":id,"attempt_id":attempt,"turn_id":a.turn_id,"agent_id":a.agent_id,"status":view.status,"stop_confirmed":a.stop_confirmed}));
+            }
+            targets = current;
+            if let Some(reason) = decision(&targets, false) {
+                return Ok::<_, Box<dyn std::error::Error>>(reason);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let reason = with_timeout(timeout, poll).await?;
+    report(reason, targets, json)
+}
+
+async fn with_timeout(
+    timeout: Option<Duration>,
+    poll: impl Future<Output = CliResult<&'static str>>,
+) -> CliResult<&'static str> {
+    match timeout {
+        Some(limit) => tokio::time::timeout(limit, poll)
+            .await
+            .unwrap_or(Ok("timeout")),
+        None => poll.await,
+    }
+}
+fn finished(row: &Value) -> bool {
+    matches!(
+        row["status"].as_str(),
+        Some("failed" | "interrupted" | "succeeded" | "needs_review")
+    )
+}
+fn decision(rows: &[Value], any: bool) -> Option<&'static str> {
+    let has = |s: &str| rows.iter().any(|v| v["status"] == s);
+    if rows.is_empty() || has("needs_review") {
+        return Some("needs_review");
+    }
+    if has("waiting_permission") {
+        return Some("waiting_permission");
+    }
+    if if any {
+        rows.iter().any(finished)
+    } else {
+        rows.iter().all(finished)
+    } {
+        return Some(if has("failed") {
+            "failed"
+        } else if has("interrupted") {
+            "interrupted"
+        } else {
+            "succeeded"
+        });
+    }
+    None
+}
+fn report(reason: &str, targets: Vec<Value>, json: bool) -> CliResult<ExitCode> {
+    if json {
+        write_line!(
+            "{}",
+            escape_json_line(&json!({"reason":reason,"targets":targets}).to_string())
+        )?;
+    } else {
+        for t in targets {
+            write_line!(
+                "{}  {}  {}",
+                escape_line(t["agent_id"].as_str().unwrap_or("-")),
+                escape_line(t["attempt_id"].as_str().unwrap_or("")),
+                escape_line(t["status"].as_str().unwrap_or("-"))
+            )?;
+        }
+        write_line!("{reason}")?;
+    }
+    Ok(ExitCode::from(match reason {
+        "succeeded" => 0,
+        "failed" => 3,
+        "waiting_permission" => 4,
+        "needs_review" => 5,
+        "interrupted" => 6,
+        "timeout" => 124,
+        _ => 1,
+    }))
+}
+
+pub async fn overview(attention: bool, json: bool) -> CliResult<ExitCode> {
+    let mut client = connect().await?;
+    let agents = list_agents(&mut client, Default::default()).await?;
+    let permissions = list_permissions(&mut client, None).await?;
+    let mut items = Vec::new();
+    for p in &permissions {
+        items.push(json!({"kind":crate::output::permission_kind(p.kind),"permission_id":p.id,"agent_id":p.agent_id,"at":p.created_at}));
+    }
+    let mut run_agents = HashSet::new();
+    let mut queued = 0;
+    let mut cursor = None;
+    let mut capacity = None;
+    loop {
+        let page: RunPage = client.call(RUN_LIST, &json!({"id":cursor})).await?;
+        capacity.get_or_insert((page.slots_used, page.slot_limit));
+        if let Some(run) = page.run {
+            for task in run.tasks {
+                let Some(view) = task.attempts.last() else {
+                    continue;
+                };
+                let a = &view.attempt;
+                run_agents.extend(task.attempts.iter().map(|v| v.attempt.agent_id.clone()));
+                let kind = match task.slot {
+                    Some(Slot::Resumed) => "resumed",
+                    Some(Slot::StopUnconfirmed) => "stop_unconfirmed",
+                    _ => match view.status {
+                        AttemptStatus::NeedsReview => "needs_review",
+                        AttemptStatus::Failed => "failed",
+                        AttemptStatus::Queued => {
+                            queued += 1;
+                            if page.slots_used >= page.slot_limit {
+                                "capacity"
+                            } else {
+                                "queued"
+                            }
+                        }
+                        _ => continue,
+                    },
+                };
+                items.push(json!({"kind":kind,"run_id":run.id,"agent_id":a.agent_id,"attempt_id":a.id,"failure_stage":a.failure_stage,"status":view.status}));
+            }
+        }
+        cursor = page.older;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let (used, limit) = capacity.ok_or("missing run capacity")?;
+    let schedules: ScheduleListResult = client.call(SCHEDULE_LIST, &json!({})).await?;
+    for s in schedules.schedules {
+        if let Some(at) = s.last_issue_at {
+            items.push(json!({"kind":"schedule_issue","schedule_id":s.id,"consecutive":s.consecutive_issues,"at":dgc_daemon::time::format_rfc3339(i128::from(at)*1000)}));
+        }
+    }
+    if attention {
+        for a in &agents {
+            if !run_agents.contains(&a.id)
+                && matches!(
+                    a.state,
+                    AgentState::Idle | AgentState::Failed | AgentState::Stopped
+                )
+            {
+                let mut item = observe(&mut client, a).await?;
+                if matches!(item["status"].as_str(), Some("failed" | "needs_review")) {
+                    item["kind"] = item["status"].clone();
+                    items.push(item);
+                }
+            }
+        }
+        items.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+        if json {
+            write_line!("{}", escape_json_line(&json!({"items":items}).to_string()))?;
+        } else if items.is_empty() {
+            write_line!("No items need attention")?;
+        } else {
+            for row in items {
+                let fields = [
+                    "at",
+                    "kind",
+                    "agent_id",
+                    "permission_id",
+                    "run_id",
+                    "attempt_id",
+                    "failure_stage",
+                    "schedule_id",
+                ]
+                .into_iter()
+                .filter_map(|k| row[k].as_str())
+                .map(escape_line)
+                .collect::<Vec<_>>();
+                write_line!("{}", fields.join("  "))?;
+            }
+        }
+    } else {
+        let count = |state| agents.iter().filter(|a| a.state == state).count();
+        let running = count(AgentState::Running) + count(AgentState::Starting);
+        let idle = count(AgentState::Idle);
+        let failed = count(AgentState::Failed);
+        let pending = permissions.len();
+        let issues = items
+            .iter()
+            .filter(|i| i["kind"] == "schedule_issue")
+            .count();
+        if json {
+            write_line!(
+                "{}",
+                json!({"running":running,"idle":idle,"failed":failed,"pending":pending,"queued":queued,"slots_used":used,"slot_limit":limit,"schedule_issues":issues})
+            )?;
+        } else {
+            write_line!(
+                "Agents  {running} running  {idle} idle  {failed} failed\nPermissions  {pending} pending\nRuns  {used}/{limit} slots  {queued} queued\nSchedules  {issues} with recent issues"
+            )?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

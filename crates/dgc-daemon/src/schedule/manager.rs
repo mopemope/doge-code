@@ -208,21 +208,42 @@ impl ScheduleManager {
                     )
                 })
             })
-            .map(|schedule| ScheduleListEntry {
-                id: schedule.id.clone(),
-                name: schedule.name.clone(),
-                target: schedule.target.clone(),
-                // Cron separators can expand to six bytes each in JSON.
-                // A single space per separator keeps the whole list bounded.
-                cron: schedule
-                    .cron
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                state: schedule.state,
-                next_run_at: schedule.next_run_at,
-                max_runs: schedule.max_runs,
-                runs: schedule.runs,
+            .map(|schedule| {
+                let issues = schedule
+                    .recent_runs
+                    .iter()
+                    .rev()
+                    .take_while(|run| {
+                        matches!(
+                            run.outcome,
+                            RunOutcome::Skipped { .. }
+                                | RunOutcome::Missed
+                                | RunOutcome::Failed { .. }
+                        )
+                    })
+                    .count();
+                ScheduleListEntry {
+                    consecutive_issues: issues,
+                    last_issue_at: schedule
+                        .recent_runs
+                        .last()
+                        .filter(|_| issues > 0)
+                        .map(|run| run.at),
+                    id: schedule.id.clone(),
+                    name: schedule.name.clone(),
+                    target: schedule.target.clone(),
+                    // Cron separators can expand to six bytes each in JSON.
+                    // A single space per separator keeps the whole list bounded.
+                    cron: schedule
+                        .cron
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    state: schedule.state,
+                    next_run_at: schedule.next_run_at,
+                    max_runs: schedule.max_runs,
+                    runs: schedule.runs,
+                }
             })
             .collect())
     }

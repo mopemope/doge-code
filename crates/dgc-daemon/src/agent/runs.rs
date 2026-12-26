@@ -524,7 +524,13 @@ impl Runs {
                     .collect(),
             })
         });
-        Ok(RunPage { run, older, newer })
+        Ok(RunPage {
+            run,
+            older,
+            newer,
+            slots_used: slots.len(),
+            slot_limit: self.limit,
+        })
     }
 }
 

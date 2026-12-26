@@ -2382,6 +2382,8 @@ fn permission_network_target_and_provider_withdrawal() {
         sleep(Duration::from_millis(40));
     }
     assert!(list().is_empty());
+    let timed = env.run(&["wait", &agent, "--json", "--timeout", "1s"]);
+    assert_eq!(timed.status.code(), Some(124), "{timed:?}");
     assert_eq!(env.agent(&agent)["state"], "running");
     let logs = stdout(&env.run(&["logs", &agent]));
     assert_eq!(logs.matches("permission resolved").count(), 2);
@@ -2562,4 +2564,52 @@ fn run_recovery_recreates_only_missing_unlaunched_worktree() {
     let ws = json(&a.run(&["--json", "workspace", "ls"]));
     assert_eq!(ws["workspaces"].as_array().unwrap().len(), 1);
     assert_eq!(ws["workspaces"][0]["base_ref"], failed["base_commit"]);
+}
+
+#[test]
+fn monitor_reports_permissions_without_replying() {
+    let (a, id, p) = start_permission_relay("claude_permit_question");
+    let attention = json(&a.run(&["attention", "--json"]));
+    assert_eq!(attention["items"][0]["kind"], "question");
+    assert_eq!(attention["items"][0]["permission_id"], p["id"]);
+    assert!(!attention.to_string().contains("Request permission"));
+    let status = json(&a.run(&["status", "--json"]));
+    assert_eq!(status["pending"], 1);
+    let result = a.run(&["wait", &id, "--json", "--timeout", "1s"]);
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    assert_eq!(a.wait_permission(&id)["id"], p["id"]);
+}
+#[test]
+fn monitor_wait_checks_outcomes_and_pins_attempts() {
+    let (a, run) = admission_run(1);
+    let id = run["id"].as_str().unwrap();
+    let result = a.run(&["runs", "wait", id, "--timeout", "3s", "--json"]);
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    let report: Value = serde_json::from_str(&stdout(&result)).unwrap();
+    assert_eq!(
+        report["targets"][0]["attempt_id"],
+        run["tasks"][0]["attempts"][0]["id"]
+    );
+    assert_eq!(report["reason"], "failed");
+    assert_eq!(json(&a.run(&["status", "--json"]))["slot_limit"], 1);
+    let a = AgentEnv::new("claude_run_failed", None).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["fails"]));
+    a.wait_state(&id, "idle");
+    let result = a.run(&["wait", &id, "--json"]);
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    assert_eq!(
+        json(&a.run(&["attention", "--json"]))["items"][0]["kind"],
+        "failed"
+    );
+}
+#[test]
+fn monitor_wait_all_and_any() {
+    let a = AgentEnv::new("claude_turn", None).with_workspace(None);
+    let first = created_id(&a.run_agent("claude", &["a"]));
+    let second = created_id(&a.run_agent("claude", &["b"]));
+    for mode in ["--all", "--any"] {
+        let result = json(&a.run(&["wait", &first, &second, mode, "--timeout", "3s", "--json"]));
+        assert_eq!(result["reason"], "succeeded");
+        assert_eq!(result["targets"].as_array().unwrap().len(), 2);
+    }
 }

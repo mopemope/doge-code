@@ -24,6 +24,12 @@ struct Cli {
 enum Command {
     /// Open the terminal UI (the default without a subcommand).
     Tui,
+    /// List requests, failed work and blocked run slots.
+    Attention,
+    /// Summarize agents, pending permissions and run capacity.
+    Status,
+    /// Wait for explicit results from one or more agents.
+    Wait(commands::monitor::Wait),
     /// Manage the background daemon.
     Daemon {
         #[command(subcommand)]
@@ -93,6 +99,9 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         None | Some(Command::Tui) => run_tui(cli.json).await,
+        Some(Command::Status) => commands::monitor::overview(false, cli.json).await,
+        Some(Command::Attention) => commands::monitor::overview(true, cli.json).await,
+        Some(Command::Wait(args)) => commands::monitor::wait(args, cli.json).await,
         Some(Command::Daemon { command }) => commands::daemon::run(command, cli.json).await,
         Some(Command::Project { command }) => commands::project::run(command, cli.json).await,
         Some(Command::Workspace { command }) => commands::workspace::run(command, cli.json).await,

@@ -218,6 +218,11 @@ pub struct ScheduleListResult {
 /// Listing omits prompt bodies and history, which can be fetched with `schedule.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleListEntry {
+    /// Most recent consecutive skipped, missed or failed firings.
+    #[serde(default)]
+    pub consecutive_issues: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_issue_at: Option<i64>,
     pub id: ScheduleId,
     pub name: Option<String>,
     pub target: ScheduleTarget,

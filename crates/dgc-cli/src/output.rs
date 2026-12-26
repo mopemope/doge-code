@@ -661,6 +661,15 @@ pub(crate) fn review_summary(review: &dgc_protocol::review::Review) -> Vec<Strin
     lines
 }
 
+pub(crate) fn permission_kind(kind: dgc_protocol::model::PermissionKind) -> &'static str {
+    use dgc_protocol::model::PermissionKind;
+    match kind {
+        PermissionKind::Question => "question",
+        PermissionKind::Plan => "plan",
+        _ => "approval",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
