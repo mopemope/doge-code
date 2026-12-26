@@ -2672,3 +2672,161 @@ fn paging_runs_preserves_each_attempt_across_pages() {
     );
     assert_eq!(rows.last().unwrap(), &run);
 }
+
+#[test]
+fn operations_drain_preserves_pending_request_then_previews_resume() {
+    let (a, id, p) = start_permission_relay("claude_permission");
+    let result = a.run(&["daemon", "stop", "--drain", "1s"]);
+    assert_eq!(result.status.code(), Some(124), "{result:?}");
+    assert_eq!(a.wait_permission(&id)["id"], p["id"]);
+    assert_success(&a.run(&["permit", "allow", p["id"].as_str().unwrap()]));
+    a.wait_state(&id, "idle");
+    assert_success(&a.run(&["daemon", "stop", "--drain", "3s"]));
+    assert!(!a.env.paths.socket.exists());
+    assert!(!a.run(&["resume", "--all"]).status.success());
+    let report = json(&a.run(&["resume", "--all", "--dry-run", "--json"]));
+    assert_eq!(report["candidates"][0]["agent_id"], id);
+    assert_eq!(a.agent(&id)["state"], "stopped");
+}
+
+#[test]
+fn operations_archive_preview_checks_both_bases_without_archiving() {
+    let (a, path) = AgentEnv::new("claude_turn", None).with_worktree_workspace();
+    let repo = a.env.dir.path().join("repo");
+    let agent = created_id(&a.run_agent("claude", &["verify preview"]));
+    a.wait_state(&agent, "idle");
+    let args = [
+        "workspace",
+        "archive",
+        &a.workspace,
+        "--dry-run",
+        "--into",
+        "refs/heads/main",
+        "--json",
+    ];
+    assert_eq!(json(&a.run(&args))["allowed"], true);
+    assert_eq!(a.agent(&agent)["state"], "idle");
+    git(&path, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    assert_eq!(
+        json(&a.run(&args))["comparison"]["clean_and_reachable"],
+        false
+    );
+    git(&repo, &["merge", "--ff-only", "agent-work"]);
+    let after = json(&a.run(&args));
+    assert_eq!(after["allowed"], false);
+    assert_eq!(after["comparison"]["clean_and_reachable"], true);
+    fs::write(path.join("untracked"), "keep").unwrap();
+    let dirty = json(&a.run(&args));
+    assert_eq!(dirty["comparison"]["clean_and_reachable"], false);
+    assert!(dirty["reason"].as_str().unwrap().contains("uncommitted"));
+    assert!(
+        !a.run(&["workspace", "archive", &a.workspace, "--into", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        !a.run(&["workspace", "archive", &a.workspace, "--dry-run", "--force"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(path.join("untracked")).unwrap(), "keep");
+    assert_success(&a.run(&["workspace", "path", &a.workspace]));
+}
+
+#[test]
+fn operations_file_input_and_filters_preserve_newlines() {
+    let a = AgentEnv::new("claude_turn", None).with_workspace(None);
+    let prompt = a.env.dir.path().join("task.md");
+    fs::write(&prompt, "first line\n日本語\n").unwrap();
+    let file = prompt.to_str().unwrap();
+    assert!(
+        !a.run_agent("claude", &["--file", file, "oops"])
+            .status
+            .success()
+    );
+    let id = created_id(&a.run_agent("claude", &["--file", file]));
+    a.wait_state(&id, "idle");
+    assert_eq!(a.agent(&id)["title"], "first line");
+    let rows = json(&a.run(&[
+        "ls",
+        "--workspace",
+        &a.workspace,
+        "--state",
+        "idle",
+        "--json",
+    ]));
+    assert_eq!(rows["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        json(&a.run(&["ls", "--state", "running", "--json"]))["agents"],
+        serde_json::json!([])
+    );
+    let logs = stdout(&a.run(&["logs", &id, "--json"]));
+    assert!(
+        logs.lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .any(|e| e["kind"]["text"] == "first line\n日本語\n")
+    );
+    fs::write(&prompt, [0xff]).unwrap();
+    assert!(!a.run(&["send", &id, "--file", file]).status.success());
+    assert_eq!(a.agent(&id)["state"], "idle");
+}
+
+#[test]
+fn operations_send_stdin_and_follow() {
+    let (a, id, request) = start_permission_relay("claude_queue");
+    let mut cmd = a.env.command(&["send", &id, "--file", "-", "--follow"]);
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"second").unwrap();
+    assert_success(&a.run(&["permit", "allow", request["id"].as_str().unwrap()]));
+    let out = child.wait_with_output().unwrap();
+    assert_success(&out);
+    assert!(stdout(&out).contains("drained"), "{out:?}");
+}
+
+#[test]
+fn operations_run_filter_and_wait_preserve_pending_and_queued_tasks() {
+    let a = AgentEnv::new("claude_permit_plan", None);
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&a.env.paths.config_file)
+            .unwrap(),
+        "run_concurrency = 1"
+    )
+    .unwrap();
+    let project = parallel_project(&a);
+    let receipt = parallel_start(&a, &project, "observe");
+    let id = receipt["id"].as_str().unwrap();
+    let start = parallel_wait(&a, id, &["waiting_permission", "queued"]);
+    let rows = json(&a.run(&["runs", "ls", "--project", &project, "--json"]));
+    assert_eq!(rows["runs"][0]["id"], id);
+    let other = dgc_protocol::ids::ProjectId::generate();
+    assert_eq!(
+        json(&a.run(&["runs", "ls", "--project", other.as_str(), "--json"]))["runs"],
+        serde_json::json!([])
+    );
+    let result = a.run(&["runs", "wait", id, "--json", "--timeout", "3s"]);
+    assert_eq!(result.status.code(), Some(4));
+    let report: Value = serde_json::from_str(&stdout(&result)).unwrap();
+    assert_eq!(report["targets"][1]["status"], "queued");
+    let items = json(&a.run(&["attention", "--json"]));
+    assert!(
+        items["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "capacity")
+    );
+    assert_eq!(
+        a.run(&["daemon", "stop", "--drain", "1s"]).status.code(),
+        Some(124)
+    );
+    assert_eq!(
+        parallel_wait(&a, id, &["waiting_permission", "queued"]),
+        start
+    );
+}

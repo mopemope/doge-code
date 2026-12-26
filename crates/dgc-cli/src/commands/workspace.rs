@@ -52,6 +52,12 @@ pub enum WorkspaceCommand {
         /// uncommitted changes or commits.
         #[arg(long)]
         force: bool,
+        /// Show archive checks without stopping scripts or agents.
+        #[arg(long, conflicts_with = "force")]
+        dry_run: bool,
+        /// Additionally check reachability from REF without changing the archive base.
+        #[arg(long, requires = "dry_run")]
+        into: Option<String>,
     },
 }
 
@@ -114,7 +120,48 @@ pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
                 }
             }
         }
-        WorkspaceCommand::Archive { id, force } => {
+        WorkspaceCommand::Archive {
+            id,
+            dry_run: true,
+            into,
+            ..
+        } => {
+            use dgc_protocol::methods::{ArchivePreviewParams, WORKSPACE_ARCHIVE_PREVIEW};
+            let p: serde_json::Value = client
+                .call(
+                    WORKSPACE_ARCHIVE_PREVIEW,
+                    &ArchivePreviewParams { id, into },
+                )
+                .await?;
+            if json {
+                write_line!("{}", output::escape_json_line(&p.to_string()))?;
+            } else {
+                let field = |v: &serde_json::Value| output::escape_line(v.as_str().unwrap_or("-"));
+                write_line!("Dry run  {}  {}", field(&p["id"]), field(&p["path"]))?;
+                write_line!(
+                    "Recorded base {}  allowed {}  worktree {}  branch {} ({})",
+                    field(&p["base"]),
+                    p["allowed"] == true,
+                    field(&p["worktree"]),
+                    field(&p["branch"]),
+                    field(&p["branch_action"])
+                )?;
+                if p["reason"].is_string() {
+                    write_line!("{}", field(&p["reason"]))?;
+                }
+                let comparison = &p["comparison"];
+                if !comparison.is_null() {
+                    write_line!(
+                        "Comparison only  {} @ {}  clean and reachable {}  {}",
+                        field(&comparison["into"]),
+                        field(&comparison["commit"]),
+                        comparison["clean_and_reachable"] == true,
+                        field(&comparison["reason"])
+                    )?;
+                }
+            }
+        }
+        WorkspaceCommand::Archive { id, force, .. } => {
             let result: WorkspaceArchiveResult = client
                 .call(WORKSPACE_ARCHIVE, &WorkspaceArchiveParams { id, force })
                 .await?;

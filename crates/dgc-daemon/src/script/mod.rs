@@ -447,6 +447,14 @@ impl ScriptManager {
         })
     }
 
+    pub(crate) fn running_count(&self) -> usize {
+        self.runs()
+            .values()
+            .flat_map(|runs| runs.values())
+            .filter(|r| r.running())
+            .count()
+    }
+
     pub(crate) fn has_running(&self, id: &WorkspaceId) -> bool {
         self.runs()
             .get(id)

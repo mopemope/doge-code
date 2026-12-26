@@ -37,7 +37,11 @@ pub enum DaemonCommand {
     /// Start the daemon in the background unless it is already running.
     Start,
     /// Ask the daemon to shut down.
-    Stop,
+    Stop {
+        /// Wait for work and permissions to settle, up to this duration.
+        #[arg(long,value_parser=super::monitor::duration)]
+        drain: Option<Duration>,
+    },
     /// Show daemon status, starting the daemon if needed.
     Status,
 }
@@ -51,7 +55,7 @@ pub async fn run(command: DaemonCommand, json: bool) -> CliResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         DaemonCommand::Start => start(&paths).await,
-        DaemonCommand::Stop => stop(&paths).await,
+        DaemonCommand::Stop { drain } => stop(&paths, drain).await,
         DaemonCommand::Status => status(&paths, json).await,
     }
 }
@@ -142,12 +146,44 @@ async fn status(paths: &DaemonPaths, json: bool) -> CliResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn stop(paths: &DaemonPaths) -> CliResult<ExitCode> {
+async fn stop(paths: &DaemonPaths, drain: Option<Duration>) -> CliResult<ExitCode> {
     match Client::connect(paths).await {
         Ok(mut client) => {
-            let _: serde_json::Value = client.call(DAEMON_SHUTDOWN, &serde_json::json!({})).await?;
+            if let Some(limit) = drain {
+                let started = Instant::now();
+                let mut previous = serde_json::Value::Null;
+                loop {
+                    let state: serde_json::Value = tokio::time::timeout(
+                        limit.saturating_sub(started.elapsed()),
+                        client.call(dgc_protocol::methods::DAEMON_DRAIN, &serde_json::json!({})),
+                    )
+                    .await
+                    .map_err(|_| "drain response timed out. Shutdown status unknown")??;
+                    if state["ready"] == true {
+                        break;
+                    }
+                    if state != previous {
+                        eprintln!(
+                            "waiting for idle  {}",
+                            output::escape_line(&state.to_string())
+                        );
+                        previous = state;
+                    }
+                    let left = limit.saturating_sub(started.elapsed());
+                    tokio::time::sleep(left.min(Duration::from_millis(250))).await;
+                    if started.elapsed() >= limit {
+                        eprintln!("drain timed out. Daemon left running");
+                        return Ok(ExitCode::from(124));
+                    }
+                }
+            } else {
+                let _: serde_json::Value =
+                    client.call(DAEMON_SHUTDOWN, &serde_json::json!({})).await?;
+            }
         }
-        Err(ClientError::VersionMismatch { .. }) => terminate_running_daemon(&paths.state_dir)?,
+        Err(ClientError::VersionMismatch { .. }) if drain.is_none() => {
+            terminate_running_daemon(&paths.state_dir)?
+        }
         Err(err) if err.is_not_running() => {
             write_line!("daemon is not running")?;
             return Ok(ExitCode::SUCCESS);

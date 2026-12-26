@@ -42,6 +42,8 @@ macro_rules! rpc_methods {
 rpc_methods! {
     Hello => HELLO = "hello",
     DaemonStatus => DAEMON_STATUS = "daemon.status",
+    DaemonDrain => DAEMON_DRAIN = "daemon.drain",
+    WorkspaceArchivePreview => WORKSPACE_ARCHIVE_PREVIEW = "workspace.archivePreview",
     DaemonShutdown => DAEMON_SHUTDOWN = "daemon.shutdown",
     ProjectAdd => PROJECT_ADD = "project.add",
     ProjectList => PROJECT_LIST = "project.list",
@@ -141,6 +143,12 @@ pub struct WorkspaceListResult {
     pub workspaces: Vec<Workspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivePreviewParams {
+    pub id: WorkspaceId,
+    pub into: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

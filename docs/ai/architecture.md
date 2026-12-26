@@ -210,6 +210,8 @@ when full. It holds the per-workspace start gate, then the script start gate
 for final checkout checks and registration. The ledger lock never spans Git
 or an await. Run agents are one-turn roots with dgc MCP disabled. A retry
 requires a confirmed failure and rechecks the same clean branch and commit.
+If all earlier attempts failed at worktree creation and no workspace record
+exists, an explicit retry may repeat setup from the pinned commit.
 
 The server routes agent resume through the dispatcher to identify run agents
 across all attempts, including superseded ones. Retry reservation, dispatch,
@@ -221,7 +223,19 @@ copies it into the process record. Recovery needs matching evidence for
 this launch to clear the reservation. The original turn and result stay
 intact. Standalone agents keep their existing workspace read gate.
 
-`run.list` returns one run per page with sibling cursors and omits prompt bodies.
+`run.list` returns one run by default. Batch requests include additional
+runs up to a byte budget. The older cursor points to the first unsent run.
+Neither response includes prompt bodies. `workspace.list` uses an exclusive
+ID cursor or an exact ID. The CLI and TUI share the paged client helper.
+Event pages seek to an earlier valid sequence boundary per retained file.
+An undecodable probe falls back to sequential scanning.
+
+`daemon.drain` and `workspace.archivePreview` are user-only. A drain probe
+excludes agent submissions, scheduled launches and Run dispatch while
+checking for work and flushing a successful shutdown response. Only the
+successful idle check triggers shutdown. Archive previews share the removal
+checks and never enter the archive handler. A separate comparison ref
+cannot replace a stored base for deletion.
 
 For worktree runs the actor scopes a spawn observer to the provider startup
 future. In `spawn_registry` a close-on-exec pipe reports the child's process

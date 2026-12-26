@@ -30,7 +30,10 @@ pub enum Command {
         timeout: Option<std::time::Duration>,
     },
     /// List runs, newest first.
-    Ls,
+    Ls {
+        #[arg(long)]
+        project: Option<ProjectId>,
+    },
     /// Show task and attempt history.
     Show { id: RunId },
     /// Stop only the current attempt of one task.
@@ -67,7 +70,11 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         Command::Retry { id, attempt } => {
             (RUN_RETRY, serde_json::to_value(RunAction { id, attempt })?)
         }
-        Command::Show { .. } | Command::Ls => {
+        Command::Show { .. } | Command::Ls { .. } => {
+            let filter = match &command {
+                Command::Ls { project } => project.clone(),
+                _ => None,
+            };
             let mut id = match command {
                 Command::Show { id } => Some(id),
                 _ => None,
@@ -88,6 +95,9 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
                     return Err("run cursor did not advance".into());
                 }
                 for run in page.run.into_iter().chain(page.more) {
+                    if filter.as_ref().is_some_and(|p| p != &run.origin.project_id) {
+                        continue;
+                    }
                     if json {
                         runs.push(run);
                     } else {

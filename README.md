@@ -105,6 +105,13 @@ with status 1 without recording trust.
   it in the background in a new session and returns once it answers.
 - `start` starts it in the background unless it is already running; `stop` asks
   it to shut down and waits until it has released its socket and lock.
+- `dgc daemon stop --drain 10m` waits for running or starting agents,
+  pending permissions, unfinished Run tasks and running scripts. It prints
+  changing counts to stderr. Other clients can keep working while it waits.
+  On a busy timeout it leaves the daemon running and exits 124. Once idle,
+  the usual shutdown and socket/lock wait apply. A protocol mismatch stops
+  the drain request without terminating an older daemon. If the reply
+  itself times out, shutdown status is unknown.
 - `status` (starting the daemon if needed) shows its pid, protocol version,
   start time, containment mode, the `PATH` it runs with, and each provider's
   path and version (`tested` / `untested`, or `not found`).
@@ -156,6 +163,14 @@ workspaces.
   `--base`, default `HEAD`) under `<worktrees>/<repo>-<id>/<slug>`.
 - `ls` lists active workspaces.
 
+Use `dgc workspace archive ID --dry-run [--into refs/heads/main]` first.
+This read-only check leaves scripts and agents running. It shows the path,
+recorded base, removal decision and whether Git would be asked to delete
+the branch safely. With `--into`, the comparison separately checks the work
+against the specified ref. A clean and merged comparison does not authorize
+deletion. Check `allowed` in JSON for the recorded-base decision. The real
+archive checks again. Preview cannot be combined with `--force`.
+
 Archiving a workspace stops its scripts before checking worktree safety. If
 that check refuses the archive, the scripts stay stopped and the agents
 remain unchanged. If the check passes, dgc archives the agents. For a worktree
@@ -199,6 +214,7 @@ the original checkout are excluded.
 dgc runs start --project "$PROJECT" --base refs/heads/main --provider claude \
   --request-id review-42 --task 'Check the CLI help' --task 'Review the parser'
 dgc runs ls
+dgc runs ls --project "$PROJECT"
 dgc runs show "$RUN"
 dgc runs show "$RUN" --json
 dgc runs stop "$RUN" "$ATTEMPT"
@@ -359,6 +375,20 @@ dgc runs wait "$RUN" --timeout 30m --json
 
 ## Agents
 
+- `run` and `send` accept `--file PATH` or `--file -` (standard input)
+  in place of positional text. The file must contain nonempty UTF-8.
+  Newlines are preserved. The encoded request must fit the 1 MiB frame.
+- `dgc send ID --file task.md --follow` prints the send receipt and follows
+  new events until the agent settles, with the same idle exit rule as
+  `run --follow`. This is an agent stream. Queued, interrupted and steered
+  messages may share it. Use `wait` to check the latest outcome.
+- `dgc ls --workspace WS --state waiting_permission` filters the agent list.
+  Either option can be used alone. `--state archived` includes archived agents.
+- After restarting, `dgc resume --all --dry-run` lists stopped and failed
+  agents to inspect. It never starts agents. Run constraints, provider
+  availability and queued input still need review before `resume ID`.
+  Bulk resume without a preview is unavailable.
+
 - `dgc run --workspace ID [--provider claude|codex] [--profile NAME] [--model M] [--mode MODE]
   [--title T] [--mcp] [--follow] PROMPT` starts an agent and prints its id (`--json`:
   the agent record). Supply a provider or a profile. The title defaults to the
@@ -387,7 +417,7 @@ dgc runs wait "$RUN" --timeout 30m --json
   `full-access`) let the provider act without asking: `run` always prints a
   `warning: ... auto-approve ...` line on stderr for them (also with `--json`),
   and `ls` marks such agents `auto-approve`.
-- `dgc ls [--all]` (archived agents only with `--all`), `dgc show ID`,
+- `dgc ls [--all]` (archived agents with `--all` or `--state archived`), `dgc show ID`,
   `dgc interrupt ID`, `dgc archive ID`, `dgc resume ID` (restarts a stopped or
   failed agent, reusing its provider session when available). For agents outside runs,
   resume sends the queued original prompt if the provider failed to start. A resumed

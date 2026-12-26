@@ -88,10 +88,18 @@ pub enum AgentCommand {
         #[arg(long)]
         follow: bool,
         /// The initial prompt.
-        prompt: String,
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        prompt: Option<String>,
+        /// Read the exact UTF-8 prompt from PATH, or - for stdin.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
     },
-    /// List agents (archived ones only with --all).
+    /// List agents, including archived ones with --all or --state archived.
     Ls {
+        #[arg(long)]
+        workspace: Option<WorkspaceId>,
+        #[arg(long,value_parser=["starting","running","waiting_permission","idle","stopped","failed","archived"])]
+        state: Option<String>,
         #[arg(long)]
         all: bool,
     },
@@ -103,7 +111,14 @@ pub enum AgentCommand {
         /// What to do when the agent is busy.
         #[arg(long, value_enum, default_value = "queue")]
         behavior: Behavior,
-        text: String,
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        text: Option<String>,
+        /// Read the exact UTF-8 message from PATH, or - for stdin.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Follow new events until the agent settles.
+        #[arg(long)]
+        follow: bool,
     },
     /// Stop the agent's running turn.
     Interrupt { id: AgentId },
@@ -123,7 +138,15 @@ pub enum AgentCommand {
         dry_run: bool,
     },
     /// Restart a stopped or failed agent from its provider session.
-    Resume { id: AgentId },
+    Resume {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<AgentId>,
+        /// Preview stopped and failed agents. Never resume them in bulk.
+        #[arg(long, requires = "dry_run")]
+        all: bool,
+        #[arg(long, requires = "all")]
+        dry_run: bool,
+    },
     /// Print the agent's events (with --follow, keep streaming new ones).
     Logs {
         id: AgentId,
@@ -136,6 +159,30 @@ pub enum AgentCommand {
         #[arg(long)]
         follow: bool,
     },
+}
+
+fn read_input(text: Option<String>, file: Option<std::path::PathBuf>) -> CliResult<String> {
+    use std::io::Read;
+    let Some(path) = file else {
+        return text.ok_or_else(|| "provide text or --file".into());
+    };
+    let reader: Box<dyn Read> = if path == std::path::Path::new("-") {
+        Box::new(std::io::stdin())
+    } else {
+        Box::new(std::fs::File::open(path)?)
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take(dgc_protocol::MAX_MESSAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > dgc_protocol::MAX_MESSAGE_BYTES {
+        return Err("input exceeds the RPC limit".into());
+    }
+    let input = String::from_utf8(bytes).map_err(|_| "expected UTF-8 input")?;
+    if input.trim().is_empty() {
+        return Err("empty input".into());
+    }
+    Ok(input)
 }
 
 pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
@@ -151,7 +198,9 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             mcp,
             follow,
             prompt,
+            file,
         } => {
+            let prompt = read_input(prompt, file)?;
             let title = title.unwrap_or_else(|| default_title(&prompt));
             let params = AgentCreateParams {
                 workspace_id: workspace,
@@ -180,15 +229,23 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
                 return follow_until_settled(&agent.id, json).await;
             }
         }
-        AgentCommand::Ls { all } => {
-            let agents = list_agents(
+        AgentCommand::Ls {
+            all,
+            workspace,
+            state,
+        } => {
+            let mut agents = list_agents(
                 &mut client,
                 AgentListParams {
-                    include_archived: all,
+                    workspace_id: workspace,
+                    include_archived: all || state.as_deref() == Some("archived"),
                     ..AgentListParams::default()
                 },
             )
             .await?;
+            if let Some(state) = state {
+                agents.retain(|a| output::state_name(a.state) == state);
+            }
             if json {
                 let result = serde_json::json!({"agents": agents});
                 write_line!("{}", output::escape_json_line(&result.to_string()))?;
@@ -217,9 +274,21 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
                 )?;
             }
         }
-        AgentCommand::Send { id, behavior, text } => {
+        AgentCommand::Send {
+            id,
+            behavior,
+            text,
+            file,
+            follow,
+        } => {
+            let text = read_input(text, file)?;
+            let since = if follow {
+                latest_seq(&mut client, &id).await?
+            } else {
+                0
+            };
             let params = AgentSendParams {
-                agent_id: id,
+                agent_id: id.clone(),
                 text,
                 behavior: behavior.into(),
             };
@@ -230,6 +299,26 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
                 let outcome: SendOutcome = serde_json::from_value(result["outcome"].clone())?;
                 write_line!("{}", output::outcome_name(outcome))?;
             }
+            if follow {
+                // An earlier turn may have settled between sampling the log and
+                // accepting this send. Only stop at or beyond the receipt.
+                let watermark = latest_seq(&mut client, &id).await?;
+                // A fast provider can already be idle, with later metadata
+                // after its last state event. Do not wait for a future turn.
+                let current: Agent = client
+                    .call(AGENT_GET, &AgentIdParams { id: id.clone() })
+                    .await?;
+                if settled(current.state) {
+                    print_history(&mut client, &id, since, json).await?;
+                    return Ok(if current.state == AgentState::Idle {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    });
+                }
+                drop(client);
+                return follow_settlement(&id, json, since, watermark).await;
+            }
         }
         AgentCommand::Interrupt { id } => {
             let result: Value = client.call(AGENT_INTERRUPT, &AgentIdParams { id }).await?;
@@ -239,10 +328,54 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             let agent: Agent = client.call(AGENT_ARCHIVE, &AgentIdParams { id }).await?;
             print_agent(&agent, json)?;
         }
-        AgentCommand::Resume { id } => {
+        AgentCommand::Resume {
+            id: None,
+            all: true,
+            dry_run: true,
+        } => {
+            let mut candidates = list_agents(&mut client, AgentListParams::default()).await?;
+            candidates.retain(|a| matches!(a.state, AgentState::Stopped | AgentState::Failed));
+            if json {
+                let rows = candidates
+                    .iter()
+                    .map(|agent| {
+                        serde_json::json!({
+                            "agent_id":agent.id,
+                            "workspace_id":agent.workspace_id,
+                            "state":agent.state,
+                            "has_session":agent.provider_session_id.is_some(),
+                            "auto_approve":agent.auto_approve
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                write_line!("{}", serde_json::json!({"candidates":rows,"dry_run":true}))?;
+            } else {
+                write_line!("Review candidates only. Resume can send queued input.")?;
+                for a in candidates {
+                    write_line!(
+                        "{}  {}  {}  {}{}",
+                        a.id,
+                        a.workspace_id,
+                        output::state_name(a.state),
+                        if a.provider_session_id.is_some() {
+                            "session recorded"
+                        } else {
+                            "no session"
+                        },
+                        if a.auto_approve { "  auto-approve" } else { "" }
+                    )?;
+                }
+            }
+        }
+        AgentCommand::Resume {
+            id: Some(id),
+            all: false,
+            dry_run: false,
+        } => {
             let agent: Agent = client.call(AGENT_RESUME, &AgentIdParams { id }).await?;
             print_agent(&agent, json)?;
         }
+        AgentCommand::Resume { .. } => return Err("use resume ID or resume --all --dry-run".into()),
         AgentCommand::Purge {
             ids,
             archived_before,
@@ -396,6 +529,18 @@ async fn print_history(client: &mut Client, id: &AgentId, since: u64, json: bool
     }
 }
 
+async fn latest_seq(client: &mut Client, id: &AgentId) -> CliResult<u64> {
+    let params = AgentEventsParams {
+        agent_id: id.clone(),
+        since_seq: 0,
+        limit: 1,
+        tail: Some(1),
+    };
+    let mut result: Value = client.call(AGENT_EVENTS, &params).await?;
+    let events: Vec<AgentEvent> = serde_json::from_value(result["events"].take())?;
+    Ok(events.last().map_or(0, |e| e.seq))
+}
+
 /// Print one tail page and return its newest sequence for `--follow`.
 async fn print_tail(
     client: &mut Client,
@@ -436,15 +581,26 @@ fn settled(state: AgentState) -> bool {
 /// Stream the agent's events from the beginning until it settles; the exit
 /// status is 0 when it settled idle.
 pub(super) async fn follow_until_settled(id: &AgentId, json: bool) -> CliResult<ExitCode> {
+    follow_settlement(id, json, 0, 0).await
+}
+
+async fn follow_settlement(
+    id: &AgentId,
+    json: bool,
+    since: u64,
+    watermark: u64,
+) -> CliResult<ExitCode> {
     let state = follow_events(
         id,
-        0,
+        since,
         FollowOutput {
             json,
             suggested: false,
         },
         |event| match event.kind {
-            EventKind::StateChanged { state } if settled(state) => Some(state),
+            EventKind::StateChanged { state } if event.seq >= watermark && settled(state) => {
+                Some(state)
+            }
             _ => None,
         },
     )

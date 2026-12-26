@@ -105,6 +105,28 @@ impl Runs {
         self.agents.reconciled_runs()
     }
 
+    pub(crate) fn try_exclude_dispatch(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.admission.try_lock().ok()
+    }
+
+    pub(crate) fn unfinished_count(&self) -> Result<usize, AgentError> {
+        let queued = self
+            .records()?
+            .iter()
+            .filter(|r| r.origin.is_some())
+            .flat_map(|r| &r.tasks)
+            .filter(|t| {
+                t.attempts.last().is_some_and(|a| {
+                    matches!(
+                        a.state,
+                        AttemptState::Reserved | AttemptState::Starting | AttemptState::Running
+                    )
+                })
+            })
+            .count();
+        Ok(queued)
+    }
+
     fn slots(&self, runs: &[Run]) -> Vec<(dgc_protocol::ids::TaskId, Slot)> {
         let live = lock(&self.agents.shared.live);
         runs.iter()

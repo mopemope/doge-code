@@ -373,6 +373,10 @@ impl ScheduleManager {
         self.run_gate.write().await
     }
 
+    pub(crate) fn try_exclude_runs(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        self.run_gate.try_write().ok()
+    }
+
     pub async fn tick(&self, now: i64) {
         let mut runs = JoinSet::new();
         self.start_tick(now, None, &mut runs).await;
