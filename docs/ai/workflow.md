@@ -31,7 +31,7 @@ needed.
 |---|---|---|
 | Docs, development scripts, CI | `bash scripts/verify.sh guidance` | Review links and retained constraints; script tests run automatically |
 | Protocol types (`dgc-protocol`) | `cargo test --locked -p dgc-protocol` | `rust` (every crate consumes the types) |
-| Daemon: store, event log, workspaces, process, server | `cargo test --locked -p dgc-daemon` (narrow with `--test store`, `--test workspace`, `--test server`, ...) | `rust`; `macos` in CI for process/socket code |
+| Daemon: store, event log, workspaces, process, server | `cargo test --locked -p dgc-daemon` (narrow with `--test store`, `--test workspace`, `--test server`, ...) | `rust` (`macos` CI temporarily paused) |
 | Agent manager, provider adapters | `cargo test --locked -p dgc-daemon --test agent_manager --test claude_adapter --test codex_adapter` | `rust`; manual real-provider check recorded in PROGRESS when wire behavior changes |
 | Client (`dgc-client`) | `cargo test --locked -p dgc-client` | `rust` |
 | CLI commands and output | `cargo build --locked -p dgc-daemon --bin dgc-fake-provider && cargo test --locked -p dgc-cli --test agent_cli --test daemon_cli --test workspace_cli`, or `bash scripts/verify.sh test <name>` | `rust`; README for visible changes |
@@ -67,7 +67,8 @@ verification rather than guessing a pass. A compile or startup failure is report
 `FAIL (<code>)` like a test failure (the wrapper does not distinguish them) and
 never counts as a pass. Do not commit logs or user/environment values.
 
-CI owns platform-specific gates. Reuse passing checks until their inputs change;
+The macOS CI job is temporarily skipped. To run it locally on a Mac, use
+`bash scripts/verify.sh macos`. Reuse passing checks until their inputs change;
 guidance-only work does not require rebuilding unrelated Rust code. For Rust
 changes, full completion gates remain mandatory. Record any blocked gate.
 

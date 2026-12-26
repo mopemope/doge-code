@@ -23,6 +23,8 @@
 
 ## 現在の作業
 
+- 2026-12-26 ユーザーの指定で macOS の自動テストを一時停止。PR と push の CI では `test-macos-focused` のみスキップし、Linux の6ジョブは継続する。Mac での `bash scripts/verify.sh macos` は利用可能。PR #212 で一度発生した終了時スナップショット取得失敗の調査は保留。再開時は `.github/workflows/ci.yml` の当該ジョブの `if` 条件を外し、開発ガイドも戻す。
+
 - 2026-12-26 `codex/orchestrator-correctness` → `develop`（`135777b`）。キューの保存失敗と再開後の二重送信、監視コマンドの結果を調査。修正前に隔離した偽プロバイダーで、保存失敗時の送信と破棄成功の誤報、アーカイブ後の `wait` の誤成功、Run の再開失敗が `attention` に出ないケースを再現した。
   - daemon は履歴とキューを保存してから送信し、破棄の保存失敗時は置換を送らず停止。CLI はアーカイブ前の失敗を保持し、ターン開始前の再開失敗も表示。独立レビューと再レビューで、書き込み前の終了の区別、拒否後のキュー復元失敗時の結果保持、表示条件と復旧手順の記述を修正した。
   - Linux、Rust 1.99.0 で `bash scripts/verify.sh test recovery_guard`（送信中のランタイム破棄を含む7件）、`test unexpected_exit_emits_exited_once`（両アダプター2件）、`rust`（fmt、Clippy、1,140件成功、子プロセス用の3件は通常の実行対象外）を確認。実プロバイダーは未使用。

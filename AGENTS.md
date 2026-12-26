@@ -173,7 +173,7 @@ Add the dgc MCP launch arguments only when `AgentSpec.mcp` is set and keep other
   `bash scripts/verify.sh rust` (fmt check, warning-free Clippy, locked tests).
 - Docs and development-script changes: `bash scripts/verify.sh guidance`.
 - Dependency/MSRV changes also `msrv`; TUI or dependency graph changes also
-  `tui-deps`; `macos` (CI, or on a Mac) runs the whole workspace suite on macOS.
+  `tui-deps`. The `macos` suite can run manually on a Mac while its CI job is paused.
 - Reuse passed checks until relevant files change. Report command, result and
   blocked checks; blocked checks are not passes. Real-provider checks are
   manual (login, tokens) and recorded in PROGRESS.
