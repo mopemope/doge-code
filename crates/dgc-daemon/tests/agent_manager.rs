@@ -40,7 +40,7 @@ use dgc_protocol::model::{
     Resolution, SendBehavior, SendOutcome, Workspace, WorkspaceState,
 };
 use tempfile::{TempDir, tempdir};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -59,6 +59,7 @@ enum Call {
 
 /// The test's end of one started session.
 struct SessionHandle {
+    next_send_error: Arc<Mutex<Option<oneshot::Receiver<ProviderError>>>>,
     turn: Arc<Mutex<Option<dgc_protocol::ids::TurnId>>>,
     spec: AgentSpec,
     events: mpsc::Sender<ProviderEvent>,
@@ -70,6 +71,13 @@ struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// Hold the next send in flight until the test chooses its failure.
+    fn delay_next_send(&self) -> oneshot::Sender<ProviderError> {
+        let (tx, rx) = oneshot::channel();
+        *self.next_send_error.lock().unwrap() = Some(rx);
+        tx
+    }
+
     async fn emit(&self, mut event: ProviderEvent) {
         if let ProviderEvent::TurnCompleted { turn_id, .. } = &mut event
             && turn_id.is_none()
@@ -151,8 +159,10 @@ impl ProviderAdapter for ScriptedAdapter {
                 (None, None)
             };
             let turn = Arc::new(Mutex::new(None));
+            let next_send_error = Arc::new(Mutex::new(None));
             self.sessions
                 .send(SessionHandle {
+                    next_send_error: next_send_error.clone(),
                     turn: turn.clone(),
                     spec,
                     events: events_tx.clone(),
@@ -162,6 +172,7 @@ impl ProviderAdapter for ScriptedAdapter {
                 })
                 .map_err(|_| ProviderError::Spawn("test gone".to_owned()))?;
             Ok(Box::new(ScriptedSession {
+                next_send_error,
                 fault_dir: self.fault_dir.clone(),
                 turn,
                 steer_supported: self.steer_supported,
@@ -178,6 +189,7 @@ impl ProviderAdapter for ScriptedAdapter {
 }
 
 struct ScriptedSession {
+    next_send_error: Arc<Mutex<Option<oneshot::Receiver<ProviderError>>>>,
     fault_dir: Option<std::path::PathBuf>,
     turn: Arc<Mutex<Option<dgc_protocol::ids::TurnId>>>,
     steer_supported: bool,
@@ -207,6 +219,10 @@ impl ProviderSession for ScriptedSession {
         *self.turn.lock().unwrap() = turn_id;
         Box::pin(async move {
             self.record(Call::SendUser(text.to_owned()))?;
+            let reply = self.next_send_error.lock().unwrap().take();
+            if let Some(reply) = reply {
+                return Err(reply.await.expect("send error"));
+            }
             if let Some(dir) = self.fault_dir.take() {
                 std::fs::rename(&dir, dir.with_file_name("offline")).unwrap();
             }
@@ -422,14 +438,16 @@ impl Harness {
             .collect()
     }
 
-    fn queue_texts(&self, id: &AgentId) -> Vec<String> {
-        let path = self
-            .paths
+    fn queue_path(&self, id: &AgentId) -> std::path::PathBuf {
+        self.paths
             .state_dir
             .join("agents")
             .join(id.as_str())
-            .join("queue.json");
-        let bytes = std::fs::read(&path).expect("queue.json exists");
+            .join("queue.json")
+    }
+
+    fn queue_texts(&self, id: &AgentId) -> Vec<String> {
+        let bytes = std::fs::read(self.queue_path(id)).expect("queue.json exists");
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("queue json");
         assert_eq!(v["version"], 1);
         v["items"]
@@ -2805,6 +2823,189 @@ async fn a_huge_prompt_is_stored_in_bounded_chunks() {
     }
     assert!(texts.len() >= 16, "{} user chunks", texts.len());
     assert_eq!(texts.concat(), format!("{prompt}{followup}"));
+}
+
+#[tokio::test]
+async fn recovery_guard_queue_write_error_prevents_dispatch() {
+    let mut h = Harness::new(DEFAULT);
+    let (agent, mut session) = h.running("first").await;
+    h.send(&agent.id, "later", SendBehavior::Queue).await;
+    let path = h.queue_path(&agent.id);
+    let backup = path.with_extension("backup");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    session.emit(turn_completed()).await;
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    h.wait_state(&agent.id, AgentState::Failed).await;
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    h.manager.resume(&agent.id).await.unwrap();
+    let mut resumed = h.next_session().await;
+    assert_eq!(resumed.next_call().await, Call::SendUser("later".into()));
+    resumed.emit(turn_completed()).await;
+    h.wait_state(&agent.id, AgentState::Idle).await;
+    assert!(h.queue_texts(&agent.id).is_empty());
+}
+
+#[tokio::test]
+async fn recovery_guard_resume_retries_only_unaccepted_queue_heads() {
+    use dgc_protocol::event::TurnOutcome;
+
+    for (error, retry) in [
+        (ProviderError::Protocol("request rejected".into()), true),
+        (ProviderError::AmbiguousTurn, true),
+        (ProviderError::ExitedBeforeSend, true),
+        (ProviderError::TimedOut("send_user"), false),
+        (ProviderError::Io("lost response".into()), false),
+        (ProviderError::Exited, false),
+    ] {
+        let mut h = Harness::new(DEFAULT);
+        let (agent, mut session) = h.running("first").await;
+        for text in ["second", "third"] {
+            h.send(&agent.id, text, SendBehavior::Queue).await;
+        }
+        session.delay_next_send().send(error).unwrap();
+        session.emit(turn_completed()).await;
+        assert_eq!(session.next_call().await, Call::SendUser("second".into()));
+        h.wait_state(&agent.id, AgentState::Failed).await;
+        let (remaining, outcome) = if retry {
+            (vec!["second", "third"], TurnOutcome::Failed)
+        } else {
+            (vec!["third"], TurnOutcome::Unknown)
+        };
+        assert_eq!(h.queue_texts(&agent.id), remaining);
+        let events = h.events(&agent.id);
+        assert!(events.contains(&EventKind::TurnCompleted {
+            outcome,
+            usage: None
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, EventKind::UserMessage { text, .. } if text == "second"))
+        );
+        h.manager.resume(&agent.id).await.unwrap();
+        let mut resumed = h.next_session().await;
+        for text in remaining {
+            assert_eq!(resumed.next_call().await, Call::SendUser(text.into()));
+            resumed.emit(turn_completed()).await;
+        }
+        h.wait_state(&agent.id, AgentState::Idle).await;
+        assert!(h.queue_texts(&agent.id).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn recovery_guard_rejection_survives_queue_restore_failure() {
+    let mut h = Harness::new(DEFAULT);
+    let (agent, mut session) = h.running("first").await;
+    h.send(&agent.id, "second", SendBehavior::Queue).await;
+    let reply = session.delay_next_send();
+    session.emit(turn_completed()).await;
+    assert_eq!(session.next_call().await, Call::SendUser("second".into()));
+    let path = h.queue_path(&agent.id);
+    std::fs::rename(&path, path.with_extension("backup")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    reply
+        .send(ProviderError::Protocol("request rejected".into()))
+        .unwrap();
+    let failed = h.wait_state(&agent.id, AgentState::Failed).await;
+    let message = failed.last_error.unwrap();
+    assert!(
+        message.contains("request rejected") && message.contains("queue.json"),
+        "{message}"
+    );
+    assert!(h.events(&agent.id).contains(&EventKind::TurnCompleted {
+        outcome: dgc_protocol::event::TurnOutcome::Failed,
+        usage: None,
+    }));
+}
+
+#[test]
+fn recovery_guard_crash_during_queued_send_never_replays_the_head() {
+    let mut h = Harness::new(DEFAULT);
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let rt = runtime();
+    let (id, reply) = rt.block_on(async {
+        let (agent, mut session) = h.running("first").await;
+        for text in ["second", "third"] {
+            h.send(&agent.id, text, SendBehavior::Queue).await;
+        }
+        let reply = session.delay_next_send();
+        session.emit(turn_completed()).await;
+        assert_eq!(session.next_call().await, Call::SendUser("second".into()));
+        (agent.id, reply)
+    });
+    // Lose the actor between the provider receiving the input and replying.
+    drop(rt);
+    assert!(reply.is_closed());
+    let (tx, rx) = mpsc::unbounded_channel();
+    h.manager = new_manager(&h.store, &h.paths, DEFAULT, tx, DaemonConfig::default());
+    h.sessions = rx;
+    h.manager.recover_on_startup().unwrap();
+    assert!(h.events(&id).contains(&EventKind::TurnCompleted {
+        outcome: dgc_protocol::event::TurnOutcome::Unknown,
+        usage: None,
+    }));
+    assert_eq!(h.queue_texts(&id), ["third"]);
+    runtime().block_on(async {
+        h.manager.resume(&id).await.unwrap();
+        let mut resumed = h.next_session().await;
+        assert_eq!(resumed.next_call().await, Call::SendUser("third".into()));
+        resumed.emit(turn_completed()).await;
+        h.wait_state(&id, AgentState::Idle).await;
+    });
+}
+
+#[tokio::test]
+async fn recovery_guard_failed_queue_discard_rejects_interrupt_and_replacement() {
+    for behavior in [
+        None,
+        Some(SendBehavior::Interrupt),
+        Some(SendBehavior::Steer),
+    ] {
+        let mut h = Harness::new(Options {
+            steer_supported: false,
+            ..DEFAULT
+        });
+        let (agent, mut session) = h.running("first").await;
+        h.send(&agent.id, "later", SendBehavior::Queue).await;
+        let path = h.queue_path(&agent.id);
+        std::fs::rename(&path, path.with_extension("backup")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let result = match behavior {
+            None => h.manager.interrupt(&agent.id).await,
+            Some(behavior) => h
+                .manager
+                .send(AgentSendParams {
+                    agent_id: agent.id.clone(),
+                    text: "replacement".into(),
+                    behavior,
+                })
+                .await
+                .map(drop),
+        };
+        assert!(
+            matches!(result, Err(AgentError::Storage(_))),
+            "{behavior:?}: {result:?}"
+        );
+        if behavior == Some(SendBehavior::Steer) {
+            assert_eq!(session.next_call().await, Call::Steer("replacement".into()));
+        }
+        assert_eq!(session.next_call().await, Call::Interrupt);
+        assert_eq!(session.next_call().await, Call::Shutdown);
+        h.wait_state(&agent.id, AgentState::Failed).await;
+        assert!(
+            !h.events(&agent.id)
+                .iter()
+                .any(|e| matches!(e, EventKind::QueueDiscarded { .. }))
+        );
+    }
 }
 
 #[tokio::test]

@@ -1147,8 +1147,10 @@ async fn codex_unexpected_exit_emits_exited_once() {
         .await
         .expect("event channel stayed open after Exited");
     assert!(rest.is_none(), "{rest:?}");
-    // The session is gone: methods fail instead of hanging.
-    assert!(session.send_user(PONG).await.is_err());
+    assert!(matches!(
+        session.send_user(PONG).await,
+        Err(ProviderError::ExitedBeforeSend)
+    ));
 }
 
 /// AgentManager with only the Codex adapter, and one active workspace.

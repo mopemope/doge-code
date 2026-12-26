@@ -254,6 +254,7 @@ pub(super) async fn run_actor(
             actor.session.send_turn(actor.active.clone(), &prompt),
         )
         .await
+        .map_err(provider)
         .map(|()| true),
         Start::Resume => actor.send_next_queued().await,
         Start::Review {
@@ -280,6 +281,7 @@ pub(super) async fn run_actor(
                 actor.session.send_turn(Some(turn.clone()), &prompt),
             )
             .await
+            .map_err(provider)
             .map(|()| {
                 actor.record_turn_start(turn, prompt, SendBehavior::Queue);
                 true
@@ -317,9 +319,13 @@ pub(super) async fn run_actor(
         }
         Ok(false) => actor.set_state(AgentState::Idle),
         Err(err) => {
-            actor.fail(err.to_string()).await;
+            let message = match &err {
+                AgentError::Provider(message) => message.clone(),
+                _ => err.to_string(),
+            };
+            actor.fail(message).await;
             if let Some(started) = started {
-                let _ = started.send(Err(provider(err)));
+                let _ = started.send(Err(err));
             }
             return;
         }
@@ -374,7 +380,7 @@ struct Actor {
     /// An exit seen while draining events after an interrupt; handled by
     /// the main loop before anything else.
     deferred_exit: Option<(bool, String)>,
-    /// A fatal provider error to apply after answering the current command.
+    /// A fatal session or queue error to apply after answering the current command.
     wedged: Option<String>,
     /// Disabled for an unsuccessful or interrupted scheduled turn.
     archive_when_done: bool,
@@ -518,38 +524,64 @@ impl Actor {
         Flow::Stop
     }
 
-    /// Send the head of the queue as a new turn. `Ok(false)` when empty; the
-    /// item stays queued if sending fails.
-    async fn send_next_queued(&mut self) -> Result<bool, ProviderError> {
-        let Some(item) = self.queue.front().cloned() else {
+    /// Record the attempted turn before removing the only queued copy. A
+    /// crash after dequeue leaves an identifiable turn for startup recovery,
+    /// never an accepted prompt that resume would dispatch a second time.
+    async fn send_next_queued(&mut self) -> Result<bool, AgentError> {
+        let Some(item) = self.queue.pop_front() else {
             return Ok(false);
         };
         let turn = TurnId::generate();
-        bounded(
+        self.active = Some(turn.clone());
+        self.shared
+            .emit_turn_start(&self.agent.id, turn.clone(), &item.text, item.behavior)?;
+        if let Err(err) = save_queue(&self.queue_path, &self.queue) {
+            self.end(TurnOutcome::Failed, None);
+            return Err(err);
+        }
+        if let Err(err) = bounded(
             self.timeouts.call,
             "send_user",
-            self.session.send_turn(Some(turn.clone()), &item.text),
+            self.session.send_turn(Some(turn), &item.text),
         )
-        .await?;
-        self.queue.pop_front();
-        if let Err(err) = save_queue(&self.queue_path, &self.queue) {
-            warn!(agent_id = %self.agent.id, error = %err, "could not persist agent queue");
+        .await
+        {
+            // Only restore a rejected request or a send blocked before the
+            // write. Transport errors can also mean the reply was lost.
+            if matches!(
+                err,
+                ProviderError::Protocol(_)
+                    | ProviderError::AmbiguousTurn
+                    | ProviderError::ExitedBeforeSend
+            ) {
+                self.queue.push_front(item);
+                let restored = save_queue(&self.queue_path, &self.queue);
+                self.end(TurnOutcome::Failed, None);
+                if restored.is_err() {
+                    return Err(AgentError::Storage(format!(
+                        "could not restore unsent input. Check logs and queue.json before resuming. {err}"
+                    )));
+                }
+            }
+            return Err(provider(err));
         }
-        self.record_turn_start(turn, item.text, item.behavior);
         Ok(true)
     }
 
     /// Drop every queued message (an interrupt cancels what was lined up
     /// behind the interrupted turn): persist the empty queue, then record one
     /// `QueueDiscarded` event per message (split like `UserMessage`).
-    fn discard_queue(&mut self) {
+    fn discard_queue(&mut self) -> Result<(), AgentError> {
         if self.queue.is_empty() {
-            return;
+            return Ok(());
+        }
+        if save_queue(&self.queue_path, &VecDeque::new()).is_err() {
+            let message =
+                "turn interrupted but queue discard failed. Check queue.json before resuming";
+            self.wedged = Some(message.into());
+            return Err(AgentError::Storage(message.into()));
         }
         let discarded = std::mem::take(&mut self.queue);
-        if let Err(err) = save_queue(&self.queue_path, &self.queue) {
-            warn!(agent_id = %self.agent.id, error = %err, "could not persist agent queue");
-        }
         debug!(agent_id = %self.agent.id, count = discarded.len(), "discarded queued messages");
         for item in discarded {
             for text in chunk_text(&item.text) {
@@ -562,6 +594,7 @@ impl Actor {
                 );
             }
         }
+        Ok(())
     }
 
     async fn handle_command(&mut self, command: Command) -> Flow {
@@ -668,7 +701,7 @@ impl Actor {
         self.interrupt_session().await?;
         self.archive_when_done = false;
         self.shared.cancel_pending(&self.agent.id);
-        self.discard_queue();
+        self.discard_queue()?;
         if self.deferred_exit.is_some() {
             self.set_state(AgentState::Idle);
             return Err(provider(ProviderError::Exited));
@@ -748,7 +781,7 @@ impl Actor {
                 self.interrupt_session().await?;
                 self.archive_when_done = false;
                 self.shared.cancel_pending(&self.agent.id);
-                self.discard_queue();
+                self.discard_queue()?;
                 self.set_state(AgentState::Idle);
                 Ok(())
             }

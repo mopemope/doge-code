@@ -732,7 +732,7 @@ impl ProviderSession for ClaudeSession {
             {
                 let mut state = self.shared.state();
                 if state.exited {
-                    return Err(ProviderError::Exited);
+                    return Err(ProviderError::ExitedBeforeSend);
                 }
                 if state.review_required {
                     return Err(ProviderError::AmbiguousTurn);

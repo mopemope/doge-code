@@ -743,7 +743,11 @@ impl CodexSession {
         {
             let mut state = self.shared.state();
             if state.exited {
-                return Err(ProviderError::Exited);
+                return Err(if matches!(rpc, Rpc::TurnStart) {
+                    ProviderError::ExitedBeforeSend
+                } else {
+                    ProviderError::Exited
+                });
             }
             state.rpcs.insert(id, (rpc, tx));
         }
