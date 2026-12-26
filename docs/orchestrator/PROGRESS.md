@@ -23,6 +23,8 @@
 
 ## 現在の作業
 
+- 2026-12-26 PR #210 マージ後の `develop`（`a8ac253`）で追加実機確認。両 CLI でログの世代をまたぐ取得とデーモン再起動後の履歴保持を確認。中継を使い、Claude の入力 ID 不一致・結合時の送信停止、Codex の外部中断時の未回答要求の解消と必須 MCP 起動失敗を確認。再現条件と残件は[検証記録](#検証記録)を参照。
+
 - 2026-12-26 PR #209 マージ後の `develop`（`9d96b4b`）で実機確認を完了。`codex/verify-providers-209` で `dgc daemon status` の検証済みバージョンを Claude Code 2.1.358 と codex-cli 0.180.0 に更新。過去の通信記録には収録時のバージョンを残した。確認範囲と未確認項目は[検証記録](#検証記録)を参照。
 
 - 2026-12-26 `codex/orchestrator-reliability` → `develop`（1495113）第1〜5段階のレビュー修正完了。独立レビューと修正後の再レビューを実施。偽プロバイダーで修正前に次の5件を再現し、修正後に通過。
@@ -114,7 +116,7 @@
 | 3 | 診断・開発時の検査（M0、M1 Task 14、プロバイダー検出テスト） | レビュー対応まで完了。長い `DGC_STATE_ROOT` の診断、閉じた stdout と `script trust` の終了コード、バージョンテスト、Clippy の検査、実行ファイルを生成するテストの競合を修正した。 |
 | 次の作業 | フェーズ A の保留項目 | Codex の `rpc_failed` のエラー文と、idle 送信時の `user (queue)` 表示を扱う。 |
 | 対応済み | M1〜M4 の履歴・表示、M6 の MCP とモデル名 | M2 で TurnStarted、M4 で履歴末尾取得とスナップショットの重複を修正。M6 最終修正でツール panic の応答、今回の修正で登録・プレビューのモデル検証を追加。 |
-| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Part 2 で両 CLI の不正モデル、再開後ターン、MCP の親子承認、中断順序を確認。PR #209 後に Claude の開始直後の入力置換と後続出力の遅延、Codex の拒否後の解消通知も確認した。実際の入力 ID の結合・不一致、応答前の自発的な要求取り下げ、管理ネットワーク承認、必須 MCP 起動失敗は未確認。[検証記録](#検証記録)を参照。 |
+| 実機確認待ち | M1/M6 のプロバイダー依存の挙動 | Part 2 で両 CLI の不正モデル、再開後ターン、MCP の親子承認、中断順序を確認。PR #209 後に Claude の開始直後の入力置換と後続出力の遅延、Codex の拒否後の解消通知も確認した。PR #210 後に試験入力を使った Claude の入力 ID の結合・不一致、外部中断時の Codex の未回答要求の解消、必須 MCP 起動失敗を確認。未確認は Claude の通常の中断・置換での旧新 ID の結合・誤対応、Codex のターン継続中の自発的な要求取り下げ・管理ネットワーク承認・実験的な質問、macOS での実機動作。[検証記録](#検証記録)を参照。 |
 
 ### フェーズ B の設計準備
 
@@ -938,6 +940,15 @@
 ## 検証記録
 
 実行したコマンド、結果、環境で実行できなかったチェックを日付付きで追記する。
+
+- 2026-12-26 PR #210 後の追加実機確認。Linux x86_64、`develop` の `a8ac253`、Rust 1.99.0 で `cargo build --release --locked -p dgc-cli`。Claude Code 2.1.358（haiku、manual）と codex-cli 0.180.0（gpt-6-luna、untrusted または workspace-write）。専用の `DGC_STATE_ROOT` と一時 Git リポジトリを使用。`daemon status` で両方とも tested。試験中に承認要求への許可は出していない。以下の中継試験では実 CLI の出力内容は変更せず、試験入力・起動条件・通知の配送順を個別に制御。
+  - Claude の初回入力 UUID を中継で変更し、初期化直後に `send --behavior interrupt`。中断結果が変更後の ID を返し、置換を拒否（1）。入力記録は1件、`turn_completed` は unknown が1件、`wait` は5、`attention` は needs_review。別試験で中断完了後に旧 ID の入力を置換入力の直前に再投入すると、結果は新 ID のみ。旧ターンは interrupted、新ターンは succeeded（0）。
+  - Claude への初回入力の約130 ms 後に中継から別々の UUID を持つ試験入力2件を続けて投入すると、実際の `result.user_message_uuids` に2件が入った。dgc 側で後続2件をキューに入れた試験では最初の成功後、次のターンで結合結果を受信。unknown、`wait` は5、needs_review。dgc からの送信は計2件で止まり、最後の1件はキューに残った。通常の中断・置換で旧新 ID が自然に結合・誤対応した事例は未観測。
+  - Codex で承認待ち中（`wait` は4）に中継から直接 `turn/interrupt`。承認への応答前に同じスレッド・要求 ID の `serverRequest/resolved` を観測。中継で配送順を変えない試験では `turn/completed` が先。別試験で完了通知の配送のみ2秒遅らせると、running の間に承認は cancelled が1件、`permit ls` と `attention` は空。旧 ID の `permit deny` は拒否（1）、完了後の `wait` は6、ファイル作成なし。中断なしでは約16.6秒間保留を維持し、明示的に拒否。ターン継続中の自発的な取り下げは未観測。
+  - Codex の `run --mcp` で必須設定を維持し、試験用に dgc MCP 起動先だけを `/usr/bin/false` に変更。`thread/start` が必須 MCP 起動エラー（-32603）を返し、`turn/start` なし。`wait` は3、`attention` は failed。
+  - 両 CLI で承認待ち中に各1,200件を `send` でキューに入れ、`interrupt`。破棄した全件の順序と本文が送信キューと一致。追加送信・ファイル作成なし。`events_max_bytes = 1150000` で旧世代は各910件、合計各1,211件（約1.53 MB）。デーモン再起動後は既存の全件を保持し各1,212件。
+  - 初回は検査側の末尾の期待値に誤りがあり、連番で比較するよう修正して両 CLI で再実行した。再起動前後とも連番に欠落なし。世代境界と末尾を含む各5地点の `logs --since`、`logs --tail 20` は全件取得の該当範囲と一致。元ターンの `wait` は6、`attention` は空、`status --storage` の agent 合計は履歴サイズ以上。
+  - Codex の制限付きネットワーク設定で予約ドメイン `dgc-check.invalid` 宛ての HTTP / HTTPS の HEAD を試行。手動審査を明示してもプロキシが403を返し、`networkApprovalContext` 付きの承認は未確認。実験機能を有効にした既定モードと Plan モードの両方で `item/tool/requestUserInput` は観測できず。macOS 実機は利用不可。
 
 - 2026-12-26 PR #209 の実機確認。Linux x86_64、`develop` の `9d96b4b`、Rust 1.99.0 で `cargo build --release --locked -p dgc-cli`、プロトコル10。Claude Code 2.1.358 と codex-cli 0.180.0。毎回専用の `DGC_STATE_ROOT` と使い捨ての Git リポジトリを使用。通常起動は Claude `haiku` / manual、Codex `gpt-6-luna` / untrusted。Run は各プロバイダーの既定モデル。自動承認なし。
   - 両方で `run --file`（ファイルまたは標準入力）と `send --file - --follow` の応答を区別し、別々のターンで `wait` が成功（0）。`logs --since` / `--tail` が全件取得の該当部分と一致。状態・作業場所の絞り込み、`status --storage`、`resume --all --dry-run` 後の停止維持を確認。
