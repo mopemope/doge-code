@@ -2830,3 +2830,143 @@ fn operations_run_filter_and_wait_preserve_pending_and_queued_tasks() {
         start
     );
 }
+
+fn review_interrupt_fixture(dir: &Path, after_receipt: &str) -> AgentEnv {
+    let scenario = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dgc-daemon/tests/fixtures/claude/scenarios/interrupt_before_init.jsonl");
+    let template = fs::read_to_string(scenario).unwrap();
+    let (setup, _) = template.split_once("// __AFTER_RESPONSE__").unwrap();
+    let prefix = setup.replace("__STILL_QUEUED__", "${first_uuid}");
+    let fixture = dir.join("review.jsonl");
+    // Synthetic UUID and queue timing cases.
+    let contents = format!("{prefix}\n{after_receipt}\n{}\n", r#"{"expect_eof":true}"#);
+    fs::write(&fixture, contents).unwrap();
+    AgentEnv::with_claude_fixture(&fixture, None).with_workspace(None)
+}
+
+#[test]
+fn review_interrupt_mismatched_receipt_result_blocks_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = review_interrupt_fixture(
+        dir.path(),
+        r#"{"send":{"type":"result","user_message_uuid":"00000000-0000-4000-8000-000000000001","subtype":"success","is_error":false}}"#,
+    );
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_state(&id, "running");
+    let result = a.run(&["send", &id, "--behavior", "interrupt", "next"]);
+    assert!(
+        !result.status.success() && stderr(&result).contains("review"),
+        "{result:?}"
+    );
+    a.wait_state(&id, "failed");
+    assert_eq!(a.run(&["wait", &id]).status.code(), Some(5));
+    assert!(!stdout(&a.run(&["logs", &id])).contains("user (interrupt): next"));
+}
+
+#[test]
+fn review_interrupt_merged_result_ends_replacement_for_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = review_interrupt_fixture(
+        dir.path(),
+        r#"{"expect":{"type":"user"}}
+{"capture":"next_uuid","path":"/uuid"}
+{"send":{"type":"system","subtype":"init","session_id":"session"}}
+{"send":{"type":"result","user_message_uuids":["${first_uuid}","${next_uuid}"],"subtype":"success","is_error":false}}"#,
+    );
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_state(&id, "running");
+    assert_success(&a.run(&["send", &id, "--behavior", "interrupt", "next"]));
+    let result = a.run(&["wait", &id, "--timeout", "3s", "--json"]);
+    assert_eq!(result.status.code(), Some(5), "{result:?}");
+    let events = a.logs_json(&[&id]);
+    let turns: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"]["type"] == "turn_completed")
+        .collect();
+    assert_eq!(turns.len(), 2, "{events:?}");
+    assert_eq!(turns[0]["kind"]["outcome"], "interrupted");
+    assert_eq!(turns[1]["kind"]["outcome"], "unknown");
+    assert_ne!(turns[0]["turn_id"], turns[1]["turn_id"]);
+}
+
+#[test]
+fn review_interrupt_wait_finds_completion_before_queue_discards() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = review_interrupt_fixture(
+        dir.path(),
+        r#"{"send":{"type":"result","user_message_uuid":"${first_uuid}","subtype":"error_during_execution","is_error":true}}"#,
+    );
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_state(&id, "running");
+    for _ in 0..18 {
+        assert_success(&a.run(&["send", &id, "queued"]));
+    }
+    assert_success(&a.run(&["interrupt", &id]));
+    let result = a.run(&["wait", &id, "--json", "--timeout", "3s"]);
+    assert_eq!(result.status.code(), Some(6), "{result:?}");
+    let report: Value = serde_json::from_str(&stdout(&result)).unwrap();
+    assert_eq!(report["reason"], "interrupted");
+    assert!(report["targets"][0]["turn_id"].is_string());
+    assert_eq!(
+        json(&a.run(&["attention", "--json"]))["items"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn review_late_mismatch_after_plain_interrupt_requires_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = review_interrupt_fixture(
+        dir.path(),
+        r#"{"sleep_ms":1500}
+{"send":{"type":"result","user_message_uuid":"00000000-0000-4000-8000-000000000001","subtype":"success","is_error":false}}"#,
+    );
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_state(&id, "running");
+    assert_success(&a.run(&["interrupt", &id]));
+    a.wait_state(&id, "failed");
+    assert_eq!(a.run(&["wait", &id]).status.code(), Some(5));
+    let attention = json(&a.run(&["attention", "--json"]));
+    assert_eq!(attention["items"][0]["kind"], "needs_review");
+    assert_eq!(attention["items"][0]["agent_id"], id);
+    let events = a.logs_json(&[&id]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"]["type"] == "turn_completed")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn review_late_failure_on_resumed_run_agent_needs_attention() {
+    let (a, agent, _, _) = review_checkout();
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &scenario("claude_run_failed"),
+    );
+    assert_success(&a.run(&["resume", &agent]));
+    a.wait_state(&agent, "idle");
+    assert_success(&a.run(&["send", &agent, "follow-up"]));
+    a.wait_state(&agent, "idle");
+    let result = a.run(&["wait", &agent, "--json"]);
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    let report: Value = serde_json::from_str(&stdout(&result)).unwrap();
+    let attention = json(&a.run(&["attention", "--json"]));
+    let items = attention["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|i| i["kind"] == "failed"
+            && i["agent_id"] == agent
+            && i["turn_id"] == report["targets"][0]["turn_id"]),
+        "{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i["kind"] == "resumed" && i["status"] == "succeeded"),
+        "{items:?}"
+    );
+}

@@ -356,14 +356,19 @@ dgc runs wait "$RUN" --timeout 30m --json
   Agent purge leaves Run records and their original inputs in place.
 - `attention` lists approvals, questions, plans, failures, unknown outcomes,
   queued tasks, occupied resume slots, unconfirmed stops and recent schedule
-  issues without prompt or permission bodies. Timed rows are newest first.
+  issues without prompt or permission bodies. A failed or unknown follow-up
+  on a Run agent appears separately from the original attempt and its slot.
+  Timed rows are newest first.
   In the tree, press `!` to browse pending requests and failed agents,
   Up/Down to select and Enter to reveal the agent. The list is a snapshot.
   Reopen it to refresh. Use `B` for Run details.
   [Terminal recording](docs/orchestrator/attention-screen.txt).
 - `wait` checks the latest result when each agent settles. It waits for all
   by default (`--all`) or stops on a result with `--any`. Queued messages
-  may move the agent to another turn. `runs wait` pins the current attempt
+  may move the agent to another turn. Queue discards after an interrupt do
+  not hide its result. If the agent subsequently fails before another turn
+  starts, `wait` reports that interruption as needing review.
+  `runs wait` pins the current attempt
   of each task at the first read, even if a retry starts later.
   The JSON report includes `reason` and per-target `status` and IDs.
 - Exit codes are 0 for explicit success, 3 for failure, 4 for a pending
@@ -469,7 +474,9 @@ dgc runs wait "$RUN" --timeout 30m --json
 
 Claude results with mismatched or merged input IDs, deferred tools or a
 zero-turn success report an unknown outcome. dgc stops that session and
-leaves queued messages for review. A run shows the attempt as needing review.
+leaves queued messages for review. This also applies if a mismatched result
+arrives after the interrupt wait ends. If a replacement has already started,
+its outcome is unknown. A run shows an unknown attempt as needing review.
 Automatic archival on schedule completion requires a successful turn.
 
 ### Sub-agents (MCP)

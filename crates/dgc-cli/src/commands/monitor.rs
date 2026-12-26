@@ -6,14 +6,14 @@ use dgc_protocol::{
     event::{AgentEvent, EventKind, TurnOutcome},
     ids::{AgentId, AttemptId, RunId},
     methods::{
-        AGENT_EVENTS, AGENT_GET, AgentEventsParams, AgentIdParams, RUN_LIST, SCHEDULE_LIST,
-        ScheduleListResult,
+        AGENT_EVENTS, AGENT_GET, AgentEventsParams, AgentEventsQuery, AgentIdParams, RUN_LIST,
+        SCHEDULE_LIST, ScheduleListResult,
     },
     model::{Agent, AgentState},
     run::{AttemptStatus, RunPage, Slot},
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, process::ExitCode, time::Duration};
+use std::{collections::HashMap, process::ExitCode, time::Duration};
 
 #[derive(clap::Args)]
 pub struct Wait {
@@ -41,29 +41,44 @@ pub(super) fn duration(s: &str) -> Result<Duration, &'static str> {
     super::parse_duration(s).map_err(|_| "expected a positive duration such as 30s, 10m, 2h or 1d")
 }
 
-fn result_of(events: &[AgentEvent]) -> (Option<&AgentEvent>, &'static str) {
-    for e in events.iter().rev() {
-        match e.kind {
-            EventKind::TurnCompleted { outcome, .. } if e.turn_id.is_some() => {
-                return (
-                    Some(e),
-                    match outcome {
-                        TurnOutcome::Succeeded => "succeeded",
-                        TurnOutcome::Failed => "failed",
-                        TurnOutcome::Interrupted => "interrupted",
-                        TurnOutcome::Unknown => "needs_review",
-                    },
-                );
+/// Queue discards and permission cancellations can span multiple pages
+/// after completion. Do not cross a gap or an unfinished turn to find one.
+async fn latest_completion(client: &mut Client, id: &AgentId) -> CliResult<Option<AgentEvent>> {
+    let mut before = None;
+    loop {
+        let query = AgentEventsQuery {
+            page: AgentEventsParams {
+                agent_id: id.clone(),
+                since_seq: before.unwrap_or(0),
+                limit: 128,
+                tail: before.is_none().then_some(16),
+            },
+            reverse: before.is_some(),
+        };
+        let mut data: Value = client.call(AGENT_EVENTS, &query).await?;
+        let events: Vec<AgentEvent> = serde_json::from_value(data["events"].take())?;
+        if events.is_empty() {
+            return Ok(None);
+        }
+        for e in events.into_iter().rev() {
+            if e.agent_id != *id || before.is_some_and(|n| e.seq.checked_add(1) != Some(n)) {
+                return Ok(None);
             }
-            EventKind::TurnStarted
-            | EventKind::UserMessage { .. }
-            | EventKind::StateChanged {
-                state: AgentState::Starting | AgentState::Running,
-            } => break,
-            _ => {}
+            before = Some(e.seq);
+            match e.kind {
+                EventKind::TurnCompleted { .. } => return Ok(e.turn_id.is_some().then_some(e)),
+                EventKind::TurnStarted
+                | EventKind::UserMessage { .. }
+                | EventKind::StateChanged {
+                    state: AgentState::Starting | AgentState::Running,
+                } => return Ok(None),
+                _ => {}
+            }
+        }
+        if before == Some(1) {
+            return Ok(None);
         }
     }
-    (None, "needs_review")
 }
 
 async fn observe(client: &mut Client, a: &Agent) -> CliResult<Value> {
@@ -73,22 +88,19 @@ async fn observe(client: &mut Client, a: &Agent) -> CliResult<Value> {
         a.state,
         AgentState::Idle | AgentState::Stopped | AgentState::Archived | AgentState::Failed
     ) {
-        let mut data: Value = client
-            .call(
-                AGENT_EVENTS,
-                &AgentEventsParams {
-                    agent_id: a.id.clone(),
-                    since_seq: 0,
-                    limit: 16,
-                    tail: Some(16),
-                },
-            )
-            .await?;
-        let events: Vec<AgentEvent> = serde_json::from_value(data["events"].take())?;
-        let (event, mut result) = result_of(&events);
-        if a.state == AgentState::Failed && (result == "succeeded" || event.is_none()) {
-            result = "failed";
-        }
+        let event = latest_completion(client, &a.id).await?;
+        let result = match event.as_ref().map(|e| &e.kind) {
+            Some(EventKind::TurnCompleted { outcome, .. }) => match outcome {
+                TurnOutcome::Succeeded if a.state != AgentState::Failed => "succeeded",
+                TurnOutcome::Succeeded | TurnOutcome::Failed => "failed",
+                // A late provider failure can invalidate the interrupt receipt.
+                TurnOutcome::Interrupted if a.state == AgentState::Failed => "needs_review",
+                TurnOutcome::Interrupted => "interrupted",
+                TurnOutcome::Unknown => "needs_review",
+            },
+            _ if a.state == AgentState::Failed => "failed",
+            _ => "needs_review",
+        };
         item["status"] = json!(result);
         if let Some(e) = event {
             item["turn_id"] = json!(e.turn_id);
@@ -252,7 +264,7 @@ pub async fn overview(attention: bool, storage: bool, json: bool) -> CliResult<E
     for p in &permissions {
         items.push(json!({"kind":crate::output::permission_kind(p.kind),"permission_id":p.id,"agent_id":p.agent_id,"at":p.created_at}));
     }
-    let mut run_agents = HashSet::new();
+    let mut run_turns = HashMap::new();
     let mut queued = 0;
     let mut cursor = None;
     let mut capacity = None;
@@ -275,7 +287,13 @@ pub async fn overview(attention: bool, storage: bool, json: bool) -> CliResult<E
                     continue;
                 };
                 let a = &view.attempt;
-                run_agents.extend(task.attempts.iter().map(|v| v.attempt.agent_id.clone()));
+                if attention {
+                    run_turns.extend(
+                        task.attempts
+                            .iter()
+                            .map(|v| (v.attempt.agent_id.clone(), v.attempt.turn_id.clone())),
+                    );
+                }
                 let kind = match task.slot {
                     Some(Slot::Resumed) => "resumed",
                     Some(Slot::StopUnconfirmed) => "stop_unconfirmed",
@@ -310,13 +328,20 @@ pub async fn overview(attention: bool, storage: bool, json: bool) -> CliResult<E
     }
     if attention {
         for a in &agents {
-            if !run_agents.contains(&a.id)
-                && matches!(
-                    a.state,
-                    AgentState::Idle | AgentState::Failed | AgentState::Stopped
-                )
-            {
+            if matches!(
+                a.state,
+                AgentState::Idle | AgentState::Failed | AgentState::Stopped
+            ) {
                 let mut item = observe(&mut client, a).await?;
+                // A manual resume or review can fail on the same agent. The
+                // Run ledger describes only the original attempt's turn.
+                if let Some(original) = run_turns.get(&a.id)
+                    && item["turn_id"]
+                        .as_str()
+                        .is_none_or(|id| id == original.as_str())
+                {
+                    continue;
+                }
                 if matches!(item["status"].as_str(), Some("failed" | "needs_review")) {
                     item["kind"] = item["status"].clone();
                     items.push(item);

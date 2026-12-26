@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-26 `codex/orchestrator-reliability` → `develop`（1495113）第1〜5段階のレビュー修正完了。独立レビューと修正後の再レビューを実施。偽プロバイダーで修正前に次の5件を再現し、修正後に通過。
+  - Claude の中断待ち中の入力 ID 不一致、置換前後の結合結果、置換なしの中断後に遅れた不一致。結果を破棄する前に照合し、送信を止めて要確認を通知。中断済みターンの完了は二重記録しない。
+  - 多数のキュー破棄に隠れた中断を `wait` / `attention` で取得。途中に履歴の欠落や新しいターンがあれば過去の完了を使わない。Run の再開後に失敗した追加ターンは元の試行と別に表示。
+  - Linux、Rust 1.99.0 で `bash scripts/verify.sh test` の review_interrupt 3件、review_late_ 2件、monitor_ 5件、interrupt 56件、`rust`（fmt、Clippy、1,132件成功・補助3件対象外）、`tui-deps` 成功。実 Claude Code / Codex は未確認。プロトコル v10 のため導入時に daemon の再起動が必要。
+
 - 2026-12-26 `codex/orchestrator-reliability`（起点 `develop` 1495113）第1〜5段階の実装・Linux 検証完了。第5段階では停止の期限待ち、再開候補の表示、ファイル・標準入力と送信後の追跡、agent / Run の絞り込み、worktree の削除前確認を追加。実行中の利用者の daemon は操作していない。導入時はプロトコル10に合わせて再起動が必要。
   - Rust 1.99.0。最終コードで `bash scripts/verify.sh test` の operations_ 5件、socket_auth 21件、archive 65件、`rust`（fmt、Clippy、1,127件成功・補助3件対象外）、`tui-deps` 成功。途中の並行ビルドで rustdoc が参照する rlib が一時的に見つからず、単独で一式を再実行して成功。`guidance` はガイド・ログ検査と Python 40件。リリース版でファイル入力、wait と runs wait、archive --dry-run --into、status --storage、停止完了を一時環境で確認。
   - 未確認は実 Claude Code / Codex と macOS。次の実機検証候補は Codex の解消通知と Claude の中断時の ID 対応。Codex の実験的質問形式は実記録を確認するまで保留。対象ごとのコマンドは [README](../../README.md#monitoring-and-waiting) を参照。

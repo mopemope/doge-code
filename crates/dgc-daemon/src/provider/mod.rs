@@ -141,6 +141,9 @@ pub enum ProviderEvent {
     },
     /// The provider withdrew a single outstanding permission.
     PermissionCancelled { provider_request_id: String },
+    /// A delayed result could not be attributed after an interrupt.
+    /// Stop even if there is no active turn to complete.
+    AmbiguousTurn,
     /// The current turn ended.
     TurnCompleted {
         turn_id: Option<dgc_protocol::ids::TurnId>,

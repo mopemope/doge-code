@@ -374,8 +374,7 @@ struct Actor {
     /// An exit seen while draining events after an interrupt; handled by
     /// the main loop before anything else.
     deferred_exit: Option<(bool, String)>,
-    /// Message of a provider call that timed out; the main loop fails the
-    /// agent once the current command has been answered.
+    /// A fatal provider error to apply after answering the current command.
     wedged: Option<String>,
     /// Disabled for an unsuccessful or interrupted scheduled turn.
     archive_when_done: bool,
@@ -441,9 +440,9 @@ impl Actor {
         }
     }
 
-    /// Remember a timed-out call so the main loop fails the agent.
+    /// Fail the actor on a timeout or loss of turn identity.
     fn note<T>(&mut self, result: Result<T, ProviderError>) -> Result<T, ProviderError> {
-        if let Err(err @ ProviderError::TimedOut(_)) = &result {
+        if let Err(err @ (ProviderError::TimedOut(_) | ProviderError::AmbiguousTurn)) = &result {
             self.wedged = Some(err.to_string());
         }
         result
@@ -697,12 +696,10 @@ impl Actor {
     /// the main loop.
     async fn interrupt_session(&mut self) -> Result<(), AgentError> {
         let interrupted = bounded(self.timeouts.call, "interrupt", self.session.interrupt()).await;
-        if matches!(interrupted, Err(ProviderError::AmbiguousTurn)) {
-            // End this actor before anything in the queue can be dispatched.
-            self.wedged = Some(ProviderError::AmbiguousTurn.to_string());
-            return Err(provider(ProviderError::AmbiguousTurn));
-        }
         if let Err(err) = self.note(interrupted) {
+            if matches!(err, ProviderError::AmbiguousTurn) {
+                return Err(provider(err));
+            }
             self.shared.cancel_pending(&self.agent.id);
             self.shared.emit_or_warn(
                 &self.agent.id,
@@ -716,6 +713,11 @@ impl Actor {
         let mut interrupted_usage = None;
         for event in self.session.drain_interrupt_events() {
             match event {
+                ProviderEvent::AmbiguousTurn => {
+                    return self
+                        .note(Err(ProviderError::AmbiguousTurn))
+                        .map_err(provider);
+                }
                 ProviderEvent::TurnCompleted { usage, .. } => interrupted_usage = usage,
                 ProviderEvent::PermissionRequested { .. }
                 | ProviderEvent::PermissionCancelled { .. } => {
@@ -858,6 +860,9 @@ impl Actor {
                     self.resolve_permission(id, Resolution::Cancelled);
                 }
                 Flow::Continue
+            }
+            ProviderEvent::AmbiguousTurn => {
+                self.fail(ProviderError::AmbiguousTurn.to_string()).await
             }
             ProviderEvent::TurnCompleted {
                 turn_id,
