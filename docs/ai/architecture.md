@@ -74,6 +74,12 @@ releases the lock.
   the old handle. The next ordinary append applies the rotation limit.
   A retry can reclaim the reserved `.events.jsonl.recovering` file only
   if it is a regular 0600 file with one link owned by the directory owner.
+- **Answer selection** (`answer.rs`). MCP snapshots and handoffs select
+  the latest nonempty assistant text from a contiguous turn with matching
+  agent and turn IDs. Stop at its first completion and require success
+  without errors or rate limits. Only handoffs accept legacy untagged
+  fragments with missing boundaries. MCP limits the UTF-8 prefix while
+  handoff strips controls before taking the tail.
 - **Workspaces** (`workspace.rs`): projects, local and worktree workspaces.
   git runs as a bounded child with a sanitized environment. Removal of a
   worktree is gated by ownership, `is_managed_path`, and the archive safety

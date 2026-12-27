@@ -4397,6 +4397,71 @@ async fn handoff_creates_with_the_exact_matching_preview() {
 }
 
 #[tokio::test]
+async fn answer_outcome_handoff_omits_an_in_progress_turn() {
+    let mut h = Harness::new(DEFAULT);
+    let (agent, session) = h.running("initial").await;
+    let mut events = h.manager.subscribe(Some(agent.id.clone()));
+    session
+        .emit(ProviderEvent::Event(answer("in progress draft", true)))
+        .await;
+    timeout(WAIT, async {
+        while !matches!(
+            events.recv().await.unwrap().kind,
+            EventKind::AssistantText { .. }
+        ) {}
+    })
+    .await
+    .unwrap();
+    let result = handoff_rpc(
+        &h,
+        serde_json::json!({
+            "agent_id": agent.id, "provider": "codex", "dry_run": true
+        }),
+    )
+    .await;
+    h.manager.shutdown_all(WAIT).await;
+    let preview = result.expect("preview");
+    let prompt = preview["prompt"].as_str().unwrap();
+    assert!(!prompt.contains("in progress draft"));
+}
+
+#[tokio::test]
+async fn answer_outcome_handoff_skips_unsuccessful_turns_without_error_events() {
+    use dgc_protocol::event::TurnOutcome;
+
+    let h = Harness::new(DEFAULT);
+    for outcome in [
+        TurnOutcome::Failed,
+        TurnOutcome::Interrupted,
+        TurnOutcome::Unknown,
+    ] {
+        let id = stored_handoff_source(
+            &h,
+            ProviderKind::Claude,
+            vec![
+                instruction("initial"),
+                EventKind::TurnStarted,
+                answer("previous clean answer", true),
+                EventKind::TurnCompleted {
+                    outcome: TurnOutcome::Succeeded,
+                    usage: None,
+                },
+                instruction("retry"),
+                EventKind::TurnStarted,
+                answer("unfinished draft", true),
+                EventKind::TurnCompleted {
+                    outcome,
+                    usage: None,
+                },
+            ],
+        );
+        let prompt = handoff_preview(&h, &id).await;
+        assert!(!prompt.contains("unfinished draft"), "{outcome:?}");
+        assert!(prompt.contains("Last assistant answer\nprevious clean answer"));
+    }
+}
+
+#[tokio::test]
 async fn handoff_keeps_last_answer_before_a_failed_or_limited_turn() {
     let h = Harness::new(DEFAULT);
     let id = stored_handoff_source(

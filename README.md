@@ -578,8 +578,12 @@ cancel a pending MCP call with `notifications/cancelled`.
 Each `dgc mcp` process accepts up to 16 concurrent `tools/call` requests.
 Above that limit it immediately returns JSON-RPC error `-32000`
 (`too many concurrent tool calls`). Completion or cancellation frees a slot.
-`last_answer` is the most recent clean, completed answer found within four
-event pages, limited to 16 KiB at a UTF-8 character boundary.
+`last_answer` is the most recent answer from a successful turn found within
+four event pages, limited to 16 KiB at a UTF-8 character boundary. The
+history must be continuous from turn start through explicit success, with
+no error or rate limit. A failed, interrupted, unfinished or unknown turn
+can leave an earlier answer in this field. If no answer qualifies, the
+field is empty. Use `dgc wait` to check the latest outcome.
 
 A tool failure returns `isError: true` and a JSON object in `content[0].text`
 with a `kind` field and, for two kinds, an integer `code` field. For example,
@@ -785,11 +789,17 @@ dgc handoff ID --to codex --follow
 
 dgc assembles the prompt locally without calling an LLM. It uses the source
 title, the first 16 KiB of the initial instruction, up to three recent
-instructions, the last answer from a turn without a rate limit or error
-(tail up to 4 KiB), `git status --short` and `git diff --stat` (up to
+instructions, the last answer from a successful turn without a rate limit
+or error (tail up to 4 KiB), `git status --short` and `git diff --stat` (up to
 4 KiB apiece), and the absolute path to the source event log. A truncated
 initial instruction points to the full text in the log. A missing or
 rotated-out initial instruction is marked unavailable.
+
+For turns with IDs, the handoff includes an answer only if the retained
+tail contains the turn from start through success without gaps. If no
+answer qualifies, the answer section is empty. For older logs without
+turn IDs, handoff can still include text without a completion marker.
+When a completion is present, its outcome must be `succeeded`.
 
 Environment variables, configuration and credential files, account or plan
 metadata, and rate-limit details are outside the prompt's sources. Values

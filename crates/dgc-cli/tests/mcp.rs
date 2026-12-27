@@ -548,6 +548,99 @@ fn tools_refuse_non_descendants() {
 }
 
 #[test]
+fn answer_outcome_mcp_keeps_a_complete_turn_before_a_page_gap() {
+    let daemon = Daemon::idle();
+    let parent = daemon.agent(None, true);
+    let child = daemon.agent(Some(&parent), false);
+    let mut mcp = daemon.mcp(&parent);
+    let first = tool_json(&mcp.call("wait_agent", json!({"agent_id":child})));
+    assert_eq!(first["last_answer"], "pong");
+    daemon.rpc("agent.archive", json!({"id":child}));
+    // Synthetic history: a missing line between a clean turn and a full
+    // page of later events must not hide the intact turn on the older page.
+    let page = daemon.rpc("agent.events", json!({"agent_id":child,"tail":1}));
+    let last = page["events"][0]["seq"].as_u64().unwrap();
+    let path = daemon
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(child.as_str().unwrap())
+        .join("events.jsonl");
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    for i in 0..dgc_protocol::methods::MAX_EVENTS_LIMIT {
+        let event = json!({"agent_id":child,"seq":last + 2 + u64::from(i),"at":"",
+            "kind":{"type":"error","message":"later event"}});
+        writeln!(file, "{event}").unwrap();
+    }
+    drop(file);
+    let result = tool_json(&mcp.call("get_agent", json!({"agent_id":child})));
+    assert_eq!(result["last_answer"], first["last_answer"]);
+}
+
+#[test]
+fn answer_outcome_mcp_skips_an_interrupted_turn() {
+    // Synthetic: the second turn emits text before the user interrupts it.
+    let daemon = Daemon::new(|env| {
+        fake_scenario(
+            env,
+            vec![
+                json!({"expect":{"type":"user"}}),
+                json!({"send":{"type":"system","subtype":"init","session_id":"mcp-interrupted-answer"}}),
+                assistant_text("previous clean answer"),
+                json!({"send":{"type":"result","subtype":"success","is_error":false,"session_id":"mcp-interrupted-answer"}}),
+                json!({"expect":{"type":"user"}}),
+                json!({"send":{"type":"system","subtype":"init","session_id":"mcp-interrupted-answer"}}),
+                assistant_text("interrupted draft"),
+                json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
+                json!({"capture":"interrupt","path":"/request_id"}),
+                json!({"send":{"type":"control_response","response":{"subtype":"success","request_id":"${interrupt}","response":{}}}}),
+                json!({"expect_eof":true}),
+            ],
+        )
+    });
+    let parent = daemon.agent(None, true);
+    let child = daemon.agent(Some(&parent), false);
+    let mut mcp = daemon.mcp(&parent);
+    let first = tool_json(&mcp.call("wait_agent", json!({"agent_id":child})));
+    assert_eq!(first["last_answer"], "previous clean answer");
+    tool_json(&mcp.call("send_agent", json!({"agent_id":child,"text":"next"})));
+    daemon.wait_for_event(
+        &child,
+        json!({"type":"assistant_text","text":"interrupted draft","final":true}),
+    );
+    tool_json(&mcp.call("interrupt_agent", json!({"agent_id":child})));
+    for tool in ["get_agent", "wait_agent"] {
+        let result = tool_json(&mcp.call(tool, json!({"agent_id":child})));
+        assert_eq!(result["state"], "idle");
+        assert_eq!(result["last_answer"], first["last_answer"]);
+    }
+}
+
+#[test]
+fn answer_outcome_mcp_hides_text_when_the_only_result_is_unknown() {
+    // Synthetic: a zero-turn success has an unknown outcome.
+    let daemon = Daemon::new(|env| {
+        fake_scenario(
+            env,
+            vec![
+                json!({"expect":{"type":"user"}}),
+                json!({"send":{"type":"system","subtype":"init","session_id":"mcp-unknown-answer"}}),
+                assistant_text("uncertain draft"),
+                json!({"send":{"type":"result","subtype":"success","is_error":false,"num_turns":0,"session_id":"mcp-unknown-answer"}}),
+                json!({"expect_eof":true}),
+            ],
+        )
+    });
+    let parent = daemon.agent(None, true);
+    let child = daemon.agent(Some(&parent), false);
+    let mut mcp = daemon.mcp(&parent);
+    let result = tool_json(&mcp.call("wait_agent", json!({"agent_id":child})));
+    assert_eq!(result["state"], "failed");
+    assert_eq!(result["last_answer"], "");
+}
+
+#[test]
 fn wait_agent_returns_last_answer_bounded() {
     let answer = format!("{}é\n", "あ".repeat(5461));
     let daemon = Daemon::new(|env| {
