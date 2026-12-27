@@ -860,11 +860,22 @@ fires once.
 `--expires-in` takes a positive integer followed by `m`, `h`, or `d`
 (minutes, hours, or 24-hour days). The schedule ends when the expiry or the
 run limit is reached, and ended schedules have no next run. The run limit
-counts successful launches and sends, including manual runs. When the daemon
-finds a timed run more than 120 seconds overdue, it records one `missed` entry
-and computes the next run. A scheduled launch is `skipped` if the previous
-agent is still starting, running, or waiting for permission, even if its
-record is missing. A heartbeat skips a busy, stopped or failed agent.
+counts successful launches and sends, including manual runs. The daemon
+checks expiry and lateness after waiting for any workspace archive and
+inspecting the target. If the run is more than 120 seconds overdue, it
+records one `missed` entry and computes the next run. Creation and resume
+also use the time after any wait to check expiry and choose the next run.
+
+A scheduled launch is `skipped` if the previous agent is still starting,
+running, or waiting for permission, even if its record is missing.
+A heartbeat uses the live agent's state and skips a busy,
+stopped or failed agent. If a live agent's record is missing, lists another
+workspace or says the agent has stopped, failed or been archived, the daemon
+holds the heartbeat until it can verify the target. Manual runs return an
+error. Timed runs remain subject to expiry and the 120-second grace period.
+If the agent restarts during a send, the daemon never retries that send
+on the replacement agent.
+
 Before launching or sending, the daemon saves both the scheduled time it
 has processed and the next run. A crash can leave the result out of the
 history and count. If the clock moves backward, dgc can move the next run
