@@ -46,6 +46,30 @@ fn append_assigns_monotonic_seq() {
 }
 
 #[test]
+fn restart_history_sequence_never_wraps_or_rotates_on_exhaustion() {
+    let dir = tempdir().unwrap();
+    let id = AgentId::generate();
+    let mut log = EventLog::open(dir.path(), id.clone(), 4096).unwrap();
+    let mut event = log.append(text(1)).unwrap();
+    drop(log);
+    event.seq = u64::MAX - 1;
+    let path = dir.path().join("events.jsonl");
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&event).unwrap()),
+    )
+    .unwrap();
+    let mut log = EventLog::open(dir.path(), id, 1).unwrap();
+    assert_eq!(log.append(text(2)).unwrap().seq, u64::MAX);
+    assert!(matches!(
+        log.append(text(3)),
+        Err(EventLogError::SequenceExhausted)
+    ));
+    assert_eq!(log.last_seq(), u64::MAX);
+    assert_eq!(seqs(&log.read_tail(3).unwrap()), [u64::MAX - 1, u64::MAX]);
+}
+
+#[test]
 fn reopen_restores_last_seq() {
     let dir = tempdir().expect("tempdir");
     let id = AgentId::generate();

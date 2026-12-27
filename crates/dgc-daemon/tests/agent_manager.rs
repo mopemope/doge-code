@@ -2485,6 +2485,165 @@ fn recovery_permission_log(h: &Harness, state: AgentState) -> (AgentId, Permissi
 }
 
 #[test]
+fn restart_history_cancels_before_the_request_rotates_out() {
+    check_restart_history(true);
+}
+
+#[test]
+fn restart_history_keeps_the_original_permission_scan_budget() {
+    check_restart_history(false);
+}
+
+fn check_restart_history(rotate: bool) {
+    let h = Harness::with_config(
+        DEFAULT,
+        DaemonConfig {
+            events_max_bytes: if rotate {
+                4096
+            } else {
+                2 * MAX_EVENTS_PAGE_BYTES as u64
+            },
+            ..DaemonConfig::default()
+        },
+    );
+    let (id, request, log) = recovery_permission_log(&h, AgentState::WaitingPermission);
+    let dir = h.paths.state_dir.join("agents").join(id.as_str());
+    let turn = dgc_protocol::ids::TurnId::generate();
+    let mut events = log.read_tail(2).unwrap();
+    drop(log);
+    // Synthetic interrupted turn with a request just inside the retained tail.
+    for event in &mut events {
+        event.turn_id = Some(turn.clone());
+    }
+    let line = |event: &AgentEvent| format!("{}\n", serde_json::to_string(event).unwrap());
+    let request_line = line(&events[1]);
+    let prefix = line(&events[0]) + &request_line;
+    let mut output = String::new();
+    let target = if rotate {
+        4096
+    } else {
+        MAX_EVENTS_PAGE_BYTES - request_line.len() - 32
+    };
+    let chunks = if rotate { 1 } else { 3 };
+    for i in 0..chunks {
+        let mut event = AgentEvent {
+            seq: 3 + i as u64,
+            kind: answer("", false),
+            ..events[1].clone()
+        };
+        let len = (target - output.len()) / (chunks - i) - line(&event).len();
+        event.kind = answer("x".repeat(len), false);
+        output.push_str(&line(&event));
+    }
+    assert_eq!(output.len(), target);
+    let current = dir.join("events.jsonl");
+    if rotate {
+        std::fs::write(dir.join("events.1.jsonl"), prefix).unwrap();
+        std::fs::write(&current, output).unwrap();
+    } else {
+        std::fs::write(&current, prefix + &output).unwrap();
+    }
+    let interrupted = h.manager.get(&id).unwrap();
+    h.manager.recover_on_startup().unwrap();
+    // Retry with the same agent record and the already committed events.
+    // This models another restart before the stopped record was saved.
+    h.store.put_agent(&interrupted).unwrap();
+    h.manager.recover_on_startup().unwrap();
+    let tail = h
+        .manager
+        .events_page(&AgentEventsParams {
+            agent_id: id,
+            since_seq: 0,
+            limit: 10,
+            tail: Some(10),
+        })
+        .unwrap();
+    let kinds: Vec<_> = tail.iter().map(|event| event.kind.clone()).collect();
+    assert_eq!(resolutions(&kinds), [(request, Resolution::Cancelled)]);
+    let recovered = &tail[tail.len() - 4..];
+    assert_eq!(recovered[0].turn_id.as_ref(), Some(&turn));
+    assert!(matches!(
+        recovered[0].kind,
+        EventKind::TurnCompleted {
+            outcome: dgc_protocol::event::TurnOutcome::Unknown,
+            ..
+        }
+    ));
+    assert!(matches!(
+        recovered[2].kind,
+        EventKind::StateChanged {
+            state: AgentState::Stopped
+        }
+    ));
+}
+
+#[test]
+fn restart_history_reclaims_only_the_abandoned_private_copy() {
+    use std::os::unix::fs::{OpenOptionsExt, symlink};
+
+    let h = Harness::new(DEFAULT);
+    let (id, request, log) = recovery_permission_log(&h, AgentState::WaitingPermission);
+    drop(log);
+    let dir = h.paths.state_dir.join("agents").join(id.as_str());
+    let staging = dir.join(".events.jsonl.recovering");
+    let other = dir.join(".events.jsonl.recovering.backup");
+    std::fs::write(&other, "keep").unwrap();
+    symlink(&other, &staging).unwrap();
+    assert!(h.manager.recover_on_startup().is_err());
+    assert!(staging.is_symlink());
+    assert_eq!(
+        h.manager.get(&id).unwrap().state,
+        AgentState::WaitingPermission
+    );
+    std::fs::remove_file(&staging).unwrap();
+    // A killed process cannot remove the unfinished copy on its error path.
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&staging)
+        .unwrap()
+        .write_all(b"unfinished copy")
+        .unwrap();
+    h.manager.recover_on_startup().unwrap();
+    assert!(!staging.exists());
+    assert_eq!(std::fs::read_to_string(other).unwrap(), "keep");
+    assert_eq!(
+        resolutions(&h.events(&id)),
+        [(request, Resolution::Cancelled)]
+    );
+}
+
+#[test]
+fn restart_history_exhausted_sequence_leaves_the_request_for_retry() {
+    for remaining in 0..=2 {
+        let h = Harness::new(DEFAULT);
+        let other = recovery_agent(AgentState::Running);
+        h.store.put_agent(&other).unwrap();
+        let (id, _, log) = recovery_permission_log(&h, AgentState::WaitingPermission);
+        let mut event = log.read_tail(1).unwrap().pop().unwrap();
+        drop(log);
+        event.turn_id = Some(dgc_protocol::ids::TurnId::generate());
+        event.seq = u64::MAX - remaining;
+        let file = h
+            .paths
+            .state_dir
+            .join("agents")
+            .join(id.as_str())
+            .join("events.jsonl");
+        let bytes = format!("{}\n", serde_json::to_string(&event).unwrap());
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(h.manager.recover_on_startup().is_err());
+        assert_eq!(
+            h.manager.get(&id).unwrap().state,
+            AgentState::WaitingPermission
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), bytes);
+        assert_eq!(h.manager.get(&other.id).unwrap().state, AgentState::Stopped);
+    }
+}
+
+#[test]
 fn restart_permission_scan_skips_starting_and_recovers_running_and_idle() {
     let h = Harness::new(DEFAULT);
     let fixtures = [
