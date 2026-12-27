@@ -2615,6 +2615,170 @@ fn monitor_wait_checks_outcomes_and_pins_attempts() {
         "failed"
     );
 }
+
+fn codex_turn_fixture(a: &AgentEnv, resume: bool, response: &str) {
+    let fixture = a.env.dir.path().join("start-response.jsonl");
+    let prefix = fs::read_to_string(scenario("codex_schedule_start")).unwrap();
+    let (init, _) = prefix.split_once(r#"{"send":{"id":"${turn}""#).unwrap();
+    let init = if resume {
+        init.replace("thread/start", "thread/resume")
+    } else {
+        init.into()
+    };
+    fs::write(&fixture, format!("{init}{response}\n")).unwrap();
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "codex",
+        CODEX_VERSION,
+        &fixture,
+    );
+}
+
+fn codex_start_response(response: &str) -> (AgentEnv, String) {
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
+    codex_turn_fixture(&a, false, response);
+    let project = parallel_project(&a);
+    let receipt = json(&a.run(&[
+        "--json",
+        "runs",
+        "start",
+        "--project",
+        &project,
+        "--base",
+        "main",
+        "--provider",
+        "codex",
+        "--request-id",
+        "dispatch",
+        "--task",
+        "first",
+    ]));
+    (a, receipt["id"].as_str().unwrap().into())
+}
+
+#[test]
+fn dispatch_guard_lost_review_reply_leaves_original_run_result_intact() {
+    let (a, id) = codex_start_response(
+        r#"{"send":{"id":"${turn}","result":{"turn":{"id":"first"}}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"first","status":"completed"}}}}"#,
+    );
+    let run = parallel_wait(&a, &id, &["succeeded"]);
+    let task = &run["tasks"][0];
+    let agent = task["attempts"][0]["agent_id"].as_str().unwrap();
+    let ws = task["workspace_id"].as_str().unwrap();
+    let path = stdout(&a.run(&["workspace", "path", ws]));
+    fs::write(Path::new(path.trim()).join("new"), "change").unwrap();
+    let before = review_diff(&a, agent);
+    let notes = a.env.dir.path().join("notes.json");
+    fs::write(
+        &notes,
+        r#"[{"section":"untracked","row":1,"text":"review note"}]"#,
+    )
+    .unwrap();
+    codex_turn_fixture(&a, true, r#"{"exit":1}"#);
+    let send = a.run(&[
+        "review",
+        "send",
+        agent,
+        "--notes",
+        notes.to_str().unwrap(),
+        "--snapshot",
+        before["diff"]["snapshot"].as_str().unwrap(),
+    ]);
+    assert!(!send.status.success(), "{send:?}");
+    a.wait_state(agent, "failed");
+    let wait = a.run(&["wait", agent, "--json"]);
+    assert_eq!(wait.status.code(), Some(5), "{wait:?}");
+    let report: Value = serde_json::from_str(&stdout(&wait)).unwrap();
+    let followup = &report["targets"][0]["turn_id"];
+    assert!(followup.is_string() && *followup != before["turn_id"]);
+    assert!(a.logs_json(&[agent]).iter().any(|e| {
+        e["turn_id"] == *followup
+            && e["kind"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("review note"))
+    }));
+    let after = review_diff(&a, agent);
+    assert_eq!(after["turn_id"], before["turn_id"]);
+    assert_eq!(after["outcome"], "succeeded");
+}
+
+#[test]
+fn dispatch_guard_initial_rejection_is_a_failed_attempt() {
+    let (a, id) = codex_start_response(
+        r#"{"send":{"id":"${turn}","error":{"code":-32602,"message":"synthetic rejection"}}}"#,
+    );
+    let result = a.run(&["runs", "wait", &id, "--timeout", "5s", "--json"]);
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    let report: Value = serde_json::from_str(&stdout(&result)).unwrap();
+    assert_eq!(report["targets"][0]["status"], "failed");
+    assert_eq!(report["targets"][0]["stop_confirmed"], true);
+    let agent = report["targets"][0]["agent_id"].as_str().unwrap();
+    let logs = stdout(&a.run(&["logs", agent]));
+    assert!(
+        logs.contains("turn/start request failed (-32602)"),
+        "{logs}"
+    );
+    assert!(!logs.contains("synthetic rejection"));
+    assert!(!a.agent(agent).to_string().contains("synthetic rejection"));
+}
+
+#[test]
+fn dispatch_guard_ambiguous_start_reply_is_not_retryable() {
+    for response in [
+        r#"{"send":{"id":"${turn}","error":null}}"#,
+        r#"{"send":{"id":"${turn}","result":{}}}"#,
+        r#"{"send":{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1"}}}}
+{"send":{"id":"${turn}","error":{"code":-32602,"message":"late rejection"}}}"#,
+        r#"{"send":{"id":"${turn}","result":{"turn":{"id":"turn-1"}}}}
+{"send":{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-2"}}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-2","status":"completed"}}}}"#,
+    ] {
+        let (a, id) = codex_start_response(response);
+        let result = a.run(&["runs", "wait", &id, "--timeout", "5s", "--json"]);
+        assert_eq!(result.status.code(), Some(5), "{response} {result:?}");
+        let report: Value = serde_json::from_str(&stdout(&result)).unwrap();
+        let attempt = report["targets"][0]["attempt_id"].as_str().unwrap();
+        let retry = a.run(&["runs", "retry", &id, attempt]);
+        assert!(
+            stderr(&retry).contains("only a failed attempt"),
+            "{retry:?}"
+        );
+    }
+}
+
+#[test]
+fn dispatch_guard_wait_never_reuses_success_for_the_next_send() {
+    let a = AgentEnv::new("claude_turn", Some("codex_followup")).with_workspace(None);
+    let id = created_id(&a.run_agent("codex", &["first"]));
+    a.wait_state(&id, "idle");
+    let success = json(&a.run(&["wait", &id, "--json"]));
+    let mut previous = success["targets"][0]["turn_id"].clone();
+    assert!(previous.is_string());
+    for (text, state, code, reason) in [
+        ("rejected", "idle", 3, "failed"),
+        ("lost", "failed", 5, "needs_review"),
+    ] {
+        let send = a.run(&["send", &id, text]);
+        assert!(!send.status.success(), "{send:?}");
+        if text == "rejected" {
+            assert!(stderr(&send).contains("turn/start request failed (-32602)"));
+            assert!(!stderr(&send).contains("synthetic rejection"));
+        }
+        a.wait_state(&id, state);
+        let wait = a.run(&["wait", &id, "--json", "--timeout", "3s"]);
+        assert_eq!(wait.status.code(), Some(code), "{wait:?}");
+        let report: Value = serde_json::from_str(&stdout(&wait)).unwrap();
+        assert_eq!(report["reason"], reason);
+        let turn = &report["targets"][0]["turn_id"];
+        assert!(turn.is_string() && turn != &previous, "{report}");
+        let attention = json(&a.run(&["attention", "--json"]));
+        assert_eq!(attention["items"][0]["kind"], reason);
+        assert_eq!(attention["items"][0]["turn_id"], *turn);
+        previous = turn.clone();
+    }
+}
+
 #[test]
 fn recovery_guard_archive_preserves_failure_after_successful_turn() {
     let dir = tempfile::tempdir().unwrap();

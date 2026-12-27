@@ -331,7 +331,7 @@ enum Rpc {
     Initialize,
     ThreadStart,
     ThreadResume,
-    TurnStart,
+    TurnStart(StartEvidence),
     TurnSteer,
     TurnInterrupt { turn_id: String },
 }
@@ -342,28 +342,43 @@ impl Rpc {
             Self::Initialize => "initialize",
             Self::ThreadStart => "thread/start",
             Self::ThreadResume => "thread/resume",
-            Self::TurnStart => "turn/start",
+            Self::TurnStart(_) => "turn/start",
             Self::TurnSteer => "turn/steer",
             Self::TurnInterrupt { .. } => "turn/interrupt",
         }
     }
 }
 
-/// A JSON-RPC error response.
+/// Notifications seen while the turn/start RPC is still pending. Keep the
+/// announced ID even if its completion also precedes the reply.
+#[derive(Debug, Clone)]
+enum StartEvidence {
+    Awaiting,
+    Started(String),
+    Conflicting,
+}
+
+/// Keep provider-supplied text out of RPC diagnostics. An invalid response
+/// does not establish that the server rejected the request.
 #[derive(Debug)]
-struct RpcError {
-    code: i64,
-    message: String,
+enum RpcError {
+    Rejected(i64),
+    RequiredMcp(i64),
+    InvalidReply,
 }
 
 type RpcReply = Result<Value, RpcError>;
 
 fn rpc_failed(method: &str, err: RpcError) -> ProviderError {
-    ProviderError::Protocol(format!(
-        "{method} request failed ({}): {}",
-        err.code,
-        truncate_summary(&err.message)
-    ))
+    match err {
+        RpcError::Rejected(code) => {
+            ProviderError::Protocol(format!("{method} request failed ({code})"))
+        }
+        RpcError::RequiredMcp(code) => ProviderError::Protocol(format!(
+            "{method} request failed ({code}): required MCP server dgc failed to start"
+        )),
+        RpcError::InvalidReply => ProviderError::Io(format!("inconsistent {method} response")),
+    }
 }
 
 /// An approval request awaiting the user's decision.
@@ -476,8 +491,10 @@ struct Interrupt {
 struct State {
     /// dgc's requests awaiting a response.
     rpcs: HashMap<u64, (Rpc, oneshot::Sender<RpcReply>)>,
+    thread_id: Option<String>,
     /// The running turn.
     current_turn: Option<String>,
+    last_completed: Option<String>,
     local_turn: Option<dgc_protocol::ids::TurnId>,
     /// Idle-skip interrupts invalidate older, unpublished completions.
     completion_generation: u64,
@@ -743,7 +760,7 @@ impl CodexSession {
         {
             let mut state = self.shared.state();
             if state.exited {
-                return Err(if matches!(rpc, Rpc::TurnStart) {
+                return Err(if matches!(rpc, Rpc::TurnStart(_)) {
                     ProviderError::ExitedBeforeSend
                 } else {
                     ProviderError::Exited
@@ -792,7 +809,9 @@ impl ProviderSession for CodexSession {
         Box::pin(async move {
             let params = json!({"threadId": self.thread_id, "input": wire::text_input(text)});
             self.shared.state().local_turn = turn_id;
-            self.call(Rpc::TurnStart, params).await.map(drop)
+            self.call(Rpc::TurnStart(StartEvidence::Awaiting), params)
+                .await
+                .map(drop)
         })
     }
 
@@ -813,11 +832,11 @@ impl ProviderSession for CodexSession {
                 // that turn's turn/completed reaches us, so the code counts
                 // as "ended" even while the turn still looks current; the
                 // manager's fallback interrupt then retires it.
-                Err(err)
-                    if err.code == wire::INVALID_REQUEST
+                Err(RpcError::Rejected(code))
+                    if code == wire::INVALID_REQUEST
                         || self.current_turn().as_deref() != Some(turn_id.as_str()) =>
                 {
-                    debug!(code = err.code, "codex steer raced the end of its turn");
+                    debug!(code, "codex steer raced the end of its turn");
                     Ok(false)
                 }
                 Err(err) => Err(rpc_failed("turn/steer", err)),
@@ -867,14 +886,11 @@ impl ProviderSession for CodexSession {
                     Ok(_) => Ok(()),
                     // "no active turn": it ended first; the reader dropped
                     // whatever of it remains.
-                    Err(err) if err.code == wire::INVALID_REQUEST => {
-                        debug!(code = err.code, "codex turn ended before the interrupt");
+                    Err(RpcError::Rejected(wire::INVALID_REQUEST)) => {
+                        debug!("codex turn ended before the interrupt");
                         Ok(())
                     }
-                    Err(err) => Err(ProviderError::Protocol(format!(
-                        "turn/interrupt request failed ({})",
-                        err.code
-                    ))),
+                    Err(err) => Err(rpc_failed("turn/interrupt", err)),
                 }
             }
             .await;
@@ -1155,12 +1171,18 @@ fn response(state: &mut State, message: &Value) -> Handled {
         debug!(id, "codex response without a waiter");
         return Handled::default();
     };
-    let mut reply = match message.get("error") {
-        Some(error) => Err(RpcError {
-            code: error["code"].as_i64().unwrap_or(0),
-            message: error["message"].as_str().unwrap_or("no detail").to_owned(),
+    let mut reply = match (message.get("error"), message.get("result")) {
+        (None, Some(result)) => Ok(result.clone()),
+        (Some(error), None) => Err(match (error["code"].as_i64(), error["message"].as_str()) {
+            (Some(code), Some("required MCP server dgc failed to start"))
+                if matches!(rpc, Rpc::ThreadStart | Rpc::ThreadResume) =>
+            {
+                RpcError::RequiredMcp(code)
+            }
+            (Some(code), Some(_)) => RpcError::Rejected(code),
+            _ => RpcError::InvalidReply,
         }),
-        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+        _ => Err(RpcError::InvalidReply),
     };
     let mut events = Vec::new();
     match (&rpc, &reply) {
@@ -1168,21 +1190,33 @@ fn response(state: &mut State, message: &Value) -> Handled {
             state.usage_base = matches!(rpc, Rpc::ThreadStart)
                 .then(|| json!({"inputTokens":0,"outputTokens":0,"totalTokens":0}));
             if let Some(thread_id) = thread_id(result) {
+                state.thread_id = Some(thread_id.to_owned());
                 events.push(ProviderEvent::SessionStarted {
                     session_id: thread_id.to_owned(),
                 });
             }
         }
-        (Rpc::TurnStart, Ok(result)) => {
-            if let Some(turn_id) = result["turn"]["id"].as_str() {
-                state.start_turn(turn_id);
+        (Rpc::TurnStart(evidence), result) => match (evidence, result) {
+            (StartEvidence::Awaiting, Err(_)) => state.local_turn = None,
+            (StartEvidence::Awaiting, Ok(value)) => {
+                if let Some(id) = value["turn"]["id"].as_str()
+                    && !id.is_empty()
+                    && !state.ignores_turn(id)
+                    && state.last_completed.as_deref() != Some(id)
+                {
+                    state.start_turn(id);
+                } else {
+                    reply = Err(RpcError::InvalidReply);
+                }
             }
-        }
+            (StartEvidence::Started(id), Ok(value)) if value["turn"]["id"] == *id => {}
+            _ => reply = Err(RpcError::InvalidReply),
+        },
         (Rpc::TurnInterrupt { turn_id }, result) => {
             if result
                 .as_ref()
                 .err()
-                .is_none_or(|err| err.code == wire::INVALID_REQUEST)
+                .is_none_or(|err| matches!(err, RpcError::Rejected(wire::INVALID_REQUEST)))
             {
                 // A later completion of this turn will be dropped.
                 if state.current_turn.as_deref() == Some(turn_id.as_str()) {
@@ -1238,15 +1272,7 @@ fn notification(state: &mut State, method: &str, params: &Value) -> Vec<Provider
             }
             Vec::new()
         }
-        "turn/started" => {
-            if let Some(turn_id) = params["turn"]["id"].as_str()
-                && state.current_turn.is_none()
-                && !state.ignores_turn(turn_id)
-            {
-                state.start_turn(turn_id);
-            }
-            Vec::new()
-        }
+        "turn/started" | "turn/completed" => turn_notification(state, method, params),
         "item/started" => item_started(state, params),
         "item/agentMessage/delta" => message_delta(state, params),
         "item/completed" => item_completed(state, params),
@@ -1276,7 +1302,6 @@ fn notification(state: &mut State, method: &str, params: &Value) -> Vec<Provider
                 _ => Vec::new(),
             }
         }
-        "turn/completed" => turn_completed(state, params),
         "account/rateLimits/updated" => {
             let snapshot = &params["rateLimits"];
             let Some(reason) = snapshot["rateLimitReachedType"].as_str() else {
@@ -1456,6 +1481,58 @@ fn turn_usage(state: &mut State, turn_id: &str) -> Option<Value> {
     Some(usage)
 }
 
+fn turn_notification(state: &mut State, method: &str, params: &Value) -> Vec<ProviderEvent> {
+    if let (Some(expected), Some(actual)) =
+        (state.thread_id.as_deref(), params["threadId"].as_str())
+        && expected != actual
+    {
+        return Vec::new();
+    }
+    let started = method == "turn/started";
+    let id = params["turn"]["id"].as_str().filter(|id| !id.is_empty());
+    if let Some(id) = id {
+        if state.ignores_turn(id) {
+            return if started {
+                Vec::new()
+            } else {
+                turn_completed(state, params)
+            };
+        }
+        if state.last_completed.as_deref() == Some(id) {
+            return Vec::new();
+        }
+    }
+
+    // Only one turn/start can be in flight per session. Its caller is
+    // blocked on the RPC, so attach conflicts to the reply itself.
+    if let Some(pending) = state.rpcs.values_mut().find_map(|(rpc, _)| match rpc {
+        Rpc::TurnStart(evidence) => Some(evidence),
+        _ => None,
+    }) {
+        match (&*pending, id) {
+            (StartEvidence::Awaiting, Some(id)) if started => {
+                *pending = StartEvidence::Started(id.to_owned());
+                state.start_turn(id);
+            }
+            (StartEvidence::Started(expected), Some(id)) if expected == id => {}
+            _ => {
+                *pending = StartEvidence::Conflicting;
+                return Vec::new();
+            }
+        }
+    }
+    if state.current_turn.is_some()
+        && (id.is_none() || (started && state.current_turn.as_deref() != id))
+    {
+        return vec![ProviderEvent::AmbiguousTurn];
+    }
+    if started {
+        Vec::new()
+    } else {
+        turn_completed(state, params)
+    }
+}
+
 fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
     let turn = &params["turn"];
     let Some(turn_id) = turn["id"].as_str() else {
@@ -1466,6 +1543,7 @@ fn turn_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
     if !suppressed && state.current_turn.as_deref() != Some(turn_id) {
         return Vec::new();
     }
+    state.last_completed = Some(turn_id.to_owned());
     let mut events = state.end_turn(turn_id);
     let usage = if suppressed {
         None
@@ -1726,6 +1804,100 @@ fn permissions_summary(params: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_start() -> State {
+        let mut state = State {
+            thread_id: Some("thread".into()),
+            ..State::default()
+        };
+        let (tx, _rx) = oneshot::channel();
+        state
+            .rpcs
+            .insert(1, (Rpc::TurnStart(StartEvidence::Awaiting), tx));
+        state
+    }
+
+    #[test]
+    fn dispatch_guard_other_threads_and_old_turns_do_not_conflict() {
+        let mut state = pending_start();
+        state.suppressed.insert("interrupted".into());
+        state.last_completed = Some("completed".into());
+        for (thread, id) in [
+            ("other", "foreign"),
+            ("thread", "completed"),
+            ("thread", "interrupted"),
+        ] {
+            let params = json!({"threadId": thread, "turn":{"id":id,"status":"completed"}});
+            assert!(notification(&mut state, "turn/started", &params).is_empty());
+            assert!(notification(&mut state, "turn/completed", &params).is_empty());
+        }
+        let reply = response(&mut state, &json!({"id":1,"result":{"turn":{"id":"new"}}}));
+        assert!(reply.reply.unwrap().1.is_ok());
+        let foreign = json!({"threadId":"other","turn":{"id":"new","status":"completed"}});
+        assert!(notification(&mut state, "turn/completed", &foreign).is_empty());
+        assert_eq!(state.current_turn.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn dispatch_guard_early_notifications_prevent_retry_after_rejection() {
+        for (method, turn) in [
+            ("turn/started", json!({})),
+            ("turn/started", json!({"id":23})),
+            ("turn/completed", json!({"id":"new","status":"completed"})),
+        ] {
+            let mut state = pending_start();
+            notification(
+                &mut state,
+                method,
+                &json!({"threadId":"thread","turn":turn}),
+            );
+            let reply = response(
+                &mut state,
+                &json!({"id":1,"error":{"code":-32602,"message":"rejected"}}),
+            );
+            assert!(
+                matches!(reply.reply.unwrap().1, Err(RpcError::InvalidReply)),
+                "{method} {turn}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_guard_interrupted_id_cannot_start_a_replacement() {
+        let mut state = pending_start();
+        state.suppressed.insert("old".into());
+        let reply = response(&mut state, &json!({"id":1,"result":{"turn":{"id":"old"}}}));
+        assert!(matches!(
+            reply.reply.unwrap().1,
+            Err(RpcError::InvalidReply)
+        ));
+        assert!(state.current_turn.is_none());
+    }
+
+    #[test]
+    fn dispatch_guard_late_start_reply_cannot_reopen_a_completed_turn() {
+        for id in ["original", "different"] {
+            let mut state = pending_start();
+            notification(
+                &mut state,
+                "turn/started",
+                &json!({"turn":{"id":"original"}}),
+            );
+            let completed = notification(
+                &mut state,
+                "turn/completed",
+                &json!({"turn":{"id":"original","status":"completed"}}),
+            );
+            assert!(matches!(
+                completed.as_slice(),
+                [ProviderEvent::TurnCompleted { .. }]
+            ));
+            let reply = response(&mut state, &json!({"id":1, "result":{"turn":{"id":id}}}));
+            assert_eq!(reply.reply.unwrap().1.is_ok(), id == "original");
+            assert!(state.current_turn.is_none());
+        }
+    }
+
     #[test]
     fn run_recovery_usage_uses_each_thread_delta_once() {
         let mut state = State {

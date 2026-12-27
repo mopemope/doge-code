@@ -439,6 +439,10 @@ dgc runs wait "$RUN" --timeout 30m --json
   `show` prints the full parent ID. `ls`, the TUI, and MCP fetch the agent
   list in pages automatically, including when the full list exceeds the
   socket's per-message limit.
+- `dgc archive ID` stops a live session before saving the archive. If saving
+  the record or appending the event fails, the command reports an error.
+  Check `dgc show ID` after fixing storage. Retry the archive if the record
+  still shows an unarchived agent.
 - `dgc purge ID...` permanently deletes archived agent records and their
   stored event history and queues. Use `dgc purge --archived-before DURATION`
   to select agents archived more than that long ago (for example `30m`,
@@ -476,15 +480,26 @@ dgc runs wait "$RUN" --timeout 30m --json
   dgc stops the session for review. It does not send the replacement. Inspect
   `dgc logs AGENT` before resuming. A manual resume can send queued input.
 
-Before sending a queued message, dgc records the attempted turn in the
-agent's log and saves the remaining queue. If either step fails, it stops
-the session before sending. If the provider rejects the request or has
-already exited before the send, dgc puts the message back at the front of
-the queue. If that save fails, the turn stays failed. Check the agent's
-log and `queue.json` before resuming. If the connection breaks during a
-send or the send times out,
-the outcome is unknown. Check `dgc logs AGENT` before resuming. A resume
-can send the remaining messages but will not repeat the uncertain one.
+Before sending a new turn, dgc records the input and turn ID. This includes
+an immediate send, an interrupt replacement and review feedback. An idle
+agent shows as running while it waits for the provider to acknowledge the
+send. The `user (queue)` label records the requested behavior, including
+when the command reports `sent` for immediate delivery.
+
+A `turn started` log entry records the attempt. Use `dgc wait AGENT` for
+the result. An explicit rejection fails that turn (exit 3), even after an
+earlier success. If the provider connection breaks during delivery, the
+send times out or Codex gives conflicting turn IDs, dgc stops the session
+with an unknown outcome (exit 5). Inspect
+`dgc logs AGENT` before resuming. A resume can send remaining queued
+messages but will not repeat the uncertain input.
+
+For queued input dgc also saves the remaining queue before sending. If it
+cannot record the turn or save the queue, it stops the session before
+sending. If the provider rejects the request or has already exited before
+the send, dgc puts the queued message back at the front. If that save
+fails, the turn stays failed. Check the agent's log and `queue.json`
+before resuming.
 
 If an interrupt stops the turn but dgc cannot save the empty queue, the
 command reports an error and dgc stops the session without sending a
@@ -688,6 +703,12 @@ multi-line text are indented by four spaces. A prompt or reply longer than
 daemon-supplied text (agent output, summaries, errors) escaped (`\r`, `\t`,
 `\x1b`, `\u{202e}`; newlines are kept only where text may span lines), so a
 terminal escape cannot hide or rewrite what is displayed.
+
+For a rejected Codex JSON-RPC request, dgc reports the method and numeric
+error code. It omits the provider's free-form RPC error text, which can
+echo input. A recognized failure to start the required dgc MCP server
+also has a fixed diagnostic. Agent output and turn errors remain in the
+agent's private history.
 
 When Claude first reports a mode during initialization, dgc records it if it
 differs from the requested mode, allows auto-approval, or comes from a resumed process.
