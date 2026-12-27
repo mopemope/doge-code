@@ -2748,6 +2748,65 @@ fn dispatch_guard_ambiguous_start_reply_is_not_retryable() {
 }
 
 #[test]
+fn turn_recovery_unknown_during_codex_interrupt_blocks_replacement() {
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
+    codex_turn_fixture(
+        &a,
+        false,
+        r#"{"send":{"id":"${turn}","result":{"turn":{"id":"turn-1"}}}}
+// Synthetic: Codex finishes with an unrecognized status before rejecting the interrupt.
+{"expect":{"method":"turn/interrupt","id":"${ANY}"}}
+{"capture":"interrupt","path":"/id"}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"unexpected"}}}}
+{"send":{"id":"${interrupt}","error":{"code":-32603,"message":"late interrupt"}}}
+{"expect_eof":true}"#,
+    );
+    let a = a.with_workspace(None);
+    let id = created_id(&a.run_agent("codex", &["first"]));
+    a.wait_state(&id, "running");
+    let send = a.run(&["send", &id, "--behavior", "interrupt", "next"]);
+    assert!(!send.status.success(), "{send:?}");
+    a.wait_state(&id, "failed");
+    let logs = stdout(&a.run(&["logs", &id]));
+    assert!(
+        logs.contains("outcome unknown") && !logs.contains("user (interrupt): next"),
+        "{logs}"
+    );
+    assert!(stderr(&send).contains("review"), "{send:?}");
+    assert_eq!(
+        a.run(&["wait", &id, "--timeout", "3s"]).status.code(),
+        Some(5)
+    );
+}
+
+#[test]
+fn turn_recovery_codex_missing_status_requires_review() {
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
+    codex_turn_fixture(
+        &a,
+        false,
+        r#"{"send":{"id":"${turn}","result":{"turn":{"id":"turn-1"}}}}
+// Synthetic completion without a status for the acknowledged turn.
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1"}}}}
+{"expect_eof":true}"#,
+    );
+    let a = a.with_workspace(None);
+    let id = created_id(&a.run_agent("codex", &["first"]));
+    a.wait_state(&id, "failed");
+    let wait = a.run(&["wait", &id, "--json", "--timeout", "3s"]);
+    assert_eq!(wait.status.code(), Some(5), "{wait:?}");
+    let report: Value = serde_json::from_str(&stdout(&wait)).unwrap();
+    assert_eq!(report["reason"], "needs_review");
+    assert!(report["targets"][0]["turn_id"].is_string());
+    let attention = json(&a.run(&["attention", "--json"]));
+    assert_eq!(attention["items"][0]["kind"], "needs_review");
+    assert_eq!(
+        attention["items"][0]["turn_id"],
+        report["targets"][0]["turn_id"]
+    );
+}
+
+#[test]
 fn dispatch_guard_wait_never_reuses_success_for_the_next_send() {
     let a = AgentEnv::new("claude_turn", Some("codex_followup")).with_workspace(None);
     let id = created_id(&a.run_agent("codex", &["first"]));

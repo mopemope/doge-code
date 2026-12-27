@@ -431,6 +431,9 @@ dgc runs wait "$RUN" --timeout 30m --json
   failed agent, reusing its provider session when available). For agents outside runs,
   resume sends the queued original prompt if the provider failed to start. A resumed
   agent created by a schedule stays available for follow-up input.
+  If dgc cannot log the start of a resume, it attempts to restore the
+  previous agent record. Once storage is available, check `dgc show ID`
+  and retry `dgc resume ID` for a stopped or failed agent.
   In the human-readable `ls` output, children are indented under their
   parent and `mcp` marks enabled agents. If a parent is hidden, its child
   keeps its indentation and shows `↳ parent <short id>`. Each row now
@@ -493,6 +496,19 @@ send times out or Codex gives conflicting turn IDs, dgc stops the session
 with an unknown outcome (exit 5). Inspect
 `dgc logs AGENT` before resuming. A resume can send remaining queued
 messages but will not repeat the uncertain input.
+
+If Codex reports a missing or unrecognized completion status, dgc records
+an unknown outcome and stops the session. Check `dgc logs AGENT` before
+resuming. Remaining queued messages stay available for manual resume.
+If dgc receives that unknown result while handling an interrupt, it
+blocks the replacement. The usual queue discard still applies when the
+interrupt succeeds.
+
+If dgc cannot write a turn's completion to the event log, it stops the
+session before sending the next queued message or automatically archiving
+the agent. Check `dgc show AGENT` for the error. If the provider already
+accepted an interrupt, dgc still discards the queue, reports the error
+and does not send a replacement.
 
 For queued input dgc also saves the remaining queue before sending. If it
 cannot record the turn or save the queue, it stops the session before
