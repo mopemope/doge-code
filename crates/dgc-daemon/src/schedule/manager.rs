@@ -19,7 +19,7 @@ use super::cron::CronExpr;
 use super::localtime::LocalClock;
 use crate::agent::{AgentError, AgentManager, CreateOptions};
 use crate::provider;
-use crate::store::{Store, StoreError};
+use crate::store::{ScheduleTiming, Store, StoreError};
 use crate::time::format_rfc3339;
 use crate::workspace::{WorkspaceError, WorkspaceManager};
 
@@ -73,7 +73,14 @@ enum TargetStatus {
     Unavailable(&'static str),
 }
 
+impl ScheduleTiming {
+    fn search_after(self, now: i64) -> i64 {
+        self.consumed_through.map_or(now, |last| now.max(last))
+    }
+}
+
 struct Entry {
+    timing: ScheduleTiming,
     schedule: Option<Arc<Schedule>>,
     // A run cannot be rolled back if the provider accepted it. Retry its
     // write before attempting another run in this daemon.
@@ -104,15 +111,14 @@ impl ScheduleManager {
         workspaces: Arc<WorkspaceManager>,
         clock: Arc<dyn LocalClock>,
     ) -> Result<Self, StoreError> {
-        let view: ScheduleView = store
-            .list_schedules()?
-            .into_iter()
-            .map(|schedule| (schedule.id.clone(), Arc::new(schedule)))
-            .collect();
-        let entries = view
-            .iter()
-            .map(|(id, schedule)| (id.clone(), new_entry(Arc::clone(schedule))))
-            .collect();
+        let mut view = ScheduleView::new();
+        let mut entries = Entries::new();
+        for record in store.list_schedule_records()? {
+            let timing = record.timing();
+            let schedule = Arc::new(record.schedule);
+            view.insert(schedule.id.clone(), Arc::clone(&schedule));
+            entries.insert(schedule.id.clone(), new_entry(schedule, timing));
+        }
         Ok(Self {
             store,
             agents,
@@ -174,9 +180,13 @@ impl ScheduleManager {
             recent_runs: Vec::new(),
             created_at: format_rfc3339(i128::from(now.max(0)) * 1000),
         };
-        self.store.put_schedule(&schedule)?;
+        let timing = ScheduleTiming::default();
+        self.store.put_schedule_record(&schedule, timing)?;
         let snapshot = Arc::new(schedule.clone());
-        entries.insert(schedule.id.clone(), new_entry(Arc::clone(&snapshot)));
+        entries.insert(
+            schedule.id.clone(),
+            new_entry(Arc::clone(&snapshot), timing),
+        );
         self.publish(&snapshot);
         Ok(schedule)
     }
@@ -260,7 +270,7 @@ impl ScheduleManager {
             return Err(ScheduleError::InvalidState("ended"));
         }
         schedule.state = ScheduleState::Paused;
-        self.store.put_schedule(&schedule)?;
+        self.store.put_schedule_record(&schedule, entry.timing)?;
         let snapshot = Arc::new(schedule.clone());
         self.publish(&snapshot);
         entry.schedule = Some(snapshot);
@@ -288,10 +298,11 @@ impl ScheduleManager {
         if let Some(reason) = limit_reached(&schedule, now) {
             end(&mut schedule, reason);
         } else {
-            schedule.next_run_at = Some(self.next_run(&schedule.cron, now)?);
+            schedule.next_run_at =
+                Some(self.next_run(&schedule.cron, entry.timing.search_after(now))?);
             schedule.state = ScheduleState::Active;
         }
-        self.store.put_schedule(&schedule)?;
+        self.store.put_schedule_record(&schedule, entry.timing)?;
         let ended = schedule.state == ScheduleState::Ended;
         let snapshot = Arc::new(schedule.clone());
         self.publish(&snapshot);
@@ -436,7 +447,8 @@ impl ScheduleManager {
         if shutdown.is_some_and(stopping) {
             return Ok(());
         }
-        self.flush(&mut entry)?;
+        let entry = &mut *entry;
+        self.flush(entry)?;
         let Some(schedule) = entry.schedule.as_mut() else {
             return Ok(());
         };
@@ -446,40 +458,60 @@ impl ScheduleManager {
         }
         if let Some(reason) = limit_reached(schedule, now) {
             end(schedule, reason);
-            return self.persist(&mut entry);
+            return self.persist(entry);
         }
         let target = self.target_status(&schedule.target)?;
         if let TargetStatus::Unavailable(reason) = target {
             end(schedule, reason);
-            return self.persist(&mut entry);
+            return self.persist(entry);
         }
         if schedule.state != ScheduleState::Active {
             return Ok(());
         }
-        let Some(due) = schedule.next_run_at else {
+        let Some(saved_due) = schedule.next_run_at else {
             end(schedule, "no_next_run");
-            return self.persist(&mut entry);
+            return self.persist(entry);
+        };
+        let due = if let Some(last) = entry.timing.consumed_through
+            && saved_due <= last
+        {
+            // Recover the first unconsumed time, even if it is already due.
+            // The usual grace period still applies.
+            let Ok(next) = self.next_run(&schedule.cron, last) else {
+                end(schedule, "no_next_run");
+                return self.persist(entry);
+            };
+            if next > now {
+                schedule.next_run_at = Some(next);
+                return self.persist(entry);
+            }
+            next
+        } else {
+            saved_due
         };
         if due > now {
             // A backward clock adjustment can put an earlier cron match back
             // in the future. Reschedule without dispatching a run this tick.
-            if let Ok(next) = self.next_run(&schedule.cron, now)
+            if let Ok(next) = self.next_run(&schedule.cron, entry.timing.search_after(now))
                 && next < due
             {
                 schedule.next_run_at = Some(next);
-                return self.persist(&mut entry);
+                return self.persist(entry);
             }
             return Ok(());
         }
         schedule.next_run_at = self.next_run(&schedule.cron, now).ok();
+        let previous = entry.timing;
+        entry.timing.consumed_through = Some(due);
         let outcome = if now.saturating_sub(due) > MISSED_AFTER_SECS {
             RunOutcome::Missed
         } else {
             // Consume the due time on disk before sending anything to a
             // provider, so a restart cannot repeat this timed occurrence.
-            if let Err(err) = self.store.put_schedule(schedule) {
+            if let Err(err) = self.store.put_schedule_record(schedule, entry.timing) {
                 // No side effect started. A later tick may retry the write.
-                schedule.next_run_at = Some(due);
+                schedule.next_run_at = Some(saved_due);
+                entry.timing = previous;
                 return Err(err.into());
             }
             self.publish(&Arc::new(schedule.clone()));
@@ -489,7 +521,7 @@ impl ScheduleManager {
         if schedule.state == ScheduleState::Active && schedule.next_run_at.is_none() {
             end(schedule, "no_next_run");
         }
-        self.persist(&mut entry)
+        self.persist(entry)
     }
 
     async fn entry(&self, id: &ScheduleId) -> Result<Arc<Mutex<Entry>>, ScheduleError> {
@@ -697,7 +729,7 @@ impl ScheduleManager {
     fn flush(&self, entry: &mut Entry) -> Result<(), ScheduleError> {
         if entry.dirty {
             if let Some(schedule) = &entry.schedule {
-                self.store.put_schedule(schedule)?;
+                self.store.put_schedule_record(schedule, entry.timing)?;
             }
             entry.dirty = false;
         }
@@ -705,8 +737,9 @@ impl ScheduleManager {
     }
 }
 
-fn new_entry(schedule: Arc<Schedule>) -> Arc<Mutex<Entry>> {
+fn new_entry(schedule: Arc<Schedule>, timing: ScheduleTiming) -> Arc<Mutex<Entry>> {
     Arc::new(Mutex::new(Entry {
+        timing,
         schedule: Some(schedule),
         dirty: false,
     }))
