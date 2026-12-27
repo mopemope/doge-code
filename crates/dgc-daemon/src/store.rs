@@ -39,6 +39,42 @@ pub(crate) struct RunProcess {
     pub resume_id: Option<dgc_protocol::ids::ResumeId>,
     pub spawn: crate::spawn_registry::ProviderSpawn,
 }
+// Keep the dispatch boundary in the same atomic write as next_run_at, but
+// out of the public schedule RPC. The older record format had no timing field.
+#[derive(Clone, Copy, Default, serde::Deserialize, Serialize)]
+pub(crate) struct ScheduleTiming {
+    pub consumed_through: Option<i64>,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+pub(crate) struct ScheduleRecord<T> {
+    #[serde(flatten)]
+    pub schedule: T,
+    timing: Option<ScheduleTiming>,
+}
+
+impl ScheduleRecord<Schedule> {
+    pub fn timing(&self) -> ScheduleTiming {
+        // An older daemon may have advanced next_run_at just before a
+        // crash, without recording the launch. Preserve that boundary.
+        self.timing.unwrap_or_else(|| {
+            let saved = self.schedule.next_run_at.map(|next| next.saturating_sub(1));
+            // Old versions could already have rewound next_run_at. Only
+            // late runs are unambiguous: manual runs always use at as due.
+            let timed = self
+                .schedule
+                .recent_runs
+                .iter()
+                .filter(|run| run.scheduled_for < run.at)
+                .map(|run| run.scheduled_for)
+                .max();
+            ScheduleTiming {
+                consumed_through: saved.max(timed),
+            }
+        })
+    }
+}
+
 const SCHEDULES_DIR: &str = "schedules";
 const SCRIPT_TRUST_DIR: &str = "script-trust";
 
@@ -468,15 +504,49 @@ impl Store {
     }
 
     pub fn put_schedule(&self, schedule: &Schedule) -> Result<(), StoreError> {
-        self.put(SCHEDULES_DIR, schedule.id.as_str(), schedule)
+        // An update through the public model has no dispatch history of its
+        // own. Preserve the existing timing, including legacy records.
+        let timing = self
+            .get_schedule_record(&schedule.id)?
+            .map_or_else(ScheduleTiming::default, |record| record.timing());
+        self.put_schedule_record(schedule, timing)
+    }
+    pub(crate) fn put_schedule_record(
+        &self,
+        schedule: &Schedule,
+        timing: ScheduleTiming,
+    ) -> Result<(), StoreError> {
+        self.put(
+            SCHEDULES_DIR,
+            schedule.id.as_str(),
+            &ScheduleRecord {
+                schedule,
+                timing: Some(timing),
+            },
+        )
     }
     pub fn get_schedule(&self, id: &ScheduleId) -> Result<Option<Schedule>, StoreError> {
+        Ok(self.get_schedule_record(id)?.map(|entry| entry.schedule))
+    }
+    fn get_schedule_record(
+        &self,
+        id: &ScheduleId,
+    ) -> Result<Option<ScheduleRecord<Schedule>>, StoreError> {
         read_record(&self.file_path(SCHEDULES_DIR, id.as_str()), |entry| {
-            entry.id.as_str()
+            entry.schedule.id.as_str()
         })
     }
     pub fn list_schedules(&self) -> Result<Vec<Schedule>, StoreError> {
-        self.list(SCHEDULES_DIR, |entry| entry.id.as_str())
+        Ok(self
+            .list_schedule_records()?
+            .into_iter()
+            .map(|entry| entry.schedule)
+            .collect())
+    }
+    pub(crate) fn list_schedule_records(
+        &self,
+    ) -> Result<Vec<ScheduleRecord<Schedule>>, StoreError> {
+        self.list(SCHEDULES_DIR, |entry| entry.schedule.id.as_str())
     }
     pub fn remove_schedule(&self, id: &ScheduleId) -> Result<bool, StoreError> {
         self.remove(SCHEDULES_DIR, id.as_str())

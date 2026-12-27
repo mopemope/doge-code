@@ -86,7 +86,11 @@ releases the lock.
 - **Schedules** (`schedule/manager.rs`). New-agent schedules may set
   `archive_when_done` to archive successful runs after their normal idle
   stop. The setting defaults to false. Failed and interrupted runs keep
-  their records for inspection.
+  their records for inspection. Before a timed launch or heartbeat send,
+  the daemon writes `timing.consumed_through` and `next_run_at` together.
+  This private store field bounds cron recalculation across clock changes,
+  restarts and resume. Manual runs preserve it. Legacy records use the
+  saved next run as the earliest eligible occurrence.
 - **Processes** (`process.rs`): each provider leads its own process group;
   terminate is SIGTERM then SIGKILL to the group, and dropping a child kills
   it. Stdout is read line by line with a size cap; only a stderr tail is kept

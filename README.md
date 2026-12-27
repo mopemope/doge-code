@@ -857,11 +857,19 @@ finds a timed run more than 120 seconds overdue, it records one `missed` entry
 and computes the next run. A scheduled launch is `skipped` if the previous
 agent is still starting, running, or waiting for permission, even if its
 record is missing. A heartbeat skips a busy, stopped or failed agent.
-The daemon saves the next run before launching or sending, so a restart loads
-the advanced time. A daemon crash just after a launch or send can
-leave that run absent from the history and count. If a backward clock
-adjustment puts an earlier cron match in the future, the daemon saves that
-earlier time as the next run.
+Before launching or sending, the daemon saves both the scheduled time it
+has processed and the next run. A crash can leave the result out of the
+history and count. If the clock moves backward, dgc can move the next run
+earlier, but never back to or before a processed scheduled time. This also
+applies after a restart or `schedule resume`. Manual runs do not consume
+scheduled times.
+
+For records from older versions, dgc keeps the saved next run as the
+earliest possible time. It also checks the history for late timed runs in
+case the older daemon already moved the next run backward. Older records
+cannot distinguish a run made exactly on time from a manual run at that
+second. If the clock already moved backward before upgrading, check the
+next run with `dgc schedule show ID`.
 
 If saving a run fails after the provider accepted it, the daemon keeps the
 run in memory. `ls` and `show` include it while the daemon retries the save.

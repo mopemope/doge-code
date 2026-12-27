@@ -672,6 +672,180 @@ async fn schedule_tick_recomputes_next_run_when_clock_moves_backwards() {
 }
 
 #[tokio::test]
+async fn clock_rollback_does_not_launch_the_same_minute_twice() {
+    let h = Harness::default();
+    let schedule = h.create().await;
+    h.manager.tick(DUE).await;
+    let first = h.read(&schedule).last_agent_id.unwrap();
+    wait_state(&h.agents, &first, AgentState::Stopped).await;
+
+    h.manager.tick(DUE - 1).await;
+    h.manager.tick(DUE).await;
+    h.shutdown().await;
+    let stored = h.read(&schedule);
+    assert_eq!(stored.runs, 1);
+    assert_eq!(stored.recent_runs.len(), 1);
+    assert_eq!(stored.next_run_at, Some(DUE + 60));
+    assert_eq!(h.agents.list().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn clock_rollback_keeps_heartbeat_progress_across_pause_and_restart() {
+    let mut h = Harness::new("heartbeat", DaemonConfig::default());
+    let agent = h.create_agent().await;
+    wait_state(&h.agents, &agent.id, AgentState::Idle).await;
+    let schedule = h.heartbeat(agent.id).await;
+    h.manager.tick(DUE).await;
+    assert_eq!(h.read(&schedule).runs, 1);
+    h.manager.pause(&schedule.id).await.unwrap();
+    h.restart("complete", DaemonConfig::default()).await;
+    let resumed = h.manager.resume_at(&schedule.id, NOW).await.unwrap();
+    assert_eq!(resumed.next_run_at, Some(DUE + 60));
+    h.manager.tick(DUE).await;
+    assert_eq!(h.read(&schedule).recent_runs.len(), 1);
+}
+
+#[tokio::test]
+async fn clock_rollback_after_a_crash_cannot_replay_the_reserved_minute() {
+    let mut h = Harness::default();
+    let schedule = h.create().await;
+    let (started, release) = h.gate_first_launch();
+    let manager = h.manager.clone();
+    let task = tokio::spawn(async move { manager.tick(DUE).await });
+    timeout(WAIT, started).await.unwrap().unwrap();
+    let file = h
+        .paths
+        .state_dir
+        .join("schedules")
+        .join(format!("{}.json", schedule.id));
+    // Snapshot the actual pre-launch write, before the outcome is known.
+    let pending = std::fs::read(&file).unwrap();
+    release.send(()).unwrap();
+    task.await.unwrap();
+    h.shutdown().await;
+    std::fs::write(file, pending).unwrap();
+    h.restart("complete", DaemonConfig::default()).await;
+    h.manager.tick(NOW).await;
+    h.manager.tick(DUE).await;
+    h.shutdown().await;
+    assert_eq!(h.agents.list().unwrap().len(), 1);
+    let stored = h.read(&schedule);
+    assert!(stored.recent_runs.is_empty());
+    assert_eq!(stored.next_run_at, Some(DUE + 60));
+}
+
+#[tokio::test]
+async fn clock_rollback_legacy_snapshot_keeps_the_saved_next_run() {
+    let mut h = Harness::default();
+    let schedule = h.create().await;
+    let file = h
+        .paths
+        .state_dir
+        .join("schedules")
+        .join(format!("{}.json", schedule.id));
+    // The old pre-launch record had no history and no private timing field.
+    let mut old = serde_json::json!({"version": 1, "data": schedule});
+    old["data"]["next_run_at"] = (DUE + 60).into();
+    std::fs::write(file, serde_json::to_vec(&old).unwrap()).unwrap();
+    h.restart("complete", DaemonConfig::default()).await;
+    h.manager.tick(NOW).await;
+    h.manager.tick(DUE).await;
+    assert_eq!(h.read(&schedule).next_run_at, Some(DUE + 60));
+    h.manager.tick(DUE + 60).await;
+    h.shutdown().await;
+    let stored = h.read(&schedule);
+    assert_eq!(stored.runs, 1);
+    assert_eq!(stored.recent_runs[0].scheduled_for, DUE + 60);
+    assert!(
+        serde_json::to_value(stored)
+            .unwrap()
+            .get("timing")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn clock_rollback_repair_legacy_history_prevents_a_second_launch() {
+    let mut h = Harness::default();
+    let schedule = h.create().await;
+    h.manager.tick(DUE + 1).await;
+    h.shutdown().await;
+    let mut old = h.read(&schedule);
+    // An older daemon moved next_run_at back after a late timed run.
+    old.next_run_at = Some(DUE);
+    let file = h
+        .paths
+        .state_dir
+        .join("schedules")
+        .join(format!("{}.json", schedule.id));
+    std::fs::write(
+        file,
+        serde_json::to_vec(&serde_json::json!({"version":1,"data":old})).unwrap(),
+    )
+    .unwrap();
+    h.restart("complete", DaemonConfig::default()).await;
+    h.manager.tick(DUE).await;
+    h.shutdown().await;
+    assert_eq!(h.agents.list().unwrap().len(), 1);
+    assert_eq!(h.read(&schedule).next_run_at, Some(DUE + 60));
+}
+
+#[tokio::test]
+async fn clock_rollback_repair_applies_grace_to_first_unconsumed_occurrence() {
+    for delay in [0, 120, 121] {
+        let mut h = Harness::default();
+        let schedule = h.create().await;
+        h.manager.tick(DUE).await;
+        h.shutdown().await;
+        let mut stale = h.read(&schedule);
+        stale.next_run_at = Some(DUE);
+        h.store.put_schedule(&stale).unwrap();
+        h.restart("complete", DaemonConfig::default()).await;
+        h.manager.tick(DUE + 60 + delay).await;
+        h.shutdown().await;
+        let stored = h.read(&schedule);
+        assert_eq!(stored.recent_runs.len(), 2, "delay {delay}");
+        assert_eq!(stored.recent_runs[1].scheduled_for, DUE + 60);
+        if delay <= 120 {
+            assert_eq!(stored.runs, 2);
+        } else {
+            assert_eq!(stored.recent_runs[1].outcome, RunOutcome::Missed);
+            assert_eq!(stored.runs, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn clock_rollback_manual_run_does_not_consume_a_timed_run() {
+    let mut h = Harness::default();
+    let schedule = h.create().await;
+    h.manager.run_at(&schedule.id, DUE).await.unwrap();
+    let id = h.read(&schedule).last_agent_id.unwrap();
+    wait_state(&h.agents, &id, AgentState::Stopped).await;
+    h.restart("complete", DaemonConfig::default()).await;
+    h.manager.tick(NOW).await;
+    h.manager.tick(DUE).await;
+    h.shutdown().await;
+    assert_eq!(h.read(&schedule).runs, 2);
+    assert_eq!(h.agents.list().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn clock_rollback_stale_next_run_cannot_override_dispatch_progress() {
+    let mut h = Harness::default();
+    let schedule = h.create().await;
+    h.manager.tick(DUE).await;
+    let mut stored = h.read(&schedule);
+    stored.next_run_at = Some(DUE);
+    h.store.put_schedule(&stored).unwrap();
+    h.restart("complete", DaemonConfig::default()).await;
+    h.manager.tick(DUE).await;
+    h.shutdown().await;
+    assert_eq!(h.agents.list().unwrap().len(), 1);
+    assert_eq!(h.read(&schedule).next_run_at, Some(DUE + 60));
+}
+
+#[tokio::test]
 async fn record_identity_restart_does_not_reactivate_a_removed_schedule_from_a_copy() {
     let mut h = Harness::default();
     let removed = h.create().await;
