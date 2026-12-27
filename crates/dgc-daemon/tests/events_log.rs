@@ -46,6 +46,49 @@ fn append_assigns_monotonic_seq() {
 }
 
 #[test]
+fn event_identity_reopen_ignores_foreign_sequence_in_current_generation() {
+    let dir = tempdir().unwrap();
+    let id = AgentId::generate();
+    let mut log = EventLog::open(dir.path(), id.clone(), 4096).unwrap();
+    let own = log.append(text(1)).unwrap();
+    drop(log);
+    let current = dir.path().join("events.jsonl");
+    fs::rename(&current, dir.path().join("events.1.jsonl")).unwrap();
+    let foreign = AgentEvent {
+        agent_id: AgentId::generate(),
+        seq: u64::MAX,
+        ..own.clone()
+    };
+    fs::write(current, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    let mut log = EventLog::open(dir.path(), id, 4096).unwrap();
+    assert_eq!(log.last_seq(), 1);
+    assert_eq!(log.read_tail(1).unwrap(), std::slice::from_ref(&own));
+    let next = log.append(text(2)).unwrap();
+    assert_eq!(next.seq, 2);
+    assert_eq!(log.read_page(0, 10).unwrap(), [own, next]);
+}
+
+#[test]
+fn event_identity_seek_cannot_skip_local_events_using_a_foreign_cursor() {
+    let dir = tempdir().unwrap();
+    let mut log = EventLog::open(dir.path(), AgentId::generate(), 1 << 20).unwrap();
+    let own = log.append(text(1)).unwrap();
+    let mut file = fs::File::create(dir.path().join("events.jsonl")).unwrap();
+    let foreign = AgentId::generate();
+    // Ensure the first binary search probe lands among foreign lines.
+    for seq in 1..=400 {
+        let mut event = AgentEvent { seq, ..own.clone() };
+        if (150..=250).contains(&seq) {
+            event.agent_id = foreign.clone();
+            event.seq = 10;
+        }
+        writeln!(file, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+    }
+    assert_eq!(seqs(&log.read_page(10, 3).unwrap()), [11, 12, 13]);
+    assert_eq!(seqs(&log.read_page(149, 2).unwrap()), [251, 252]);
+}
+
+#[test]
 fn restart_history_sequence_never_wraps_or_rotates_on_exhaustion() {
     let dir = tempdir().unwrap();
     let id = AgentId::generate();

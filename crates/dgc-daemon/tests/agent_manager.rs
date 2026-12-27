@@ -2485,6 +2485,100 @@ fn recovery_permission_log(h: &Harness, state: AgentState) -> (AgentId, Permissi
 }
 
 #[test]
+fn event_identity_restart_uses_only_the_agents_turn_and_requests() {
+    let h = Harness::new(DEFAULT);
+    let (id, request, log) = recovery_permission_log(&h, AgentState::WaitingPermission);
+    let mut events = log.read_tail(2).unwrap();
+    drop(log);
+    let turn = dgc_protocol::ids::TurnId::generate();
+    for event in &mut events {
+        event.turn_id = Some(turn.clone());
+    }
+    let dir = h.paths.state_dir.join("agents").join(id.as_str());
+    let mut rotated = std::fs::File::create(dir.join("events.1.jsonl")).unwrap();
+    for event in &events {
+        writeln!(rotated, "{}", serde_json::to_string(event).unwrap()).unwrap();
+    }
+    // A different agent's turn marker must not end the permission scan.
+    let mut foreign = events[0].clone();
+    foreign.agent_id = AgentId::generate();
+    foreign.turn_id = Some(dgc_protocol::ids::TurnId::generate());
+    foreign.seq = 41;
+    std::fs::write(
+        dir.join("events.jsonl"),
+        serde_json::to_vec(&foreign).unwrap(),
+    )
+    .unwrap();
+    h.manager.recover_on_startup().unwrap();
+    let page = h
+        .manager
+        .events_page(&AgentEventsParams {
+            agent_id: id,
+            since_seq: 2,
+            limit: 10,
+            tail: None,
+        })
+        .unwrap();
+    assert_eq!(page[0].turn_id.as_ref(), Some(&turn));
+    assert_eq!(page[0].seq, 3);
+    assert!(matches!(
+        page[0].kind,
+        EventKind::TurnCompleted {
+            outcome: dgc_protocol::event::TurnOutcome::Unknown,
+            ..
+        }
+    ));
+    assert!(matches!(&page[1].kind, EventKind::PermissionResolved {
+        id, resolution: Resolution::Cancelled
+    } if *id == request));
+}
+
+#[test]
+fn event_identity_append_rejects_another_agents_permission_before_rotation() {
+    let h = Harness::new(DEFAULT);
+    let (_id, _, source) = recovery_permission_log(&h, AgentState::WaitingPermission);
+    let request = source.read_tail(1).unwrap().pop().unwrap();
+    let dir = tempdir().unwrap();
+    let mut log = EventLog::open(dir.path(), AgentId::generate(), 1).unwrap();
+    let first = log.append(EventKind::TurnStarted).unwrap();
+    assert!(log.append(request.kind).is_err());
+    assert_eq!(log.last_seq(), first.seq);
+    assert!(!dir.path().join("events.1.jsonl").exists());
+    assert_eq!(log.read_page(0, 10).unwrap(), [first]);
+}
+
+#[test]
+fn event_identity_rejects_misfiled_permission_payload() {
+    let h = Harness::new(DEFAULT);
+    let (id, request, log) = recovery_permission_log(&h, AgentState::WaitingPermission);
+    let mut event = log.read_tail(1).unwrap().pop().unwrap();
+    drop(log);
+    let EventKind::PermissionRequested { permission } = &mut event.kind else {
+        unreachable!()
+    };
+    permission.agent_id = AgentId::generate();
+    let path = h
+        .paths
+        .state_dir
+        .join("agents")
+        .join(id.as_str())
+        .join("events.jsonl");
+    std::fs::write(path, serde_json::to_vec(&event).unwrap()).unwrap();
+    h.manager.recover_on_startup().unwrap();
+    let events = h.events(&id);
+    assert!(
+        resolutions(&events)
+            .iter()
+            .all(|(resolved, _)| resolved != &request)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|kind| matches!(kind, EventKind::PermissionRequested { .. }))
+    );
+}
+
+#[test]
 fn restart_history_cancels_before_the_request_rotates_out() {
     check_restart_history(true);
 }
@@ -4009,6 +4103,36 @@ async fn handoff_prompt_is_bounded_and_strips_control_chars() {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
     );
     assert!(prompt.ends_with("events.jsonl.\n"));
+}
+
+#[tokio::test]
+async fn event_identity_handoff_excludes_other_agents_instructions_and_answers() {
+    let h = Harness::new(DEFAULT);
+    let id = stored_handoff_source(
+        &h,
+        ProviderKind::Claude,
+        vec![instruction("own instruction"), answer("own answer", true)],
+    );
+    let other = stored_handoff_source(
+        &h,
+        ProviderKind::Claude,
+        vec![
+            instruction("foreign instruction"),
+            answer("foreign answer", true),
+        ],
+    );
+    let agents = h.paths.state_dir.join("agents");
+    let dir = agents.join(id.as_str());
+    std::fs::copy(
+        agents.join(other.as_str()).join("events.jsonl"),
+        dir.join("events.1.jsonl"),
+    )
+    .unwrap();
+    let prompt = handoff_preview(&h, &id).await;
+    assert!(!prompt.contains("foreign"));
+    assert!(prompt.contains("own instruction"));
+    assert!(prompt.contains("own answer"));
+    assert_eq!(h.events(&id).len(), 3);
 }
 
 #[tokio::test]

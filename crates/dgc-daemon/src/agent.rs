@@ -1376,12 +1376,13 @@ impl AgentManager {
         let log_path =
             std::path::absolute(dir.join(crate::events_log::CURRENT_FILE)).map_err(storage)?;
         let slot = self.shared.log_slot(&source.id);
+        let source_id = source.id.clone();
         let (first_page, tail) = tokio::task::spawn_blocking(move || {
             // Use the source's slot even before it has an append handle.
             // A simultaneous resume must wait here before opening or rotating
             // the log. Other agents never need this lock.
             let _guard = lock(&slot);
-            crate::events_log::handoff_history(&dir, crate::handoff::SCAN_LIMIT)
+            EventHistory::open(&dir, source_id)?.handoff(crate::handoff::SCAN_LIMIT)
         })
         .await
         .map_err(storage)?
@@ -2191,8 +2192,11 @@ impl AgentManager {
         // repairing logs merely because a client requested history.
         let _guard = lock(&slot);
         self.load(&params.agent_id)?;
-        let history =
-            EventHistory::open(&self.shared.agent_dir(&params.agent_id)).map_err(storage)?;
+        let history = EventHistory::open(
+            &self.shared.agent_dir(&params.agent_id),
+            params.agent_id.clone(),
+        )
+        .map_err(storage)?;
         read(&history).map_err(storage)
     }
 

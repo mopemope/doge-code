@@ -2,7 +2,8 @@
 //! `events.1.jsonl`, one JSON `AgentEvent` per line.
 //!
 //! Files are created 0600 and never opened through symlinks. Corrupt lines are
-//! skipped on read; warnings carry only the file name and line position.
+//! skipped on read, including events for a different agent. Warnings carry
+//! only the file name and line position.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -23,6 +24,8 @@ const TAIL_BLOCK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EventLogError {
+    #[error("permission belongs to a different agent")]
+    PermissionAgentMismatch,
     #[error("event sequence exhausted")]
     SequenceExhausted,
     #[error("event log I/O error at {}: {source}", path.display())]
@@ -50,7 +53,6 @@ fn io_error(path: &Path, source: io::Error) -> EventLogError {
 pub struct EventLog {
     active_turn: Option<TurnId>,
     history: EventHistory,
-    agent_id: AgentId,
     max_bytes: u64,
     last_seq: u64,
     /// Append handle to the current file.
@@ -68,34 +70,41 @@ pub struct EventLog {
 /// Paths for reading retained history, independent of the append handle.
 #[derive(Debug)]
 pub(crate) struct EventHistory {
+    agent_id: AgentId,
     current: PathBuf,
     rotated: PathBuf,
 }
 
 impl EventHistory {
-    fn in_dir(dir: &Path) -> Self {
+    fn in_dir(dir: &Path, agent_id: AgentId) -> Self {
         Self {
+            agent_id,
             current: dir.join(CURRENT_FILE),
             rotated: dir.join(ROTATED_FILE),
         }
     }
 
-    pub(crate) fn open(dir: &Path) -> Result<Self, EventLogError> {
+    pub(crate) fn open(dir: &Path, agent_id: AgentId) -> Result<Self, EventLogError> {
         match open_owned_dir(dir) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error(dir, error)),
         }
-        Ok(Self::in_dir(dir))
+        Ok(Self::in_dir(dir, agent_id))
     }
 
     pub(crate) fn page(&self, since: u64, limit: u32) -> Result<Vec<AgentEvent>, EventLogError> {
-        read_page_from(
-            [&self.rotated, &self.current],
-            since,
-            limit,
-            MAX_EVENTS_PAGE_BYTES,
-        )
+        read_page_from(self, since, limit, MAX_EVENTS_PAGE_BYTES)
+    }
+
+    /// Reserve room for one complete RPC-sized prompt and its chunk headers.
+    pub(crate) fn handoff(
+        &self,
+        limit: u32,
+    ) -> Result<(Vec<AgentEvent>, Vec<AgentEvent>), EventLogError> {
+        let initial_budget = dgc_protocol::MAX_MESSAGE_BYTES + MAX_EVENTS_PAGE_BYTES;
+        let first_page = read_page_from(self, 0, limit, initial_budget)?;
+        Ok((first_page, self.tail(limit, None)?))
     }
 
     pub(crate) fn tail(
@@ -103,7 +112,7 @@ impl EventHistory {
         limit: u32,
         before: Option<u64>,
     ) -> Result<Vec<AgentEvent>, EventLogError> {
-        read_tail_from([&self.current, &self.rotated], limit, before).map(|(events, _)| events)
+        read_tail_from(self, limit, before).map(|(events, _)| events)
     }
 }
 
@@ -116,7 +125,7 @@ impl EventLog {
         max_bytes: u64,
     ) -> Result<Self, EventLogError> {
         ensure_private_dir(agent_dir).map_err(|e| io_error(agent_dir, e))?;
-        let history = EventHistory::in_dir(agent_dir);
+        let history = EventHistory::in_dir(agent_dir, agent_id);
         let current_path = &history.current;
 
         let mut file = open_append(current_path)?;
@@ -132,14 +141,13 @@ impl EventLog {
             size += 1;
         }
 
-        let last_seq = match last_seq_in(current_path)? {
+        let last_seq = match last_seq_in(current_path, &history.agent_id)? {
             Some(seq) => seq,
-            None => last_seq_in(&history.rotated)?.unwrap_or(0),
+            None => last_seq_in(&history.rotated, &history.agent_id)?.unwrap_or(0),
         };
         Ok(Self {
             active_turn: None,
             history,
-            agent_id,
             max_bytes,
             last_seq,
             file,
@@ -170,6 +178,9 @@ impl EventLog {
         kind: EventKind,
         turn_id: Option<TurnId>,
     ) -> Result<AgentEvent, EventLogError> {
+        if !permission_matches(&kind, &self.history.agent_id) {
+            return Err(EventLogError::PermissionAgentMismatch);
+        }
         let seq = self.sequence_after(1)?;
         let turn_id = turn_id.or_else(|| self.active_turn.clone());
         match kind {
@@ -179,7 +190,7 @@ impl EventLog {
         }
         let event = AgentEvent {
             turn_id,
-            agent_id: self.agent_id.clone(),
+            agent_id: self.history.agent_id.clone(),
             seq,
             at: now_rfc3339(),
             kind,
@@ -245,7 +256,7 @@ impl EventLog {
     /// Return the number of file bytes read as well, for tests.
     #[doc(hidden)]
     pub fn read_tail_with_bytes(&self, n: u32) -> Result<(Vec<AgentEvent>, u64), EventLogError> {
-        read_tail_from([&self.history.current, &self.history.rotated], n, None)
+        read_tail_from(&self.history, n, None)
     }
 
     /// Find unanswered requests since the latest turn marker. Read at most
@@ -257,21 +268,22 @@ impl EventLog {
         let mut resolved = HashSet::new();
         let mut unanswered = Vec::new();
         for path in [&self.history.current, &self.history.rotated] {
-            remaining -= for_each_event_reverse(path, remaining, |event, _| {
-                match event.kind {
-                    EventKind::TurnStarted => reached_turn = true,
-                    EventKind::PermissionResolved { id, .. } => {
-                        resolved.insert(id);
+            remaining -=
+                for_each_event_reverse(path, &self.history.agent_id, remaining, |event, _| {
+                    match event.kind {
+                        EventKind::TurnStarted => reached_turn = true,
+                        EventKind::PermissionResolved { id, .. } => {
+                            resolved.insert(id);
+                        }
+                        EventKind::PermissionRequested { permission }
+                            if !resolved.contains(&permission.id) =>
+                        {
+                            unanswered.push(permission.id);
+                        }
+                        _ => {}
                     }
-                    EventKind::PermissionRequested { permission }
-                        if !resolved.contains(&permission.id) =>
-                    {
-                        unanswered.push(permission.id);
-                    }
-                    _ => {}
-                }
-                !reached_turn
-            })?;
+                    !reached_turn
+                })?;
             if reached_turn || remaining == 0 {
                 break;
             }
@@ -354,24 +366,8 @@ fn write_line<F: LogFile>(
     }
 }
 
-/// Read a handoff snapshot without opening an append handle or repairing
-/// files. The caller prevents a concurrent rotation across the two reads.
-pub(crate) fn handoff_history(
-    dir: &Path,
-    limit: u32,
-) -> Result<(Vec<AgentEvent>, Vec<AgentEvent>), EventLogError> {
-    let current = dir.join(CURRENT_FILE);
-    let rotated = dir.join(ROTATED_FILE);
-    // Reserve room for one complete RPC-sized initial prompt and the event
-    // headers added when it was chunked. The normal response page is smaller.
-    let initial_budget = dgc_protocol::MAX_MESSAGE_BYTES + MAX_EVENTS_PAGE_BYTES;
-    let first_page = read_page_from([&rotated, &current], 0, limit, initial_budget)?;
-    let (tail, _) = read_tail_from([&current, &rotated], limit, None)?;
-    Ok((first_page, tail))
-}
-
 fn read_page_from(
-    paths: [&Path; 2],
+    history: &EventHistory,
     since_seq: u64,
     limit: u32,
     byte_budget: usize,
@@ -384,8 +380,8 @@ fn read_page_from(
     // `[` + `]`, then each event's line plus a separating comma.
     let mut bytes = 2usize;
     let mut full = false;
-    for path in paths {
-        for_each_event(path, since_seq, |event, line_len| {
+    for path in [&history.rotated, &history.current] {
+        for_each_event(path, &history.agent_id, since_seq, |event, line_len| {
             if event.seq <= since_seq {
                 return true;
             }
@@ -407,7 +403,7 @@ fn read_page_from(
 }
 
 fn read_tail_from(
-    paths: [&Path; 2],
+    history: &EventHistory,
     n: u32,
     before: Option<u64>,
 ) -> Result<(Vec<AgentEvent>, u64), EventLogError> {
@@ -418,21 +414,22 @@ fn read_tail_from(
     let mut bytes_read = 0;
     let mut page_bytes = 2;
     let mut full = false;
-    for path in paths {
-        bytes_read += for_each_event_reverse(path, u64::MAX, |event, line_len| {
-            if before.is_some_and(|seq| event.seq >= seq) {
-                return true;
-            }
-            let cost = line_len + usize::from(!page.is_empty());
-            if !page.is_empty() && page_bytes + cost > MAX_EVENTS_PAGE_BYTES {
-                full = true;
-                return false;
-            }
-            page_bytes += cost;
-            page.push(event);
-            full = page.len() == n as usize || page_bytes >= MAX_EVENTS_PAGE_BYTES;
-            !full
-        })?;
+    for path in [&history.current, &history.rotated] {
+        bytes_read +=
+            for_each_event_reverse(path, &history.agent_id, u64::MAX, |event, line_len| {
+                if before.is_some_and(|seq| event.seq >= seq) {
+                    return true;
+                }
+                let cost = line_len + usize::from(!page.is_empty());
+                if !page.is_empty() && page_bytes + cost > MAX_EVENTS_PAGE_BYTES {
+                    full = true;
+                    return false;
+                }
+                page_bytes += cost;
+                page.push(event);
+                full = page.len() == n as usize || page_bytes >= MAX_EVENTS_PAGE_BYTES;
+                !full
+            })?;
         if full {
             break;
         }
@@ -462,9 +459,9 @@ fn ends_with_newline(file: &mut File, size: u64, path: &Path) -> Result<bool, Ev
 }
 
 /// Sequence number of the last valid line in `path`, if the file exists and has one.
-fn last_seq_in(path: &Path) -> Result<Option<u64>, EventLogError> {
+fn last_seq_in(path: &Path, agent_id: &AgentId) -> Result<Option<u64>, EventLogError> {
     let mut last = None;
-    for_each_event_reverse(path, u64::MAX, |event, _| {
+    for_each_event_reverse(path, agent_id, u64::MAX, |event, _| {
         last = Some(event.seq);
         false
     })?;
@@ -483,10 +480,26 @@ fn open_read(path: &Path) -> Result<Option<File>, EventLogError> {
     }
 }
 
+fn permission_matches(kind: &EventKind, agent_id: &AgentId) -> bool {
+    !matches!(kind, EventKind::PermissionRequested { permission }
+        if permission.agent_id != *agent_id)
+}
+
+/// A copied line may parse correctly while describing a different agent.
+/// Apply the same check to cursor probes, replay and restart recovery.
+fn decode_event(line: &[u8], agent_id: &AgentId) -> Option<AgentEvent> {
+    let event: AgentEvent = serde_json::from_slice(line).ok()?;
+    if event.agent_id != *agent_id || !permission_matches(&event.kind, agent_id) {
+        return None;
+    }
+    Some(event)
+}
+
 /// Visit valid events from the end of one file, returning the bytes read.
 /// Ignore a line cut off when the byte limit is reached.
 fn for_each_event_reverse(
     path: &Path,
+    agent_id: &AgentId,
     byte_limit: u64,
     mut f: impl FnMut(AgentEvent, usize) -> bool,
 ) -> Result<u64, EventLogError> {
@@ -524,13 +537,13 @@ fn for_each_event_reverse(
             }
             .trim_ascii();
             if !line.is_empty() {
-                match serde_json::from_slice::<AgentEvent>(line) {
-                    Ok(event) => {
+                match decode_event(line, agent_id) {
+                    Some(event) => {
                         if !f(event, line.len()) {
                             return Ok(end - offset);
                         }
                     }
-                    Err(_) => {
+                    None => {
                         tracing::warn!(file = %name, offset = start, "skipping corrupt event log line")
                     }
                 }
@@ -545,7 +558,7 @@ fn for_each_event_reverse(
 /// Skip a prefix only when a decoded event establishes a lower bound.
 /// Leave at most a short sequential scan in the common case. A malformed
 /// probe falls back to the last safe boundary, preserving corrupt-line handling.
-fn seek_page(reader: &mut BufReader<File>, since: u64) -> io::Result<()> {
+fn seek_page(reader: &mut BufReader<File>, agent_id: &AgentId, since: u64) -> io::Result<()> {
     let mut lower = 0;
     let mut upper = reader.get_ref().metadata()?.len();
     let mut line = Vec::new();
@@ -558,7 +571,7 @@ fn seek_page(reader: &mut BufReader<File>, since: u64) -> io::Result<()> {
             upper = middle;
             continue;
         }
-        let Ok(event) = serde_json::from_slice::<AgentEvent>(&line) else {
+        let Some(event) = decode_event(&line, agent_id) else {
             break;
         };
         if event.seq <= since {
@@ -579,6 +592,7 @@ fn seek_page(reader: &mut BufReader<File>, since: u64) -> io::Result<()> {
 /// returns false. A missing file is empty; a symlink is an error.
 fn for_each_event(
     path: &Path,
+    agent_id: &AgentId,
     since: u64,
     mut f: impl FnMut(AgentEvent, usize) -> bool,
 ) -> Result<(), EventLogError> {
@@ -593,7 +607,7 @@ fn for_each_event(
     // Probe complete lines on this handle only. Appends have increasing seq
     // and a rotation never invalidates offsets within an open file.
     if since > 0 {
-        seek_page(&mut reader, since).map_err(|e| io_error(path, e))?;
+        seek_page(&mut reader, agent_id, since).map_err(|e| io_error(path, e))?;
     }
     let mut buf = Vec::new();
     let mut line_no = 0usize;
@@ -610,13 +624,13 @@ fn for_each_event(
         if line.is_empty() {
             continue;
         }
-        match serde_json::from_slice::<AgentEvent>(line) {
-            Ok(event) => {
+        match decode_event(line, agent_id) {
+            Some(event) => {
                 if !f(event, line.len()) {
                     return Ok(());
                 }
             }
-            Err(_) => {
+            None => {
                 tracing::warn!(file = %name, line = line_no, "skipping corrupt event log line")
             }
         }
@@ -655,8 +669,8 @@ mod tests {
     #[test]
     fn paging_seek_matches_full_scan_with_gaps_rotation_and_bad_lines() {
         let dir = tempfile::tempdir().unwrap();
-        let history = EventHistory::open(dir.path()).unwrap();
         let agent_id = AgentId::generate();
+        let history = EventHistory::open(dir.path(), agent_id.clone()).unwrap();
         let mut expected = Vec::new();
         for (path, range) in [(&history.rotated, 1..431), (&history.current, 431..934)] {
             let mut f = File::create(path).unwrap();

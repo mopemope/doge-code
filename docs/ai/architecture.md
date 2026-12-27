@@ -60,6 +60,11 @@ releases the lock.
   messages) and its record (title, by default the prompt's first line) contain
   prompt text. History pages and subscription backfill read both generations
   under the agent's log lock without opening an append handle or repairing files.
+  EventHistory checks the requested agent ID on both forward and reverse
+  reads, including cursor probes, sequence restoration and handoff snapshots.
+  A permission request must also carry that ID. Mismatched entries count
+  against the recovery scan's byte limit like malformed lines. Appends reject
+  a mismatched request before rotating or assigning a sequence number.
   At startup, recovery reads the unfinished turn and unanswered permission
   IDs before writing any recovery events. It checks sequence capacity for
   the turn result, cancellations and final state. Appends reject overflow.
