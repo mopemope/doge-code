@@ -5,7 +5,7 @@ use std::time::Duration;
 use dgc_client::{Client, ClientError, list_agents};
 use dgc_daemon::paths::{DaemonPaths, PathsError};
 use dgc_protocol::MAX_AGENT_DEPTH;
-use dgc_protocol::event::{AgentEvent, EventKind};
+use dgc_protocol::event::AgentEvent;
 use dgc_protocol::ids::AgentId;
 use dgc_protocol::methods::{
     AGENT_ARCHIVE, AGENT_CREATE, AGENT_EVENTS, AGENT_GET, AGENT_INTERRUPT, AGENT_SEND,
@@ -531,17 +531,12 @@ async fn read_last_answer(client: &mut Client, id: &AgentId) -> Result<String, T
         )
         .map_err(ClientError::from)?;
         let Some(first) = page.first() else { break };
-        if let Some(before) = before
-            && page.last().and_then(|event| event.seq.checked_add(1)) != Some(before)
-        {
-            // Rotation can remove events between these two requests. A gap
-            // cannot establish that the first visible turn is complete.
-            break;
-        }
+        // Check continuity within each candidate turn. A gap between pages
+        // may still leave an intact answer on the older page.
         before = Some(first.seq);
         page.append(&mut events);
         events = page;
-        if let Some(answer) = last_complete_answer(&events) {
+        if let Some(answer) = dgc_daemon::answer::last_completed(&events, MAX_ANSWER_BYTES) {
             return Ok(answer);
         }
         if before == Some(1) {
@@ -549,51 +544,6 @@ async fn read_last_answer(client: &mut Client, id: &AgentId) -> Result<String, T
         }
     }
     Ok(String::new())
-}
-
-fn last_complete_answer(events: &[AgentEvent]) -> Option<String> {
-    let mut turn_end = events.len();
-    for (index, event) in events.iter().enumerate().rev() {
-        if !matches!(event.kind, EventKind::TurnStarted) {
-            continue;
-        }
-        let turn = &events[index + 1..turn_end];
-        turn_end = index;
-        let Some(end) = turn
-            .iter()
-            .position(|event| matches!(event.kind, EventKind::TurnCompleted { .. }))
-        else {
-            continue;
-        };
-        let completed = &turn[..end];
-        if completed.iter().any(|event| {
-            matches!(
-                event.kind,
-                EventKind::Error { .. } | EventKind::RateLimited { .. }
-            )
-        }) {
-            continue;
-        }
-        let mut answer = String::new();
-        let mut finished_block = false;
-        for event in completed {
-            if let EventKind::AssistantText { text, final_ } = &event.kind {
-                if finished_block {
-                    answer.push('\n');
-                }
-                let end = text.floor_char_boundary(MAX_ANSWER_BYTES - answer.len());
-                answer.push_str(&text[..end]);
-                if end < text.len() || answer.len() == MAX_ANSWER_BYTES {
-                    break;
-                }
-                finished_block = *final_;
-            }
-        }
-        if !answer.is_empty() {
-            return Some(answer);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

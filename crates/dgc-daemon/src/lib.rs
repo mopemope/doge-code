@@ -2,6 +2,7 @@
 //! private Unix socket. Implemented in milestone M1.
 
 pub mod agent;
+pub mod answer;
 #[cfg(target_os = "linux")]
 mod cgroup;
 pub mod config;

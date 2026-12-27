@@ -69,35 +69,6 @@ fn instructions(events: &[AgentEvent]) -> Vec<Instruction> {
     messages
 }
 
-fn last_answer(events: &[AgentEvent]) -> String {
-    let Some(turn) = events
-        .rsplit(|event| matches!(event.kind, EventKind::TurnStarted))
-        .filter_map(|turn| {
-            // Events between turns do not change an already completed answer.
-            turn.split_inclusive(|event| matches!(event.kind, EventKind::TurnCompleted { .. }))
-                .next()
-        })
-        .find(|turn| {
-            !turn.iter().any(|event| matches!(event.kind, EventKind::RateLimited { .. } | EventKind::Error { .. }))
-                && turn.iter().any(|event| matches!(&event.kind, EventKind::AssistantText { text, .. } if !text.is_empty()))
-        })
-    else {
-        return String::new();
-    };
-    let mut answer = String::new();
-    let mut finished_block = false;
-    for event in turn {
-        if let EventKind::AssistantText { text, final_ } = &event.kind {
-            if finished_block {
-                answer.push('\n');
-            }
-            answer.push_str(text);
-            finished_block = *final_;
-        }
-    }
-    answer
-}
-
 pub(crate) fn strip_controls(text: &str) -> String {
     text.chars()
         .filter(|&c| {
@@ -187,7 +158,7 @@ pub(crate) fn build_prompt(
         .map(|message| strip_controls(&message.text))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let answer = strip_controls(&last_answer(tail));
+    let answer = strip_controls(&crate::answer::for_handoff(tail));
     let status = strip_controls(status);
     let diff = strip_controls(diff);
     let status = head(&status, SECTION_BYTES);
