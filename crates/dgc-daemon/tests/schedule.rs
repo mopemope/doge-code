@@ -672,6 +672,28 @@ async fn schedule_tick_recomputes_next_run_when_clock_moves_backwards() {
 }
 
 #[tokio::test]
+async fn record_identity_restart_does_not_reactivate_a_removed_schedule_from_a_copy() {
+    let mut h = Harness::default();
+    let removed = h.create().await;
+    let dir = h.paths.state_dir.join("schedules");
+    let other = dgc_protocol::ids::ScheduleId::generate();
+    let copy = dir.join(format!("{other}.json"));
+    std::fs::copy(dir.join(format!("{}.json", removed.id)), &copy).unwrap();
+    h.manager.remove(&removed.id).await.unwrap();
+    let kept = h.create().await;
+    h.restart("complete", DaemonConfig::default()).await;
+    h.manager.tick(DUE).await;
+    h.shutdown().await;
+    let agents = h.agents.list().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].labels["schedule"], kept.id.as_str());
+    assert!(h.manager.get(&removed.id).is_err());
+    assert!(h.store.get_schedule(&removed.id).unwrap().is_none());
+    assert!(h.store.get_schedule(&other).is_err());
+    assert!(copy.is_file());
+}
+
+#[tokio::test]
 async fn missed_after_restart_records_once() {
     let mut h = Harness::default();
     let schedule = h.create().await;

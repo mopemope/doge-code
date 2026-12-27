@@ -1,6 +1,7 @@
 //! Versioned JSON store for projects, workspaces, agents, schedules, and script trust.
 //!
-//! `list_*` skips (and warns about) unreadable entries; `get_*` reports them.
+//! Ordinary lists skip unreadable entries with a warning. Direct reads and
+//! inventories for destructive operations report errors.
 //! Files hold `{"version":1,"data":{...}}`. Writes are atomic (temp file in the
 //! same directory, fsync, rename), created 0600, and never follow symlinks.
 
@@ -45,6 +46,8 @@ const SCRIPT_TRUST_DIR: &str = "script-trust";
 pub enum StoreError {
     #[error("cannot read agent record {} ({kind})", name.to_string_lossy())]
     UnreadableAgent { name: OsString, kind: &'static str },
+    #[error("record ID does not match its filename")]
+    IdMismatch,
     #[error("store I/O error at {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error("refusing to write through symlink {}", path.display())]
@@ -63,6 +66,7 @@ impl StoreError {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::UnreadableAgent { kind, .. } => kind,
+            Self::IdMismatch => "id_mismatch",
             Self::Io { .. } => "io",
             Self::Symlink { .. } => "symlink",
             Self::Json { .. } => "json",
@@ -148,12 +152,16 @@ impl Store {
         read_entity(&self.file_path(sub, id))
     }
 
-    fn list<T: DeserializeOwned>(&self, sub: &str) -> Result<Vec<T>, StoreError> {
+    fn list<T: DeserializeOwned>(
+        &self,
+        sub: &str,
+        id: fn(&T) -> &str,
+    ) -> Result<Vec<T>, StoreError> {
         let dir = self.state_dir.join(sub);
         let files = entity_names(&dir, None)?;
         let mut out = Vec::with_capacity(files.len());
         for name in files {
-            if let Some(value) = read_list_entry(&dir, &name, false)? {
+            if let Some(value) = read_list_entry(&dir, &name, id) {
                 out.push(value);
             }
         }
@@ -173,10 +181,12 @@ impl Store {
         self.put(PROJECTS_DIR, project.id.as_str(), project)
     }
     pub fn get_project(&self, id: &ProjectId) -> Result<Option<Project>, StoreError> {
-        self.get(PROJECTS_DIR, id.as_str())
+        read_record(&self.file_path(PROJECTS_DIR, id.as_str()), |entry| {
+            entry.id.as_str()
+        })
     }
     pub fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
-        self.list(PROJECTS_DIR)
+        self.list(PROJECTS_DIR, |entry| entry.id.as_str())
     }
     /// Returns whether a file was removed.
     pub fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError> {
@@ -187,10 +197,24 @@ impl Store {
         self.put(WORKSPACES_DIR, workspace.id.as_str(), workspace)
     }
     pub fn get_workspace(&self, id: &WorkspaceId) -> Result<Option<Workspace>, StoreError> {
-        self.get(WORKSPACES_DIR, id.as_str())
+        read_record(&self.file_path(WORKSPACES_DIR, id.as_str()), |entry| {
+            entry.id.as_str()
+        })
     }
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>, StoreError> {
-        self.list(WORKSPACES_DIR)
+        self.list(WORKSPACES_DIR, |entry| entry.id.as_str())
+    }
+    /// An unreadable record could hide an active workspace of this project.
+    pub(crate) fn list_workspaces_for_removal(&self) -> Result<Vec<Workspace>, StoreError> {
+        let dir = self.state_dir.join(WORKSPACES_DIR);
+        entity_names(&dir, None)?
+            .into_iter()
+            .map(|name| {
+                let path = dir.join(name);
+                read_record(&path, |w: &Workspace| w.id.as_str())?
+                    .ok_or_else(|| io_err(&path)(io::ErrorKind::NotFound.into()))
+            })
+            .collect()
     }
     /// Returns whether a file was removed.
     pub fn remove_workspace(&self, id: &WorkspaceId) -> Result<bool, StoreError> {
@@ -201,14 +225,16 @@ impl Store {
         self.put(AGENTS_DIR, agent.id.as_str(), agent)
     }
     pub fn get_agent(&self, id: &AgentId) -> Result<Option<Agent>, StoreError> {
-        let agent = self.get::<Agent>(AGENTS_DIR, id.as_str())?;
-        if agent.as_ref().is_some_and(|a| a.id != *id) {
-            return Err(StoreError::UnreadableAgent {
+        read_record(&self.file_path(AGENTS_DIR, id.as_str()), |a: &Agent| {
+            a.id.as_str()
+        })
+        .map_err(|err| match err {
+            StoreError::IdMismatch => StoreError::UnreadableAgent {
                 name: format!("{id}.json").into(),
-                kind: "id_mismatch",
-            });
-        }
-        Ok(agent)
+                kind: err.kind(),
+            },
+            other => other,
+        })
     }
     pub fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
         Ok(self.list_agents_after(None)?.collect())
@@ -225,7 +251,7 @@ impl Store {
         let files = entity_names(&dir, cursor.as_deref())?;
         Ok(files
             .into_iter()
-            .filter_map(move |name| read_agent_entry(&dir, &name, false).ok().flatten()))
+            .filter_map(move |name| read_list_entry(&dir, &name, |a: &Agent| a.id.as_str())))
     }
 
     pub(crate) fn list_agent_parent(&self, id: &AgentId) -> Option<AgentId> {
@@ -236,7 +262,14 @@ impl Store {
         let dir = self.state_dir.join(AGENTS_DIR);
         entity_names(&dir, None)?
             .into_iter()
-            .filter_map(|name| read_agent_entry(&dir, &name, true).transpose())
+            .filter_map(|name| {
+                read_record(&dir.join(&name), |a: &Agent| a.id.as_str())
+                    .map_err(|err| StoreError::UnreadableAgent {
+                        name,
+                        kind: err.kind(),
+                    })
+                    .transpose()
+            })
             .collect()
     }
     fn owned_agents_dir(&self) -> Result<PathBuf, StoreError> {
@@ -438,10 +471,12 @@ impl Store {
         self.put(SCHEDULES_DIR, schedule.id.as_str(), schedule)
     }
     pub fn get_schedule(&self, id: &ScheduleId) -> Result<Option<Schedule>, StoreError> {
-        self.get(SCHEDULES_DIR, id.as_str())
+        read_record(&self.file_path(SCHEDULES_DIR, id.as_str()), |entry| {
+            entry.id.as_str()
+        })
     }
     pub fn list_schedules(&self) -> Result<Vec<Schedule>, StoreError> {
-        self.list(SCHEDULES_DIR)
+        self.list(SCHEDULES_DIR, |entry| entry.id.as_str())
     }
     pub fn remove_schedule(&self, id: &ScheduleId) -> Result<bool, StoreError> {
         self.remove(SCHEDULES_DIR, id.as_str())
@@ -465,12 +500,17 @@ impl Store {
 
 fn entity_names(dir: &Path, after: Option<&OsStr>) -> Result<Vec<OsString>, StoreError> {
     let mut files = Vec::new();
+    let agents = dir.ends_with(AGENTS_DIR);
     for entry in fs::read_dir(dir).map_err(io_err(dir))? {
         let name = entry.map_err(io_err(dir))?.file_name();
-        if after.is_none_or(|cursor| name.as_os_str() > cursor)
-            && !name
+        if agents
+            && name
                 .as_encoded_bytes()
                 .starts_with(PURGE_TRASH_PREFIX.as_bytes())
+        {
+            continue;
+        }
+        if after.is_none_or(|cursor| name.as_os_str() > cursor)
             && Path::new(&name)
                 .extension()
                 .is_some_and(|ext| ext == "json")
@@ -483,37 +523,30 @@ fn entity_names(dir: &Path, after: Option<&OsStr>) -> Result<Vec<OsString>, Stor
     Ok(files)
 }
 
-// An ID mismatch cannot be used as a cursor or as evidence for purge.
-fn read_agent_entry(dir: &Path, name: &OsStr, strict: bool) -> Result<Option<Agent>, StoreError> {
-    let agent: Option<Agent> = read_list_entry(dir, name, strict)?;
-    if let Some(agent) = &agent
-        && Path::new(name).file_stem() != Some(OsStr::new(agent.id.as_str()))
+// Use the same identity check for direct reads, recovery and inventories.
+// A valid record restored under another name must never redirect an operation.
+fn read_record<T: DeserializeOwned>(
+    path: &Path,
+    id: fn(&T) -> &str,
+) -> Result<Option<T>, StoreError> {
+    let value = read_entity::<T>(path)?;
+    if let Some(record) = &value
+        && path.file_stem() != Some(OsStr::new(id(record)))
     {
-        return Err(StoreError::UnreadableAgent {
-            name: name.to_owned(),
-            kind: "id_mismatch",
-        });
+        return Err(StoreError::IdMismatch);
     }
-    Ok(agent)
+    Ok(value)
 }
 
-fn read_list_entry<T: DeserializeOwned>(
-    dir: &Path,
-    name: &OsStr,
-    require_readable: bool,
-) -> Result<Option<T>, StoreError> {
-    match read_entity(&dir.join(name)) {
-        Ok(value) => Ok(value),
-        Err(err) if require_readable => Err(StoreError::UnreadableAgent {
-            name: name.to_owned(),
-            kind: err.kind(),
-        }),
+fn read_list_entry<T: DeserializeOwned>(dir: &Path, name: &OsStr, id: fn(&T) -> &str) -> Option<T> {
+    match read_record(&dir.join(name), id) {
+        Ok(value) => value,
         Err(err) => {
             tracing::warn!(
                 file = %name.to_string_lossy(), error_kind = err.kind(),
                 "skipping unreadable store entry"
             );
-            Ok(None)
+            None
         }
     }
 }

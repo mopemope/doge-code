@@ -839,6 +839,105 @@ async fn archive_keeps_the_branch_when_the_worktree_is_detached() {
 }
 
 #[tokio::test]
+async fn record_identity_archive_cannot_remove_another_worktree() {
+    let env = Env::new();
+    let (_, first) = env.worktree("first").await;
+    let (_, second) = env.worktree("second").await;
+    let dir = env.root.join("state/workspaces");
+    let path = dir.join(format!("{}.json", first.id));
+    let original = fs::read(&path).unwrap();
+    // Simulate restoring the wrong file from a backup. Both records decode.
+    fs::copy(dir.join(format!("{}.json", second.id)), &path).unwrap();
+    for force in [false, true] {
+        let result = env.manager.archive_workspace(&first.id, force).await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(env.manager.check_archive(&first.id, force).await.is_err());
+        assert!(first.path.is_dir() && second.path.is_dir());
+        assert!(branch_exists(&env.repo, "first") && branch_exists(&env.repo, "second"));
+    }
+    assert_eq!(
+        env.manager.list_workspaces(None).await.unwrap(),
+        std::slice::from_ref(&second)
+    );
+    fs::write(path, original).unwrap();
+    env.manager
+        .archive_workspace(&first.id, false)
+        .await
+        .unwrap();
+    assert!(!first.path.exists());
+    assert!(second.path.is_dir());
+    assert_eq!(env.store.get_workspace(&second.id).unwrap(), Some(second));
+}
+
+#[tokio::test]
+async fn record_identity_project_lookup_cannot_redirect_workspace_creation() {
+    let env = Env::new();
+    let first = env.project().await;
+    let second = env.manager.add_project(&env.root).await.unwrap();
+    let dir = env.root.join("state/projects");
+    fs::copy(
+        dir.join(format!("{}.json", second.id)),
+        dir.join(format!("{}.json", first.id)),
+    )
+    .unwrap();
+    let result = env
+        .manager
+        .create_workspace(WorkspaceCreateParams {
+            project_id: first.id.clone(),
+            isolation: Isolation::Local,
+            branch: None,
+            base_ref: None,
+            slug: None,
+        })
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(env.store.list_workspaces().unwrap().is_empty());
+    assert!(env.manager.remove_project(&first.id).await.is_err());
+    assert_eq!(env.manager.list_projects().await.unwrap(), [second]);
+}
+
+#[tokio::test]
+async fn record_identity_project_removal_requires_a_complete_workspace_inventory() {
+    let env = Env::new();
+    let (project, ws) = env.worktree("busy").await;
+    let path = env
+        .root
+        .join("state/workspaces")
+        .join(format!("{}.json", ws.id));
+    let original = fs::read(&path).unwrap();
+    let mut wrong_id = ws.clone();
+    wrong_id.id = WorkspaceId::generate();
+    wrong_id.state = WorkspaceState::Archived;
+    for damaged in [
+        b"{".to_vec(),
+        serde_json::to_vec(&serde_json::json!({"version":1,"data":wrong_id})).unwrap(),
+    ] {
+        fs::write(&path, damaged).unwrap();
+        let err = env.manager.remove_project(&project).await.unwrap_err();
+        assert!(err.message().contains("cannot verify all workspaces"));
+        assert!(env.store.get_project(&project).unwrap().is_some());
+        assert!(env.manager.list_workspaces(None).await.unwrap().is_empty());
+    }
+    fs::write(path, original).unwrap();
+    env.manager.archive_workspace(&ws.id, false).await.unwrap();
+    env.manager.remove_project(&project).await.unwrap();
+}
+
+#[tokio::test]
+async fn record_identity_agent_trash_prefix_cannot_hide_a_workspace() {
+    let env = Env::new();
+    let (project, ws) = env.worktree("busy").await;
+    let dir = env.root.join("state/workspaces");
+    fs::rename(
+        dir.join(format!("{}.json", ws.id)),
+        dir.join(format!(".purging-{}.json", ws.id)),
+    )
+    .unwrap();
+    assert!(env.manager.remove_project(&project).await.is_err());
+    assert!(env.store.get_project(&project).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn remove_project_with_active_workspace_fails() {
     let env = Env::new();
     let (project_id, ws) = env.worktree("busy").await;

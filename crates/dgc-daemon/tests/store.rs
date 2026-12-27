@@ -229,6 +229,25 @@ fn store_rejects_corrupt_file() {
 }
 
 #[test]
+fn record_identity_agent_mismatch_reports_only_the_requested_filename() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let agent = sample_agent(&WorkspaceId::generate());
+    store.put_agent(&agent).unwrap();
+    let other = AgentId::generate();
+    let agents = dir.path().join("state/agents");
+    fs::rename(
+        agents.join(format!("{}.json", agent.id)),
+        agents.join(format!("{other}.json")),
+    )
+    .unwrap();
+    assert_eq!(
+        store.get_agent(&other).unwrap_err().to_string(),
+        format!("cannot read agent record {other}.json (id_mismatch)")
+    );
+}
+
+#[test]
 fn list_skips_unreadable_entries() {
     let dir = tempdir().expect("tempdir");
     let store = open_store(dir.path());
