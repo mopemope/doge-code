@@ -1190,10 +1190,16 @@ are separate from agent history and survive agent purges. Restarting the
 daemon never resends a task whose launch or result is uncertain.
 
 Each agent's events are in `agents/<id>/events.jsonl` under the state
-directory, rotated at `events_max_bytes` (default 32 MiB). The absolute socket
-path may be at most 100 bytes. If `DGC_STATE_ROOT` makes it longer, dgc reports
-the limit and asks for a shorter `DGC_STATE_ROOT` before trying to connect or
-start the daemon.
+directory, rotated at `events_max_bytes` (default 32 MiB). When reading
+either generation, dgc skips malformed entries and events whose agent ID
+differs from the directory ID. A permission request must also name the
+same agent. Skipped entries stay on disk until normal rotation and count
+toward the 768 KiB recovery scan limit. The daemon omits them from history
+and handoff summaries and ignores their sequence numbers during recovery.
+
+The absolute socket path may be at most 100 bytes. If `DGC_STATE_ROOT`
+makes it longer, dgc reports the limit and asks for a shorter `DGC_STATE_ROOT`
+before trying to connect or start the daemon.
 The top-level `max_agent_depth` setting defaults to 3 and accepts 1 through 8.
 Root agents have depth 0.
 
