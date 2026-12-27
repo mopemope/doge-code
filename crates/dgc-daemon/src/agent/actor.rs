@@ -84,6 +84,14 @@ async fn bounded<T>(
         .unwrap_or(Err(ProviderError::TimedOut(call)))
 }
 
+/// Only these send_turn errors guarantee the provider did not accept the input.
+fn not_accepted(err: &ProviderError) -> bool {
+    matches!(
+        err,
+        ProviderError::Protocol(_) | ProviderError::AmbiguousTurn | ProviderError::ExitedBeforeSend
+    )
+}
+
 enum Input {
     Command(Option<Command>),
     Event(Option<ProviderEvent>),
@@ -248,14 +256,7 @@ pub(super) async fn run_actor(
         }
     }
     let begun = match start {
-        Start::Create { prompt, .. } => bounded(
-            timeouts.call,
-            "send_user",
-            actor.session.send_turn(actor.active.clone(), &prompt),
-        )
-        .await
-        .map_err(provider)
-        .map(|()| true),
+        Start::Create { prompt, .. } => actor.send_recorded(&prompt).await.map(|()| true),
         Start::Resume => actor.send_next_queued().await,
         Start::Review {
             workspace,
@@ -274,18 +275,10 @@ pub(super) async fn run_actor(
                 }
                 return;
             }
-            let turn = TurnId::generate();
-            bounded(
-                timeouts.call,
-                "send_user",
-                actor.session.send_turn(Some(turn.clone()), &prompt),
-            )
-            .await
-            .map_err(provider)
-            .map(|()| {
-                actor.record_turn_start(turn, prompt, SendBehavior::Queue);
-                true
-            })
+            actor
+                .send_new_turn(&prompt, SendBehavior::Queue)
+                .await
+                .map(|()| true)
         }
     };
     match begun {
@@ -474,15 +467,75 @@ impl Actor {
         }
     }
 
-    /// Record a message that starts a turn: the message, then `TurnStarted`.
-    fn record_turn_start(&mut self, turn: TurnId, text: String, behavior: SendBehavior) {
+    /// Publish the turn ID before calling the provider. Recovery must be able
+    /// to identify an in-flight send even if its reply never arrives.
+    fn record_turn_start(&mut self, text: &str, behavior: SendBehavior) -> Result<(), AgentError> {
+        let turn = TurnId::generate();
         self.active = Some(turn.clone());
-        if let Err(err) = self
+        let recorded = self
             .shared
-            .emit_turn_start(&self.agent.id, turn, &text, behavior)
-        {
-            warn!(agent_id = %self.agent.id, error = %err, "could not record agent event");
+            .emit_turn_start(&self.agent.id, turn, text, behavior)
+            .and_then(|()| {
+                // A slow acknowledgement must not look like a settled agent
+                // or a permission that has already been cancelled.
+                if matches!(
+                    self.agent.state,
+                    AgentState::Idle | AgentState::WaitingPermission
+                ) {
+                    self.shared
+                        .store_state(&mut self.agent, AgentState::Running)?;
+                }
+                Ok(())
+            });
+        if let Err(err) = recorded {
+            self.end(TurnOutcome::Failed, None);
+            self.wedged = Some("could not record turn before sending".into());
+            return Err(err);
         }
+        Ok(())
+    }
+
+    async fn send_active(&mut self, text: &str) -> Result<(), ProviderError> {
+        bounded(
+            self.timeouts.call,
+            "send_user",
+            self.session.send_turn(self.active.clone(), text),
+        )
+        .await
+    }
+
+    async fn send_recorded(&mut self, text: &str) -> Result<(), AgentError> {
+        if let Err(err) = self.send_active(text).await {
+            self.archive_when_done = false;
+            self.end(
+                if not_accepted(&err) {
+                    TurnOutcome::Failed
+                } else {
+                    TurnOutcome::Unknown
+                },
+                None,
+            );
+            // A rejected request leaves a usable session. After transport
+            // loss, another send could overlap a turn that actually started.
+            if self.agent.state == AgentState::Running {
+                if matches!(err, ProviderError::Protocol(_)) {
+                    self.set_state(AgentState::Idle);
+                } else {
+                    self.wedged = Some(err.to_string());
+                }
+            }
+            return Err(provider(err));
+        }
+        Ok(())
+    }
+
+    async fn send_new_turn(
+        &mut self,
+        text: &str,
+        behavior: SendBehavior,
+    ) -> Result<(), AgentError> {
+        self.record_turn_start(text, behavior)?;
+        self.send_recorded(text).await
     }
 
     fn has_pending(&self) -> bool {
@@ -531,29 +584,15 @@ impl Actor {
         let Some(item) = self.queue.pop_front() else {
             return Ok(false);
         };
-        let turn = TurnId::generate();
-        self.active = Some(turn.clone());
-        self.shared
-            .emit_turn_start(&self.agent.id, turn.clone(), &item.text, item.behavior)?;
+        self.record_turn_start(&item.text, item.behavior)?;
         if let Err(err) = save_queue(&self.queue_path, &self.queue) {
             self.end(TurnOutcome::Failed, None);
             return Err(err);
         }
-        if let Err(err) = bounded(
-            self.timeouts.call,
-            "send_user",
-            self.session.send_turn(Some(turn), &item.text),
-        )
-        .await
-        {
+        if let Err(err) = self.send_active(&item.text).await {
             // Only restore a rejected request or a send blocked before the
             // write. Transport errors can also mean the reply was lost.
-            if matches!(
-                err,
-                ProviderError::Protocol(_)
-                    | ProviderError::AmbiguousTurn
-                    | ProviderError::ExitedBeforeSend
-            ) {
+            if not_accepted(&err) {
                 self.queue.push_front(item);
                 let restored = save_queue(&self.queue_path, &self.queue);
                 self.end(TurnOutcome::Failed, None);
@@ -629,8 +668,8 @@ impl Actor {
                 self.end(TurnOutcome::Interrupted, None);
                 self.shutdown_session(SESSION_SHUTDOWN_GRACE).await;
                 self.shared.cancel_pending(&self.agent.id);
-                self.shared.finish(&mut self.agent, AgentState::Archived);
-                let _ = reply.send(Ok(self.agent.clone()));
+                let result = self.shared.archive_live(&mut self.agent);
+                let _ = reply.send(result.map(|()| self.agent.clone()));
                 Flow::Stop
             }
             Command::Shutdown { grace, reply } => {
@@ -656,16 +695,7 @@ impl Actor {
         }
         match self.agent.state {
             AgentState::Idle => {
-                let turn = TurnId::generate();
-                let sent = bounded(
-                    self.timeouts.call,
-                    "send_user",
-                    self.session.send_turn(Some(turn.clone()), &text),
-                )
-                .await;
-                self.note(sent).map_err(provider)?;
-                self.record_turn_start(turn, text, behavior);
-                self.set_state(AgentState::Running);
+                self.send_new_turn(&text, behavior).await?;
                 Ok(SendOutcome::Sent)
             }
             AgentState::Running | AgentState::WaitingPermission => match behavior {
@@ -706,19 +736,7 @@ impl Actor {
             self.set_state(AgentState::Idle);
             return Err(provider(ProviderError::Exited));
         }
-        let turn = TurnId::generate();
-        let sent = bounded(
-            self.timeouts.call,
-            "send_user",
-            self.session.send_turn(Some(turn.clone()), &text),
-        )
-        .await;
-        if let Err(err) = self.note(sent) {
-            self.set_state(AgentState::Idle);
-            return Err(provider(err));
-        }
-        self.record_turn_start(turn, text, behavior);
-        self.set_state(AgentState::Running);
+        self.send_new_turn(&text, behavior).await?;
         Ok(SendOutcome::InterruptedAndSent)
     }
 

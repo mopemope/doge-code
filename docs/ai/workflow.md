@@ -20,6 +20,19 @@ found first on `PATH` can be newer and report different Clippy warnings; if
 `PATH=$HOME/.rustup/toolchains/1.99.0-<host-triple>/bin:$PATH`. After a
 `Cargo.lock` change, build once without `--locked`, then use `--locked`.
 
+Exclude real `claude` and `codex` executables from the test `PATH`. Even
+when one provider uses a fixture, the daemon can probe the other with
+`--version`. On Linux x86-64 with build tools and Python in `/usr/bin`,
+the following example checks the search path before starting tests.
+
+```bash
+(
+  export PATH="$HOME/.rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin:/usr/bin:/bin"
+  if command -v claude || command -v codex; then exit 1; fi
+  bash scripts/verify.sh rust
+)
+```
+
 ## Verification matrix
 
 Run the narrowest relevant test first. The wrapper commands run from any working

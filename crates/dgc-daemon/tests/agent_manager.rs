@@ -1884,6 +1884,55 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[tokio::test]
+async fn dispatch_guard_live_archive_reports_record_write_failure() {
+    let mut h = Harness::new(DEFAULT);
+    let (agent, mut session) = h.running("first").await;
+    let record = h
+        .paths
+        .state_dir
+        .join("agents")
+        .join(format!("{}.json", agent.id));
+    let backup = record.with_extension("backup");
+    std::fs::rename(&record, &backup).unwrap();
+    std::fs::create_dir(&record).unwrap();
+
+    let result = h.manager.archive(&agent.id).await;
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    assert!(matches!(result, Err(AgentError::Storage(_))), "{result:?}");
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::rename(backup, &record).unwrap();
+    assert!(!state_changes(&h.events(&agent.id)).contains(&AgentState::Archived));
+    h.manager.archive(&agent.id).await.expect("retry archive");
+    assert_eq!(
+        h.manager.get(&agent.id).unwrap().state,
+        AgentState::Archived
+    );
+}
+
+#[tokio::test]
+async fn dispatch_guard_live_archive_reports_event_failure_after_record_commit() {
+    let mut h = Harness::with_config(
+        DEFAULT,
+        DaemonConfig {
+            events_max_bytes: 1,
+            ..Default::default()
+        },
+    );
+    let (agent, mut session) = h.running("first").await;
+    session.emit(turn_completed()).await;
+    h.wait_state(&agent.id, AgentState::Idle).await;
+    let rotated = h.queue_path(&agent.id).with_file_name("events.1.jsonl");
+    std::fs::rename(&rotated, rotated.with_extension("backup")).unwrap();
+    std::fs::create_dir(&rotated).unwrap();
+    let result = h.manager.archive(&agent.id).await;
+    assert!(matches!(result, Err(AgentError::Storage(_))), "{result:?}");
+    let stored = h.manager.get(&agent.id).unwrap();
+    assert_eq!(stored.state, AgentState::Archived);
+    assert!(stored.archived_at.is_some());
+    assert_eq!(session.next_call().await, Call::Shutdown);
+}
+
+#[tokio::test]
 async fn archive_shuts_down_live_and_stopped_agents() {
     let mut h = Harness::new(DEFAULT);
     let (agent, mut session) = h.running("first").await;
@@ -2919,6 +2968,123 @@ async fn recovery_guard_rejection_survives_queue_restore_failure() {
         outcome: dgc_protocol::event::TurnOutcome::Failed,
         usage: None,
     }));
+}
+
+#[test]
+fn dispatch_guard_crash_during_idle_send_recovers_new_turn_as_unknown() {
+    let mut h = Harness::new(DEFAULT);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (id, turn, reply) = runtime.block_on(async {
+        let (agent, mut session) = h.running("first").await;
+        session.emit(turn_completed()).await;
+        h.wait_state(&agent.id, AgentState::Idle).await;
+        let reply = session.delay_next_send();
+        tokio::select! {
+            call = session.next_call() => assert_eq!(call, Call::SendUser("second".into())),
+            _ = h.send(&agent.id, "second", SendBehavior::Queue) => panic!("send should be pending"),
+        }
+        assert_eq!(h.manager.get(&agent.id).unwrap().state, AgentState::Running);
+        let turn = session.turn.lock().unwrap().clone().unwrap();
+        (agent.id, turn, reply)
+    });
+    drop(runtime);
+    assert!(reply.is_closed());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    h.manager = new_manager(&h.store, &h.paths, DEFAULT, tx, DaemonConfig::default());
+    h.manager.recover_on_startup().unwrap();
+    let events = h
+        .manager
+        .events_page(&AgentEventsParams {
+            agent_id: id,
+            since_seq: 0,
+            limit: 100,
+            tail: None,
+        })
+        .unwrap();
+    let kinds: Vec<_> = events
+        .into_iter()
+        .filter(|e| e.turn_id.as_ref() == Some(&turn))
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            EventKind::UserMessage {
+                text: "second".into(),
+                behavior: SendBehavior::Queue
+            },
+            EventKind::TurnStarted,
+            EventKind::StateChanged {
+                state: AgentState::Running
+            },
+            EventKind::TurnCompleted {
+                outcome: dgc_protocol::event::TurnOutcome::Unknown,
+                usage: None
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn dispatch_guard_failed_log_rotation_prevents_idle_send() {
+    let mut h = Harness::with_config(
+        DEFAULT,
+        DaemonConfig {
+            events_max_bytes: 4096,
+            ..Default::default()
+        },
+    );
+    let (agent, mut session) = h.running("first").await;
+    session.emit(turn_completed()).await;
+    h.wait_state(&agent.id, AgentState::Idle).await;
+    std::fs::create_dir(h.queue_path(&agent.id).with_file_name("events.1.jsonl")).unwrap();
+    let result = h
+        .manager
+        .send(AgentSendParams {
+            agent_id: agent.id.clone(),
+            text: "x".repeat(5000),
+            behavior: SendBehavior::Queue,
+        })
+        .await;
+    assert!(matches!(result, Err(AgentError::Storage(_))), "{result:?}");
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    h.wait_state(&agent.id, AgentState::Failed).await;
+}
+
+#[tokio::test]
+async fn dispatch_guard_replacement_io_loss_ends_the_new_turn_and_session() {
+    let mut h = Harness::new(DEFAULT);
+    let (agent, mut session) = h.running("first").await;
+    session
+        .delay_next_send()
+        .send(ProviderError::Io("lost reply".into()))
+        .unwrap();
+    let result = h
+        .manager
+        .send(AgentSendParams {
+            agent_id: agent.id.clone(),
+            text: "second".into(),
+            behavior: SendBehavior::Interrupt,
+        })
+        .await;
+    assert!(matches!(result, Err(AgentError::Provider(_))));
+    assert_eq!(session.next_call().await, Call::Interrupt);
+    assert_eq!(session.next_call().await, Call::SendUser("second".into()));
+    let outcomes: Vec<_> = h
+        .events(&agent.id)
+        .into_iter()
+        .filter_map(|e| match e {
+            EventKind::TurnCompleted { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    use dgc_protocol::event::TurnOutcome;
+    assert_eq!(outcomes, [TurnOutcome::Interrupted, TurnOutcome::Unknown]);
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    h.wait_state(&agent.id, AgentState::Failed).await;
 }
 
 #[test]

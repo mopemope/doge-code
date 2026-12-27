@@ -141,7 +141,7 @@ pub enum ProviderEvent {
     },
     /// The provider withdrew a single outstanding permission.
     PermissionCancelled { provider_request_id: String },
-    /// A delayed result could not be attributed after an interrupt.
+    /// Conflicting provider events prevent reliable turn attribution.
     /// Stop even if there is no active turn to complete.
     AmbiguousTurn,
     /// The current turn ended.
@@ -185,7 +185,7 @@ pub enum ProviderError {
     Io(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
-    #[error("turn outcome unknown after interrupt; review required before resuming")]
+    #[error("turn outcome unknown; review required before resuming")]
     AmbiguousTurn,
     #[error("permission request is no longer pending")]
     PermissionNotFound,

@@ -574,9 +574,6 @@ impl Shared {
     /// Set, store and announce `state`.
     fn store_state(&self, agent: &mut Agent, state: AgentState) -> Result<(), AgentError> {
         agent.state = state;
-        if state == AgentState::Archived {
-            agent.archived_at = Some(now_rfc3339());
-        }
         let stored = self.put_agent(agent);
         let emitted = self.emit(&agent.id, EventKind::StateChanged { state });
         stored.and(emitted.map(drop))
@@ -677,11 +674,7 @@ impl Shared {
     }
 
     fn record_final_state(&self, agent: &mut Agent, state: AgentState) -> bool {
-        let result = if state == AgentState::Archived {
-            self.archive_record(agent)
-        } else {
-            self.store_state(agent, state)
-        };
+        let result = self.store_state(agent, state);
         if let Err(err) = &result {
             warn!(agent_id = %agent.id, ?state, error = %err, "could not store final agent state");
         }
@@ -689,9 +682,25 @@ impl Shared {
         result.is_ok()
     }
 
+    fn archive_live(&self, agent: &mut Agent) -> Result<(), AgentError> {
+        let mut live = lock(&self.live);
+        self.unregister_live(&mut live, &agent.id);
+        self.archive_record(agent)
+    }
+
     /// The lifecycle lock excludes a new actor, child creation and purge.
     fn archive_record(&self, agent: &mut Agent) -> Result<(), AgentError> {
-        let archived = self.store_state(agent, AgentState::Archived);
+        // Only announce an archive after the record has been persisted.
+        agent.state = AgentState::Archived;
+        agent.archived_at = Some(now_rfc3339());
+        let archived = self.put_agent(agent).and_then(|()| {
+            self.emit(
+                &agent.id,
+                EventKind::StateChanged {
+                    state: AgentState::Archived,
+                },
+            )
+        });
         lock(&self.logs).forget(&agent.id);
         archived?;
         info!(agent_id = %agent.id, "agent archived");
