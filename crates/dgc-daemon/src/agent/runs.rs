@@ -338,7 +338,7 @@ impl Runs {
         };
         Ok(self
             .agents
-            .resume_under_gate(id, start, Some(target), reply)?)
+            .resume_under_gate(&gate, id, start, Some(target), reply)?)
     }
 
     async fn reserve(&self, p: StartRun) -> Result<RunId, RpcError> {
@@ -423,15 +423,8 @@ impl Runs {
         if self.scripts.has_running(ws) {
             return Err(invalid("workspace script still running"));
         }
-        // Check actual live identities. A best-effort agent listing can omit
-        // an unreadable record and must never authorize checkout reuse.
-        {
-            let live = lock(&self.agents.shared.live);
-            for id in live.keys() {
-                if self.agents.get(id)?.workspace_id == *ws {
-                    return Err(invalid("workspace agent still running"));
-                }
-            }
+        if self.agents.has_live_agent(ws) {
+            return Err(invalid("workspace agent still running"));
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         for (id, previous) in &self.agents.previous_providers {

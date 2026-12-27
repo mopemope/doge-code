@@ -450,7 +450,7 @@ impl AgentManager {
                     _ => return Ok(None),
                 }
                 a.stop_requested = true;
-                Ok(live.get(&a.agent_id).cloned())
+                Ok(live.get(&a.agent_id).map(|entry| entry.sender.clone()))
             })?
         };
         if let Some(sender) = sender {

@@ -373,18 +373,7 @@ impl DaemonDispatcher {
     }
 
     fn drain_status(&self) -> Result<Value, RpcError> {
-        use dgc_protocol::model::AgentState;
-        let busy = self
-            .agents
-            .list()?
-            .iter()
-            .filter(|a| {
-                matches!(
-                    a.state,
-                    AgentState::Starting | AgentState::Running | AgentState::WaitingPermission
-                )
-            })
-            .count();
+        let busy = self.agents.busy_count();
         let pending = self.agents.pending_permissions(None).len();
         let queued = self.runs.unfinished_count()?;
         let scripts = self.scripts.running_count();

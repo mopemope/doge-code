@@ -138,15 +138,21 @@ pub async fn workspace_archive(
     let _script_starts = scripts.exclude_starts().await;
     scripts.stop_workspace(&params.id).await;
     manager.check_archive(&params.id, params.force).await?;
-    for agent in agents.list()? {
-        if agent.workspace_id != params.id || agent.state == AgentState::Archived {
-            continue;
+    for id in agents.workspace_archive_targets(&params.id)? {
+        if let Err(err) = agents.archive_matching(&id, Some(&params.id)).await {
+            // Only a concurrent successful archive can satisfy this request.
+            if !matches!(err, AgentError::InvalidState { .. })
+                || agents.get(&id)?.state != AgentState::Archived
+            {
+                return Err(err.into());
+            }
         }
-        match agents.archive(&agent.id).await {
-            // Archived concurrently.
-            Ok(_) | Err(AgentError::InvalidState { .. }) => {}
-            Err(err) => return Err(err.into()),
+    }
+    if agents.has_live_agent(&params.id) {
+        return Err(AgentError::InvalidState {
+            state: "workspace still has a live agent".into(),
         }
+        .into());
     }
     encode(&manager.archive_workspace(&params.id, params.force).await?)
 }

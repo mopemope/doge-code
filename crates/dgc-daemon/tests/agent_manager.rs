@@ -1786,6 +1786,110 @@ async fn send_to_failed_agent_is_invalid_state() {
 }
 
 #[tokio::test]
+async fn live_registry_resume_rejects_a_different_record_id() {
+    let mut h = Harness::new(DEFAULT);
+    let (active, _session) = h.running("first").await;
+    let id = stored_handoff_source(&h, ProviderKind::Codex, vec![]);
+    let path = h.paths.state_dir.join("agents").join(format!("{id}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["data"]["id"] = active.id.to_string().into();
+    std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let result = h.manager.resume(&id).await;
+    assert!(matches!(result, Err(AgentError::Storage(_))), "{result:?}");
+    assert_eq!(h.manager.list().unwrap().len(), 1);
+    // Purge needs a complete snapshot and must not conflate two identities.
+    assert!(matches!(
+        h.manager.purge(dgc_protocol::methods::AgentPurgeParams {
+            ids: vec![id],
+            archived_before: None,
+            dry_run: true,
+        }),
+        Err(AgentError::Storage(_))
+    ));
+    assert_eq!(
+        h.manager.get(&active.id).unwrap().state,
+        AgentState::Running
+    );
+    h.manager.shutdown_all(WAIT).await;
+}
+
+fn change_recorded_workspace(h: &Harness, id: &AgentId) {
+    let other = Workspace {
+        id: WorkspaceId::generate(),
+        path: h._dir.path().join("other"),
+        ..h.workspace.clone()
+    };
+    std::fs::create_dir(&other.path).unwrap();
+    h.store.put_workspace(&other).unwrap();
+    let mut agent = h.manager.get(id).unwrap();
+    agent.workspace_id = other.id;
+    h.store.put_agent(&agent).unwrap();
+}
+
+#[tokio::test]
+async fn live_registry_handoff_rechecks_workspace_after_preparation() {
+    let h = Harness::new(DEFAULT);
+    let id = stored_handoff_source(&h, ProviderKind::Codex, vec![instruction("first")]);
+    let mut handoff = pin!(handoff_rpc(
+        &h,
+        serde_json::json!({
+            "agent_id": id, "provider": "codex", "dry_run": false,
+        })
+    ));
+    assert!(poll_once(handoff.as_mut()).await.is_pending());
+    change_recorded_workspace(&h, &id);
+    assert!(handoff.await.is_err());
+    assert_eq!(h.manager.list().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn live_registry_archive_rechecks_each_target_before_stopping_it() {
+    let mut h = Harness::new(DEFAULT);
+    let (active, mut session) = h.running("first").await;
+    let id = stored_handoff_source(&h, ProviderKind::Codex, vec![]);
+    assert!(active.id < id);
+    let (workspaces, scripts) = workspace_archive_managers(&h);
+    let mut archive = pin!(dgc_daemon::handlers::workspace_archive(
+        &workspaces,
+        &h.manager,
+        &scripts,
+        serde_json::json!({"id": h.workspace.id}),
+    ));
+    assert!(poll_once(archive.as_mut()).await.is_pending());
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    // The handler already listed the second record but has not acted on it.
+    change_recorded_workspace(&h, &id);
+    assert!(archive.await.is_err());
+    assert_eq!(h.manager.get(&id).unwrap().state, AgentState::Stopped);
+    h.manager.shutdown_all(WAIT).await;
+}
+
+#[tokio::test]
+async fn live_registry_resume_checks_workspace_after_waiting_for_archive() {
+    let mut h = Harness::new(DEFAULT);
+    let (_active, _session) = h.running("first").await;
+    let id = stored_handoff_source(&h, ProviderKind::Codex, vec![]);
+    let (workspaces, scripts) = workspace_archive_managers(&h);
+    let mut resume = pin!(h.manager.resume(&id));
+    {
+        let mut archive = pin!(dgc_daemon::handlers::workspace_archive(
+            &workspaces,
+            &h.manager,
+            &scripts,
+            serde_json::json!({"id": h.workspace.id}),
+        ));
+        assert!(poll_once(archive.as_mut()).await.is_pending());
+        assert!(poll_once(resume.as_mut()).await.is_pending());
+        change_recorded_workspace(&h, &id);
+        // Cancel the archive to release the gate without archiving the target.
+    }
+    assert!(resume.await.is_err());
+    assert_eq!(h.manager.get(&id).unwrap().state, AgentState::Stopped);
+    h.manager.shutdown_all(WAIT).await;
+}
+
+#[tokio::test]
 async fn workspace_archive_allows_create_and_resume_in_another_workspace() {
     let mut h = Harness::new(DEFAULT);
     let agent = h.create("synthetic archive target").await;

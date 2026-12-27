@@ -1004,6 +1004,79 @@ fn auto_approve_mode_warns() {
 }
 
 #[test]
+fn live_registry_drain_waits_for_running_agent_with_missing_record() {
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start")).with_workspace(None);
+    let id = created_id(&a.run_agent("codex", &["first"]));
+    a.wait_state(&id, "running");
+    let pid = a.env.lock_pid().unwrap();
+    let record = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(format!("{id}.json"));
+    let backup = record.with_extension("backup");
+    fs::rename(&record, &backup).unwrap();
+    let drain = a.run(&["daemon", "stop", "--drain", "1s"]);
+    assert_eq!(drain.status.code(), Some(124), "{drain:?}");
+    assert!(stderr(&drain).contains(r#""busy":1"#), "{drain:?}");
+    assert_eq!(a.env.lock_pid(), Some(pid));
+    fs::rename(backup, &record).unwrap();
+    assert_eq!(a.agent(&id)["state"], "running");
+    assert_success(&a.run(&["archive", &id]));
+    assert_success(&a.run(&["daemon", "stop", "--drain", "2s"]));
+}
+
+#[test]
+fn live_registry_drain_ignores_stale_running_state_after_idle() {
+    let a = AgentEnv::new("claude_turn", None).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["--follow", "Say pong"]));
+    a.wait_state(&id, "idle");
+    let path = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(format!("{id}.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // The actor reached idle but the last successful write was running.
+    record["data"]["state"] = "running".into();
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_success(&a.run(&["daemon", "stop", "--drain", "1s"]));
+    assert!(!a.env.paths.socket.exists());
+}
+
+#[test]
+fn live_registry_workspace_archive_refuses_to_skip_unreadable_live_agent() {
+    let (a, path) = AgentEnv::new("claude_turn", None).with_worktree_workspace();
+    let id = created_id(&a.run_agent("claude", &["--follow", "Say pong"]));
+    a.wait_state(&id, "idle");
+    let record = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(format!("{id}.json"));
+    let original = fs::read(&record).unwrap();
+    fs::write(&record, b"{").unwrap();
+    for force in [false, true] {
+        let mut args = vec!["workspace", "archive", &a.workspace];
+        if force {
+            args.push("--force");
+        }
+        let result = a.run(&args);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(stderr(&result).contains("live agent"), "{result:?}");
+        assert!(path.is_dir());
+    }
+    fs::write(&record, original).unwrap();
+    assert_eq!(a.agent(&id)["state"], "idle");
+    assert_success(&a.run(&["workspace", "archive", &a.workspace]));
+    assert!(!path.exists());
+    assert_eq!(a.agent(&id)["state"], "archived");
+}
+
+#[test]
 fn archive_workspace_archives_agents() {
     let a = AgentEnv::new("claude_turn", None).with_workspace(None);
     let id = created_id(&a.run_agent("claude", &["--follow", "Say pong"]));
@@ -2166,6 +2239,49 @@ fn admission_run(limit: usize) -> (AgentEnv, Value) {
         &scenario("claude_permit_plan"),
     );
     (a, run)
+}
+
+#[test]
+fn live_registry_run_retry_checks_the_actual_workspace_of_live_agents() {
+    let (a, run) = admission_run(2);
+    let tasks = &run["tasks"];
+    let id = run["id"].as_str().unwrap();
+    let agent = created_id(&a.run(&[
+        "run",
+        "--workspace",
+        tasks[0]["workspace_id"].as_str().unwrap(),
+        "--provider",
+        "claude",
+        "unrelated",
+    ]));
+    a.wait_state(&agent, "waiting_permission");
+    let path = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(format!("{agent}.json"));
+    let original = fs::read(&path).unwrap();
+    let mut record: Value = serde_json::from_slice(&original).unwrap();
+    record["data"]["workspace_id"] = tasks[1]["workspace_id"].clone();
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let retry = |index: usize| {
+        a.run(&[
+            "runs",
+            "retry",
+            id,
+            tasks[index]["attempts"][0]["id"].as_str().unwrap(),
+        ])
+    };
+    let blocked = retry(0);
+    assert!(
+        !blocked.status.success() && stderr(&blocked).contains("workspace agent still running"),
+        "{blocked:?}"
+    );
+    fs::write(&path, b"{").unwrap();
+    assert_success(&retry(1));
+    fs::write(path, original).unwrap();
+    parallel_wait(&a, id, &["failed", "waiting_permission"]);
 }
 
 #[test]

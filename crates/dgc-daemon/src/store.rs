@@ -148,16 +148,12 @@ impl Store {
         read_entity(&self.file_path(sub, id))
     }
 
-    fn list<T: DeserializeOwned>(
-        &self,
-        sub: &str,
-        require_readable: bool,
-    ) -> Result<Vec<T>, StoreError> {
+    fn list<T: DeserializeOwned>(&self, sub: &str) -> Result<Vec<T>, StoreError> {
         let dir = self.state_dir.join(sub);
         let files = entity_names(&dir, None)?;
         let mut out = Vec::with_capacity(files.len());
         for name in files {
-            if let Some(value) = read_list_entry(&dir, &name, require_readable)? {
+            if let Some(value) = read_list_entry(&dir, &name, false)? {
                 out.push(value);
             }
         }
@@ -180,7 +176,7 @@ impl Store {
         self.get(PROJECTS_DIR, id.as_str())
     }
     pub fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
-        self.list(PROJECTS_DIR, false)
+        self.list(PROJECTS_DIR)
     }
     /// Returns whether a file was removed.
     pub fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError> {
@@ -194,7 +190,7 @@ impl Store {
         self.get(WORKSPACES_DIR, id.as_str())
     }
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>, StoreError> {
-        self.list(WORKSPACES_DIR, false)
+        self.list(WORKSPACES_DIR)
     }
     /// Returns whether a file was removed.
     pub fn remove_workspace(&self, id: &WorkspaceId) -> Result<bool, StoreError> {
@@ -205,10 +201,17 @@ impl Store {
         self.put(AGENTS_DIR, agent.id.as_str(), agent)
     }
     pub fn get_agent(&self, id: &AgentId) -> Result<Option<Agent>, StoreError> {
-        self.get(AGENTS_DIR, id.as_str())
+        let agent = self.get::<Agent>(AGENTS_DIR, id.as_str())?;
+        if agent.as_ref().is_some_and(|a| a.id != *id) {
+            return Err(StoreError::UnreadableAgent {
+                name: format!("{id}.json").into(),
+                kind: "id_mismatch",
+            });
+        }
+        Ok(agent)
     }
     pub fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
-        self.list(AGENTS_DIR, false)
+        Ok(self.list_agents_after(None)?.collect())
     }
 
     /// Read agent records lazily in ID order. The cursor also works when its
@@ -220,24 +223,21 @@ impl Store {
         let dir = self.state_dir.join(AGENTS_DIR);
         let cursor = after.map(|id| OsString::from(format!("{id}.json")));
         let files = entity_names(&dir, cursor.as_deref())?;
-        Ok(files.into_iter().filter_map(move |name| {
-            let agent: Agent = read_list_entry(&dir, &name, false).ok().flatten()?;
-            // A mismatched filename cannot be used as a reliable cursor.
-            (Path::new(&name).file_stem() == Some(OsStr::new(agent.id.as_str()))).then_some(agent)
-        }))
+        Ok(files
+            .into_iter()
+            .filter_map(move |name| read_agent_entry(&dir, &name, false).ok().flatten()))
     }
 
     pub(crate) fn list_agent_parent(&self, id: &AgentId) -> Option<AgentId> {
-        let dir = self.state_dir.join(AGENTS_DIR);
-        let name = format!("{id}.json");
-        let agent: Agent = read_list_entry(&dir, OsStr::new(&name), false)
-            .ok()
-            .flatten()?;
-        agent.parent_id
+        self.get_agent(id).ok().flatten()?.parent_id
     }
 
     pub(crate) fn list_agents_for_purge(&self) -> Result<Vec<Agent>, StoreError> {
-        self.list(AGENTS_DIR, true)
+        let dir = self.state_dir.join(AGENTS_DIR);
+        entity_names(&dir, None)?
+            .into_iter()
+            .filter_map(|name| read_agent_entry(&dir, &name, true).transpose())
+            .collect()
     }
     fn owned_agents_dir(&self) -> Result<PathBuf, StoreError> {
         let agents = self.state_dir.join(AGENTS_DIR);
@@ -441,7 +441,7 @@ impl Store {
         self.get(SCHEDULES_DIR, id.as_str())
     }
     pub fn list_schedules(&self) -> Result<Vec<Schedule>, StoreError> {
-        self.list(SCHEDULES_DIR, false)
+        self.list(SCHEDULES_DIR)
     }
     pub fn remove_schedule(&self, id: &ScheduleId) -> Result<bool, StoreError> {
         self.remove(SCHEDULES_DIR, id.as_str())
@@ -481,6 +481,20 @@ fn entity_names(dir: &Path, after: Option<&OsStr>) -> Result<Vec<OsString>, Stor
     // IDs embed time-ordered UUIDs.
     files.sort_unstable();
     Ok(files)
+}
+
+// An ID mismatch cannot be used as a cursor or as evidence for purge.
+fn read_agent_entry(dir: &Path, name: &OsStr, strict: bool) -> Result<Option<Agent>, StoreError> {
+    let agent: Option<Agent> = read_list_entry(dir, name, strict)?;
+    if let Some(agent) = &agent
+        && Path::new(name).file_stem() != Some(OsStr::new(agent.id.as_str()))
+    {
+        return Err(StoreError::UnreadableAgent {
+            name: name.to_owned(),
+            kind: "id_mismatch",
+        });
+    }
+    Ok(agent)
 }
 
 fn read_list_entry<T: DeserializeOwned>(

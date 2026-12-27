@@ -576,6 +576,38 @@ async fn scheduled_agent_stops_when_idle_and_can_resume() {
 }
 
 #[tokio::test]
+async fn live_registry_schedule_does_not_repeat_a_run_with_missing_agent_record() {
+    let h = Harness::new("permission", DaemonConfig::default());
+    let schedule = h.create().await;
+    h.manager.tick(DUE).await;
+    let id = h.read(&schedule).last_agent_id.unwrap();
+    wait_state(&h.agents, &id, AgentState::WaitingPermission).await;
+    let record = h.paths.state_dir.join("agents").join(format!("{id}.json"));
+    let backup = record.with_extension("backup");
+    std::fs::rename(&record, &backup).unwrap();
+    let manual = h.manager.run_at(&schedule.id, DUE + 1).await;
+    h.manager.tick(DUE + 60).await;
+    std::fs::rename(backup, &record).unwrap();
+    let stored = h.read(&schedule);
+    h.shutdown().await;
+    assert!(
+        manual
+            .unwrap_err()
+            .to_string()
+            .contains("previous_run_active")
+    );
+    assert_eq!(stored.runs, 1);
+    assert_eq!(stored.last_agent_id, Some(id));
+    assert_eq!(
+        stored.recent_runs[1].outcome,
+        RunOutcome::Skipped {
+            reason: "previous_run_active".into(),
+        }
+    );
+    assert_eq!(h.agents.list().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn schedule_skips_while_previous_run_active() {
     let h = Harness::new("permission", DaemonConfig::default());
     let schedule = h.create().await;
