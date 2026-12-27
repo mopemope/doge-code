@@ -145,7 +145,15 @@ those agents show as `stopped` and `dgc resume` continues them from their
 provider session. After an abrupt daemon stop, restart checks the history of
 agents that were running, waiting for permission, or idle and records their
 unanswered permission requests as `cancelled`. The scan ends at the latest
-turn start or 768 KiB of retained log data, whichever comes first.
+turn start or 768 KiB of retained log data, whichever comes first. It runs
+before dgc appends recovery events, so log rotation during recovery cannot
+hide a request from the scan. When requests need cancellation, dgc saves
+the turn result and the cancellations together. This step needs temporary
+space for a copy of the current event log plus the recovery events. A retry
+reclaims an unfinished private copy named `.events.jsonl.recovering` in the
+agent directory. If the event sequence has too few numbers left for recovery,
+dgc leaves that agent's state unchanged, logs a warning and continues
+recovering other agents.
 
 If an internal agent task stops unexpectedly, dgc ends the provider session,
 cancels its pending permission requests, and marks the agent `failed` with

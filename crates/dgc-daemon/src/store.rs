@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -691,7 +691,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     refuse_symlink(path)?;
 
     let mut attempt = 0;
-    let (temp_path, mut file) = loop {
+    let (temp_path, file) = loop {
         let mut temp_name = OsString::from(".tmp-");
         temp_name.push(name);
         temp_name.push(format!(
@@ -700,20 +700,66 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let temp_path = parent.join(temp_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp_path)
-        {
+        match create_temp(&temp_path) {
             Ok(file) => break (temp_path, file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 8 => attempt += 1,
             Err(err) => return Err(io_err(&temp_path)(err)),
         }
     };
 
-    let result = write_and_rename(&mut file, &temp_path, path, bytes);
+    commit_temp(parent, path, temp_path, file, |file| file.write_all(bytes))
+}
+
+fn create_temp(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Only called under the agent log lock during startup. A fixed private
+/// staging name lets a retry reclaim an interrupted copy before allocating
+/// another log's worth of space.
+pub(crate) fn write_recovery_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), StoreError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io_err(path)(io::ErrorKind::InvalidInput.into()))?;
+    let owner = open_owned_dir(parent)
+        .and_then(|dir| dir.metadata())
+        .map_err(io_err(parent))?
+        .uid();
+    refuse_symlink(path)?;
+    let temp_path = parent.join(".events.jsonl.recovering");
+    match fs::symlink_metadata(&temp_path) {
+        Ok(meta)
+            if meta.is_file()
+                && meta.uid() == owner
+                && meta.nlink() == 1
+                && meta.mode() & 0o777 == 0o600 =>
+        {
+            fs::remove_file(&temp_path).map_err(io_err(&temp_path))?;
+        }
+        Ok(_) => return Err(io_err(&temp_path)(io::ErrorKind::AlreadyExists.into())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_err(&temp_path)(err)),
+    }
+    let file = create_temp(&temp_path).map_err(io_err(&temp_path))?;
+    commit_temp(parent, path, temp_path, file, write)
+}
+
+fn commit_temp(
+    parent: &Path,
+    path: &Path,
+    temp_path: PathBuf,
+    mut file: File,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), StoreError> {
+    let result = write_and_rename(&mut file, &temp_path, path, write);
     if result.is_err() {
         // Best effort: the original error is what matters.
         let _ = fs::remove_file(&temp_path);
@@ -734,9 +780,9 @@ fn write_and_rename(
     file: &mut File,
     temp_path: &Path,
     target: &Path,
-    bytes: &[u8],
+    write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), StoreError> {
-    file.write_all(bytes).map_err(io_err(temp_path))?;
+    write(file).map_err(io_err(temp_path))?;
     file.sync_all().map_err(io_err(temp_path))?;
     // Re-check just before the rename: it would replace a symlink silently.
     refuse_symlink(target)?;

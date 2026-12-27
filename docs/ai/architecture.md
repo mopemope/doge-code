@@ -60,6 +60,15 @@ releases the lock.
   messages) and its record (title, by default the prompt's first line) contain
   prompt text. History pages and subscription backfill read both generations
   under the agent's log lock without opening an append handle or repairing files.
+  At startup, recovery reads the unfinished turn and unanswered permission
+  IDs before writing any recovery events. It checks sequence capacity for
+  the turn result, cancellations and final state. Appends reject overflow.
+  When there are cancellations, the daemon streams the current generation
+  and the recovery events into a private temporary file under the log lock.
+  It atomically replaces the current file before broadcasting and discards
+  the old handle. The next ordinary append applies the rotation limit.
+  A retry can reclaim the reserved `.events.jsonl.recovering` file only
+  if it is a regular 0600 file with one link owned by the directory owner.
 - **Workspaces** (`workspace.rs`): projects, local and worktree workspaces.
   git runs as a bounded child with a sanitized environment. Removal of a
   worktree is gated by ownership, `is_managed_path`, and the archive safety

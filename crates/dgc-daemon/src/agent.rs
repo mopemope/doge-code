@@ -494,7 +494,8 @@ impl Shared {
         } else {
             warn!(agent_id = %id, kind, "agent actor stopped unexpectedly");
         }
-        if self.recover_turn(id).is_err() {
+        // The live permission map below is authoritative for an actor exit.
+        if self.recover_history(id, false).is_err() {
             warn!(agent_id = %id, "cannot record lost turn");
         }
         self.cancel_pending(id);
@@ -611,49 +612,73 @@ impl Shared {
         }
     }
 
-    // New events inside a turn carry its ID even across log rotation.
-    // Never synthesize a result from an agent state or a legacy record.
-    fn recover_turn(&self, id: &AgentId) -> Result<(), AgentError> {
-        let last = {
-            let slot = self.log_slot(id);
-            let mut slot = lock(&slot);
-            self.open_log(id, &mut slot)?
-                .read_tail(1)
-                .map_err(storage)?
-                .pop()
+    // The caller holds the lifecycle lock. Snapshot both decisions before
+    // appending anything: even one recovery event can rotate out requests
+    // or push them beyond the bounded permission scan.
+    fn recover_history(&self, id: &AgentId, scan_permissions: bool) -> Result<(), AgentError> {
+        let slot = self.log_slot(id);
+        let mut slot = lock(&slot);
+        let log = self.open_log(id, &mut slot)?;
+        // Never synthesize a result from an agent state or a legacy record.
+        let turn = log
+            .read_tail(1)
+            .map_err(storage)?
+            .pop()
+            .filter(|event| !matches!(event.kind, EventKind::TurnCompleted { .. }))
+            .and_then(|event| event.turn_id);
+        let requests = if scan_permissions {
+            log.unresolved_permissions().map_err(storage)?
+        } else {
+            Vec::new()
         };
-        if let Some(event) = last
-            && let Some(turn_id) = event.turn_id
-            && !matches!(event.kind, EventKind::TurnCompleted { .. })
-        {
-            self.emit_for(
-                id,
-                EventKind::TurnCompleted {
-                    outcome: dgc_protocol::event::TurnOutcome::Unknown,
-                    usage: None,
-                },
-                Some(turn_id),
-            )?;
+        // Include the caller's final state event.
+        log.sequence_after(u64::from(turn.is_some()) + requests.len() as u64 + 1)
+            .map_err(storage)?;
+        let unknown = EventKind::TurnCompleted {
+            outcome: dgc_protocol::event::TurnOutcome::Unknown,
+            usage: None,
+        };
+        if requests.is_empty() {
+            if turn.is_some() {
+                let event = log.append_for(unknown, turn).map_err(storage)?;
+                let _ = self.events.send(event);
+            }
+            return Ok(());
         }
-        Ok(())
-    }
 
-    fn recover_pending(&self, agent_id: &AgentId) -> Result<(), AgentError> {
-        let requests = {
-            let slot = self.log_slot(agent_id);
-            let mut slot = lock(&slot);
-            self.open_log(agent_id, &mut slot)?
-                .unresolved_permissions()
-                .map_err(storage)?
+        // Only restart recovery with pending requests needs a replacement.
+        // Defer rotation to the next ordinary append (the stopped state).
+        let mut events = Vec::with_capacity(requests.len() + 1);
+        let mut push = |kind, turn_id| {
+            events.push(AgentEvent {
+                agent_id: id.clone(),
+                turn_id,
+                seq: log
+                    .sequence_after(events.len() as u64 + 1)
+                    .map_err(storage)?,
+                at: now_rfc3339(),
+                kind,
+            });
+            Ok::<_, AgentError>(())
         };
-        for id in requests {
-            self.emit(
-                agent_id,
+        if turn.is_some() {
+            push(unknown, turn)?;
+        }
+        for request in requests {
+            push(
                 EventKind::PermissionResolved {
-                    id,
+                    id: request,
                     resolution: Resolution::Cancelled,
                 },
+                None,
             )?;
+        }
+        slot.take()
+            .ok_or_else(|| storage("missing recovery log"))?
+            .commit_recovery(&events)
+            .map_err(storage)?;
+        for event in events {
+            let _ = self.events.send(event);
         }
         Ok(())
     }
@@ -2138,13 +2163,9 @@ impl AgentManager {
             }
             // The actor starts handling provider events after Starting. An
             // Idle actor can log a request before saving WaitingPermission.
-            let cancelled = self.shared.recover_turn(&agent.id).and_then(|()| {
-                if previous == AgentState::Starting {
-                    Ok(())
-                } else {
-                    self.shared.recover_pending(&agent.id)
-                }
-            });
+            let cancelled = self
+                .shared
+                .recover_history(&agent.id, previous != AgentState::Starting);
             // Keep the old state if a cancellation could not be recorded,
             // so a later restart can retry without duplicating resolutions.
             let recovered =

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,8 @@ const TAIL_BLOCK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EventLogError {
+    #[error("event sequence exhausted")]
+    SequenceExhausted,
     #[error("event log I/O error at {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error("refusing to open event log through symlink {}", path.display())]
@@ -151,6 +153,12 @@ impl EventLog {
         self.last_seq
     }
 
+    pub(crate) fn sequence_after(&self, count: u64) -> Result<u64, EventLogError> {
+        self.last_seq
+            .checked_add(count)
+            .ok_or(EventLogError::SequenceExhausted)
+    }
+
     /// Stamp `kind` with the next sequence number and the current time, append
     /// it as one line, and return the stored event.
     pub fn append(&mut self, kind: EventKind) -> Result<AgentEvent, EventLogError> {
@@ -162,6 +170,7 @@ impl EventLog {
         kind: EventKind,
         turn_id: Option<TurnId>,
     ) -> Result<AgentEvent, EventLogError> {
+        let seq = self.sequence_after(1)?;
         let turn_id = turn_id.or_else(|| self.active_turn.clone());
         match kind {
             EventKind::TurnStarted => self.active_turn = turn_id.clone(),
@@ -171,7 +180,7 @@ impl EventLog {
         let event = AgentEvent {
             turn_id,
             agent_id: self.agent_id.clone(),
-            seq: self.last_seq + 1,
+            seq,
             at: now_rfc3339(),
             kind,
         };
@@ -194,6 +203,27 @@ impl EventLog {
         }
         self.last_seq = event.seq;
         Ok(event)
+    }
+
+    /// Publish recovery events together. If recovery itself is interrupted,
+    /// either the original two generations or all the cancellations survive.
+    /// Consume the old handle because rename may succeed even on a sync error.
+    pub(crate) fn commit_recovery(
+        mut self,
+        events: &[AgentEvent],
+    ) -> Result<(), crate::store::StoreError> {
+        crate::store::write_recovery_atomic(&self.history.current, |file| {
+            self.file.rewind()?;
+            if io::copy(&mut self.file, file)? != self.size {
+                return Err(io::Error::other("event log changed during recovery"));
+            }
+            let mut writer = BufWriter::new(file);
+            for event in events {
+                serde_json::to_writer(&mut writer, event)?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()
+        })
     }
 
     /// Events with `seq > since_seq`, ascending, at most `limit`, reading the
@@ -596,6 +626,31 @@ fn for_each_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_history_interrupted_replacement_leaves_both_generations_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = AgentId::generate();
+        let mut log = EventLog::open(dir.path(), id.clone(), 1).unwrap();
+        let start = log.append(EventKind::TurnStarted).unwrap();
+        let last = log
+            .append(EventKind::StateChanged {
+                state: dgc_protocol::model::AgentState::WaitingPermission,
+            })
+            .unwrap();
+        let result = crate::store::write_recovery_atomic(&log.history.current, |file| {
+            log.file.rewind()?;
+            io::copy(&mut log.file, file)?;
+            file.write_all(b"{\"partial\":")?;
+            Err(io::Error::other("injected recovery write failure"))
+        });
+        assert!(result.is_err());
+        drop(log);
+        let log = EventLog::open(dir.path(), id, 1).unwrap();
+        assert_eq!(log.read_tail(10).unwrap(), [start, last]);
+        assert_eq!(log.last_seq(), 2);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn paging_seek_matches_full_scan_with_gaps_rotation_and_bad_lines() {
