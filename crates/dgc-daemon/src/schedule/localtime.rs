@@ -23,6 +23,16 @@ const UNREPRESENTABLE: LocalDateTime = LocalDateTime {
 };
 
 pub trait LocalClock: Send + Sync {
+    /// Current wall time, in Unix seconds.
+    fn now_unix(&self) -> i64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        i64::try_from(secs).unwrap_or(i64::MAX)
+    }
+
     /// Return the local date and minute. An unrepresentable timestamp has month 0.
     fn to_local(&self, unix: i64) -> LocalDateTime;
 

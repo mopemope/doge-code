@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock as SyncRwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use dgc_protocol::ids::{ScheduleId, WorkspaceId};
 use dgc_protocol::methods::{
@@ -17,7 +17,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use super::cron::CronExpr;
 use super::localtime::LocalClock;
-use crate::agent::{AgentError, AgentManager, CreateOptions};
+use crate::agent::{AgentError, AgentManager, CreateOptions, HeartbeatTarget};
 use crate::provider;
 use crate::store::{ScheduleTiming, Store, StoreError};
 use crate::time::format_rfc3339;
@@ -69,7 +69,7 @@ impl ScheduleError {
 }
 
 enum TargetStatus {
-    Available(Option<AgentState>),
+    Available(Option<HeartbeatTarget>),
     Unavailable(&'static str),
 }
 
@@ -102,6 +102,8 @@ pub struct ScheduleManager {
     // so a slow provider launch never holds up get/list.
     view: Arc<SyncRwLock<ScheduleView>>,
     run_gate: Arc<RwLock<()>>,
+    #[cfg(test)]
+    on_target_check: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ScheduleManager {
@@ -127,11 +129,13 @@ impl ScheduleManager {
             entries: Arc::new(RwLock::new(entries)),
             view: Arc::new(SyncRwLock::new(view)),
             run_gate: Arc::new(RwLock::new(())),
+            #[cfg(test)]
+            on_target_check: None,
         })
     }
 
     pub async fn create(&self, params: ScheduleCreateParams) -> Result<Schedule, ScheduleError> {
-        self.create_at(params, now_unix()).await
+        self.create_inner(params, None).await
     }
 
     pub async fn create_at(
@@ -139,18 +143,22 @@ impl ScheduleManager {
         params: ScheduleCreateParams,
         now: i64,
     ) -> Result<Schedule, ScheduleError> {
+        self.create_inner(params, Some(now)).await
+    }
+
+    async fn create_inner(
+        &self,
+        params: ScheduleCreateParams,
+        now: Option<i64>,
+    ) -> Result<Schedule, ScheduleError> {
         if params.prompt.trim().is_empty() || params.prompt.len() > MAX_PROMPT_BYTES {
             return Err(invalid("prompt must be nonempty and at most 64 KiB"));
         }
         if params.max_runs == Some(0) {
             return Err(invalid("max_runs must be positive"));
         }
-        if params.expires_at.is_some_and(|expires| expires <= now) {
-            return Err(invalid("expires_at must be in the future"));
-        }
         validate_field_len("name", params.name.as_deref().unwrap_or_default())?;
         validate_field_len("cron", &params.cron)?;
-        let next_run_at = Some(self.next_run(&params.cron, now)?);
         let _gate = self.run_gate.read().await;
         let target = self.resolve_target(params.target)?;
         if params.archive_when_done && matches!(target, ScheduleTarget::Agent { .. }) {
@@ -163,6 +171,11 @@ impl ScheduleManager {
         if entries.len() >= MAX_SCHEDULES {
             return Err(invalid("at most 256 schedules can be stored"));
         }
+        let now = now.unwrap_or_else(|| self.clock.now_unix());
+        if params.expires_at.is_some_and(|expires| expires <= now) {
+            return Err(invalid("expires_at must be in the future"));
+        }
+        let next_run_at = Some(self.next_run(&params.cron, now)?);
         let schedule = Schedule {
             id: ScheduleId::generate(),
             name: params.name,
@@ -279,10 +292,18 @@ impl ScheduleManager {
     }
 
     pub async fn resume(&self, id: &ScheduleId) -> Result<Schedule, ScheduleError> {
-        self.resume_at(id, now_unix()).await
+        self.resume_inner(id, None).await
     }
 
     pub async fn resume_at(&self, id: &ScheduleId, now: i64) -> Result<Schedule, ScheduleError> {
+        self.resume_inner(id, Some(now)).await
+    }
+
+    async fn resume_inner(
+        &self,
+        id: &ScheduleId,
+        now: Option<i64>,
+    ) -> Result<Schedule, ScheduleError> {
         let entry = self.entry(id).await?;
         let mut entry = entry.lock().await;
         let mut schedule = entry
@@ -295,6 +316,7 @@ impl ScheduleManager {
             ScheduleState::Active => return Err(ScheduleError::InvalidState("active")),
             ScheduleState::Paused => {}
         }
+        let now = now.unwrap_or_else(|| self.clock.now_unix());
         if let Some(reason) = limit_reached(&schedule, now) {
             end(&mut schedule, reason);
         } else {
@@ -361,18 +383,17 @@ impl ScheduleManager {
         }
         self.flush(&mut entry)?;
         let schedule = Arc::make_mut(entry.schedule.as_mut().ok_or(ScheduleError::NotFound)?);
-        let now = now.unwrap_or_else(now_unix);
         if schedule.state == ScheduleState::Ended {
             return Err(ScheduleError::InvalidState("ended"));
         }
+        let target = self.target_status(&schedule.target);
+        let now = now.unwrap_or_else(|| self.clock.now_unix());
         if let Some(reason) = limit_reached(schedule, now) {
             end(schedule, reason);
             self.persist(&mut entry)?;
             return Err(ScheduleError::InvalidState("ended"));
         }
-        let outcome = self
-            .try_run(schedule, self.target_status(&schedule.target)?, true)
-            .await?;
+        let outcome = self.try_run(schedule, target?, true).await?;
         let run = record(schedule, now, now, outcome);
         self.persist(&mut entry)?;
         Ok(run)
@@ -390,7 +411,7 @@ impl ScheduleManager {
 
     pub async fn tick(&self, now: i64) {
         let mut runs = JoinSet::new();
-        self.start_tick(now, None, &mut runs).await;
+        self.start_tick(Some(now), None, &mut runs).await;
         drain(&mut runs).await;
     }
 
@@ -405,7 +426,7 @@ impl ScheduleManager {
                     () = wait_shutdown(&mut shutdown) => break,
                     finished = runs.join_next(), if !runs.is_empty() => log_join(finished),
                     _ = timer.tick() => {
-                        self.start_tick(now_unix(), Some(&shutdown), &mut runs).await;
+                        self.start_tick(None, Some(&shutdown), &mut runs).await;
                     }
                 }
             }
@@ -415,7 +436,7 @@ impl ScheduleManager {
 
     async fn start_tick(
         &self,
-        now: i64,
+        now: Option<i64>,
         shutdown: Option<&watch::Receiver<bool>>,
         runs: &mut JoinSet<()>,
     ) {
@@ -439,7 +460,7 @@ impl ScheduleManager {
 
     async fn tick_entry(
         &self,
-        now: i64,
+        now: Option<i64>,
         shutdown: Option<&watch::Receiver<bool>>,
         mut entry: OwnedMutexGuard<Entry>,
     ) -> Result<(), ScheduleError> {
@@ -456,11 +477,15 @@ impl ScheduleManager {
         if schedule.state == ScheduleState::Ended {
             return Ok(());
         }
+        // Both the archive gate and target lookup can block. Check expiry
+        // after those waits, even when the target could not be inspected.
+        let target = self.target_status(&schedule.target);
+        let now = now.unwrap_or_else(|| self.clock.now_unix());
         if let Some(reason) = limit_reached(schedule, now) {
             end(schedule, reason);
             return self.persist(entry);
         }
-        let target = self.target_status(&schedule.target)?;
+        let target = target?;
         if let TargetStatus::Unavailable(reason) = target {
             end(schedule, reason);
             return self.persist(entry);
@@ -579,10 +604,14 @@ impl ScheduleManager {
     }
 
     fn target_status(&self, target: &ScheduleTarget) -> Result<TargetStatus, ScheduleError> {
-        let (workspace_id, agent_state) = match target {
+        #[cfg(test)]
+        if let Some(check) = &self.on_target_check {
+            check();
+        }
+        let (workspace_id, heartbeat) = match target {
             ScheduleTarget::NewAgent { workspace_id, .. } => (workspace_id.clone(), None),
-            ScheduleTarget::Agent { agent_id } => match self.agents.get(agent_id) {
-                Ok(agent) => (agent.workspace_id, Some(agent.state)),
+            ScheduleTarget::Agent { agent_id } => match self.agents.heartbeat_target(agent_id) {
+                Ok(agent) => (agent.workspace_id.clone(), Some(agent)),
                 Err(AgentError::NotFound(_)) => {
                     return Ok(TargetStatus::Unavailable("agent_archived"));
                 }
@@ -596,10 +625,13 @@ impl ScheduleManager {
             }
             Err(_) => return Err(ScheduleError::Target),
         }
-        if agent_state == Some(AgentState::Archived) {
+        if heartbeat
+            .as_ref()
+            .is_some_and(|agent| agent.state == AgentState::Archived)
+        {
             Ok(TargetStatus::Unavailable("agent_archived"))
         } else {
-            Ok(TargetStatus::Available(agent_state))
+            Ok(TargetStatus::Available(heartbeat))
         }
     }
 
@@ -609,8 +641,8 @@ impl ScheduleManager {
         status: TargetStatus,
         manual: bool,
     ) -> Result<RunOutcome, ScheduleError> {
-        let state = match status {
-            TargetStatus::Available(state) => state,
+        let heartbeat = match status {
+            TargetStatus::Available(heartbeat) => heartbeat,
             TargetStatus::Unavailable(reason) => {
                 end(schedule, reason);
                 return Ok(skipped(reason));
@@ -676,10 +708,11 @@ impl ScheduleManager {
                 }
             }
             ScheduleTarget::Agent { agent_id } => {
-                let outcome = if state == Some(AgentState::Idle) {
+                let target = heartbeat.ok_or(ScheduleError::Target)?;
+                let outcome = if target.state == AgentState::Idle {
                     match self
                         .agents
-                        .send_if_idle(agent_id, schedule.prompt.clone())
+                        .send_if_idle(agent_id, target, schedule.prompt.clone())
                         .await
                     {
                         Ok(outcome) => RunOutcome::Sent {
@@ -701,7 +734,7 @@ impl ScheduleManager {
                         }
                         Err(err) => agent_failure(&err),
                     }
-                } else if state.is_some_and(busy) {
+                } else if busy(target.state) {
                     skipped("agent_busy")
                 } else {
                     skipped("agent_not_running")
@@ -860,14 +893,6 @@ fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
 }
 
-fn now_unix() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    i64::try_from(secs).unwrap_or(i64::MAX)
-}
-
 fn log_join(result: Option<Result<(), tokio::task::JoinError>>) {
     if result.is_some_and(|result| result.is_err()) {
         tracing::warn!(error_kind = "task", "schedule worker stopped unexpectedly");
@@ -884,6 +909,7 @@ async fn drain(runs: &mut JoinSet<()>) {
 mod tests {
     use std::future::poll_fn;
     use std::pin::pin;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::task::Poll;
 
     use dgc_protocol::ids::ProjectId;
@@ -893,10 +919,33 @@ mod tests {
     use super::*;
     use crate::config::DaemonConfig;
     use crate::paths::DaemonPaths;
+    use crate::schedule::localtime::LocalDateTime;
     use crate::schedule::localtime::tests::FixedOffsetClock;
 
-    #[tokio::test]
-    async fn schedule_tick_waits_for_a_removal_holding_the_entry() {
+    const NOW: i64 = 1_800_000_015;
+    const DUE: i64 = 1_800_000_060;
+
+    struct TestClock(AtomicI64);
+
+    impl LocalClock for TestClock {
+        fn now_unix(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn to_local(&self, unix: i64) -> LocalDateTime {
+            FixedOffsetClock(0).to_local(unix)
+        }
+        fn from_local(&self, y: i32, mo: u32, d: u32, h: u32, mi: u32) -> Option<i64> {
+            FixedOffsetClock(0).from_local(y, mo, d, h, mi)
+        }
+    }
+
+    fn fixture() -> (
+        tempfile::TempDir,
+        ScheduleManager,
+        Arc<TestClock>,
+        ScheduleCreateParams,
+    ) {
+        let clock = Arc::new(TestClock(AtomicI64::new(NOW)));
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = DaemonPaths::under(dir.path());
         let store = Arc::new(Store::open(&paths.state_dir).expect("store"));
@@ -926,30 +975,194 @@ mod tests {
             Arc::clone(&store),
             Arc::clone(&agents),
             workspaces,
-            Arc::new(FixedOffsetClock(0)),
+            clock.clone(),
         )
         .expect("schedule manager");
-        let schedule = manager
-            .create_at(
-                ScheduleCreateParams {
-                    name: None,
-                    target: ScheduleTargetParams::NewAgent {
-                        workspace_id: workspace.id,
-                        provider: Some(ProviderKind::Codex),
-                        profile: None,
-                        model: None,
-                        mode: None,
-                    },
-                    prompt: "synthetic scheduled turn".to_owned(),
-                    cron: "* * * * *".to_owned(),
-                    max_runs: None,
-                    archive_when_done: false,
-                    expires_at: None,
-                },
-                1_800_000_015,
-            )
+        let params = ScheduleCreateParams {
+            name: None,
+            target: ScheduleTargetParams::NewAgent {
+                workspace_id: workspace.id,
+                provider: Some(ProviderKind::Codex),
+                profile: None,
+                model: None,
+                mode: None,
+            },
+            prompt: "synthetic scheduled turn".to_owned(),
+            cron: "* * * * *".to_owned(),
+            max_runs: None,
+            archive_when_done: false,
+            expires_at: None,
+        };
+        (dir, manager, clock, params)
+    }
+
+    async fn blocked_tick(delay: i64, expiry: Option<i64>) -> Schedule {
+        let (_dir, manager, clock, mut params) = fixture();
+        params.expires_at = expiry;
+        let schedule = manager.create(params).await.unwrap();
+        assert_eq!(schedule.next_run_at, Some(DUE));
+        let entry = manager.entry(&schedule.id).await.unwrap();
+        let manager = Arc::new(manager);
+        let gate = manager.exclude_runs().await;
+        let (shutdown, rx) = watch::channel(false);
+        clock.0.store(DUE, Ordering::SeqCst);
+        let scheduler = manager.clone().spawn_loop(rx);
+        // Wait until the scheduler has selected this entry and is blocked
+        // behind a workspace archive, without advancing real wall time.
+        timeout(Duration::from_secs(5), async {
+            while entry.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        clock.0.store(DUE + delay, Ordering::SeqCst);
+        drop(gate);
+        drop(entry.lock().await);
+        shutdown.send(true).unwrap();
+        scheduler.await.unwrap();
+        manager.store.get_schedule(&schedule.id).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_tick_counts_time_spent_checking_the_target() {
+        let (_dir, mut manager, clock, params) = fixture();
+        let schedule = manager.create(params).await.unwrap();
+        let entry = manager.entry(&schedule.id).await.unwrap();
+        clock.0.store(DUE + 120, Ordering::SeqCst);
+        manager.on_target_check = Some(Arc::new(move || {
+            clock.0.store(DUE + 121, Ordering::SeqCst);
+        }));
+        manager
+            .tick_entry(None, None, entry.lock_owned().await)
             .await
-            .expect("schedule");
+            .unwrap();
+        let stored = manager.get(&schedule.id).unwrap();
+        assert_eq!(stored.recent_runs[0].outcome, RunOutcome::Missed);
+        assert_eq!(stored.recent_runs[0].at, DUE + 121);
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_manual_run_checks_expiry_after_target_lookup() {
+        let (_dir, mut manager, clock, mut params) = fixture();
+        params.expires_at = Some(DUE);
+        let schedule = manager.create(params).await.unwrap();
+        manager.on_target_check = Some(Arc::new(move || {
+            clock.0.store(DUE, Ordering::SeqCst);
+        }));
+        let result = manager.run_inner(&schedule.id, None, None).await;
+        assert!(matches!(result, Err(ScheduleError::InvalidState("ended"))));
+        let stored = manager.get(&schedule.id).unwrap();
+        assert_eq!(stored.end_reason.as_deref(), Some("expired"));
+        assert!(stored.recent_runs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_tick_checks_expiry_after_archive() {
+        let schedule = blocked_tick(1, Some(DUE + 1)).await;
+        assert_eq!(schedule.end_reason.as_deref(), Some("expired"));
+        assert!(schedule.recent_runs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_tick_checks_grace_after_archive() {
+        let late = blocked_tick(121, None).await;
+        assert_eq!(late.recent_runs[0].outcome, RunOutcome::Missed);
+        assert_eq!(late.recent_runs[0].scheduled_for, DUE);
+        assert_eq!(late.recent_runs[0].at, DUE + 121);
+        assert_eq!(late.next_run_at, Some(DUE + 180));
+        let boundary = blocked_tick(120, None).await;
+        assert_eq!(
+            boundary.recent_runs[0].outcome,
+            failed("provider_unavailable")
+        );
+        assert_eq!(boundary.recent_runs[0].at, DUE + 120);
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_tick_waits_again_if_clock_moved_back() {
+        let schedule = blocked_tick(-1, None).await;
+        assert!(schedule.recent_runs.is_empty());
+        assert_eq!(schedule.next_run_at, Some(DUE));
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_create_and_resume_skip_occurrences_during_wait() {
+        let (_dir, manager, clock, params) = fixture();
+        let gate = manager.exclude_runs().await;
+        let mut create = pin!(manager.create(params));
+        assert!(
+            poll_fn(|cx| Poll::Ready(create.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        clock.0.store(DUE, Ordering::SeqCst);
+        drop(gate);
+        let schedule = create.await.unwrap();
+        assert_eq!(schedule.next_run_at, Some(DUE + 60));
+        manager.pause(&schedule.id).await.unwrap();
+        let entry = manager.entry(&schedule.id).await.unwrap();
+        let guard = entry.lock().await;
+        let mut resume = pin!(manager.resume(&schedule.id));
+        assert!(
+            poll_fn(|cx| Poll::Ready(resume.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        clock.0.store(DUE + 60, Ordering::SeqCst);
+        drop(guard);
+        assert_eq!(resume.await.unwrap().next_run_at, Some(DUE + 120));
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_create_rejects_expiry_during_archive() {
+        let (_dir, manager, clock, mut params) = fixture();
+        params.expires_at = Some(DUE);
+        let gate = manager.exclude_runs().await;
+        let mut create = pin!(manager.create(params));
+        assert!(
+            poll_fn(|cx| Poll::Ready(create.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        clock.0.store(DUE, Ordering::SeqCst);
+        drop(gate);
+        assert!(matches!(create.await, Err(ScheduleError::InvalidParams(_))));
+        assert!(manager.store.list_schedules().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_resume_checks_time_after_entry_wait() {
+        let (_dir, manager, clock, mut params) = fixture();
+        params.expires_at = Some(DUE);
+        let schedule = manager.create(params).await.unwrap();
+        manager.pause(&schedule.id).await.unwrap();
+        let entry = manager.entry(&schedule.id).await.unwrap();
+        let guard = entry.lock().await;
+        let mut resume = pin!(manager.resume(&schedule.id));
+        assert!(
+            poll_fn(|cx| Poll::Ready(resume.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        clock.0.store(DUE, Ordering::SeqCst);
+        drop(guard);
+        assert!(matches!(
+            resume.await,
+            Err(ScheduleError::InvalidState("ended"))
+        ));
+        assert_eq!(
+            manager.get(&schedule.id).unwrap().end_reason.as_deref(),
+            Some("expired")
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_tick_waits_for_a_removal_holding_the_entry() {
+        let (_dir, manager, _clock, params) = fixture();
+        let store = &manager.store;
+        let agents = &manager.agents;
+        let schedule = manager.create_at(params, NOW).await.expect("schedule");
 
         // Hold the registry open after remove has locked and tombstoned its
         // entry. The due tick must pass the queued registry write first.

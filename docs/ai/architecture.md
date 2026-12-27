@@ -100,6 +100,15 @@ releases the lock.
   This private store field bounds cron recalculation across clock changes,
   restarts and resume. Manual runs preserve it. Legacy records use the
   saved next run as the earliest eligible occurrence.
+  Timer workers and manual runs read the clock after acquiring the archive
+  gate and inspecting the target. Creation and resume sample it after
+  acquiring their locks. A heartbeat checks the stored workspace against
+  the live registry and retains the checked actor's sender across the
+  schedule write. The actor checks for idle again before
+  sending. A missing or conflicting record for a live agent leaves the
+  occurrence pending when found before the schedule write. If the actor
+  exits after that write, the daemon rechecks the live registry before
+  ending the schedule and never resends to a replacement.
 - **Processes** (`process.rs`): each provider leads its own process group;
   terminate is SIGTERM then SIGKILL to the group, and dropping a child kills
   it. Stdout is read line by line with a size cap; only a stderr tail is kept

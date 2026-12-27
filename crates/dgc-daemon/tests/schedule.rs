@@ -1022,6 +1022,87 @@ async fn pause_resume_recomputes_next_run() {
 }
 
 #[tokio::test]
+async fn dispatch_state_heartbeat_uses_the_live_state() {
+    let h = Harness::new("heartbeat", DaemonConfig::default());
+    let agent = h.create_agent().await;
+    let mut stale = wait_state(&h.agents, &agent.id, AgentState::Idle).await;
+    let heartbeat = h.heartbeat(agent.id.clone()).await;
+    stale.state = AgentState::Running;
+    h.store.put_agent(&stale).unwrap();
+    h.manager.tick(DUE).await;
+    let stored = h.read(&heartbeat);
+    h.shutdown().await;
+    assert_eq!(stored.runs, 1);
+    assert_eq!(
+        stored.recent_runs[0].outcome,
+        RunOutcome::Sent {
+            agent_id: agent.id,
+            outcome: SendOutcome::Sent,
+        }
+    );
+}
+
+#[tokio::test]
+async fn dispatch_state_heartbeat_waits_for_matching_workspace() {
+    let h = Harness::new("heartbeat", DaemonConfig::default());
+    let agent = h.create_agent().await;
+    let idle = wait_state(&h.agents, &agent.id, AgentState::Idle).await;
+    let heartbeat = h.heartbeat(agent.id.clone()).await;
+    let other = Workspace {
+        id: WorkspaceId::generate(),
+        ..h.workspace.clone()
+    };
+    h.store.put_workspace(&other).unwrap();
+    h.store
+        .put_agent(&Agent {
+            workspace_id: other.id,
+            ..idle.clone()
+        })
+        .unwrap();
+    let manual = h.manager.run_at(&heartbeat.id, NOW + 1).await;
+    h.manager.tick(DUE).await;
+    let blocked = h.read(&heartbeat);
+    h.store.put_agent(&idle).unwrap();
+    h.manager.tick(DUE + 1).await;
+    let restored = h.read(&heartbeat);
+    h.shutdown().await;
+    assert_eq!(manual.unwrap_err().code(), INTERNAL);
+    assert_eq!(blocked, heartbeat);
+    assert_eq!(restored.runs, 1);
+    assert_eq!(restored.recent_runs[0].at, DUE + 1);
+}
+
+#[tokio::test]
+async fn dispatch_state_heartbeat_survives_missing_live_record() {
+    let h = Harness::new("permission", DaemonConfig::default());
+    let agent = h.create_agent().await;
+    wait_state(&h.agents, &agent.id, AgentState::WaitingPermission).await;
+    let heartbeat = h.heartbeat(agent.id.clone()).await;
+    let path = h
+        .paths
+        .state_dir
+        .join("agents")
+        .join(format!("{}.json", agent.id));
+    let backup = h.dir.path().join("saved-agent");
+    std::fs::rename(&path, &backup).unwrap();
+    h.manager.tick(DUE).await;
+    let blocked = h.read(&heartbeat);
+    std::fs::rename(backup, path).unwrap();
+    h.manager.tick(DUE + 1).await;
+    let restored = h.read(&heartbeat);
+    let pending = h.agents.pending_permissions(Some(agent.id)).len();
+    h.shutdown().await;
+    assert_eq!(blocked, heartbeat);
+    assert_eq!(pending, 1);
+    assert_eq!(
+        restored.recent_runs[0].outcome,
+        RunOutcome::Skipped {
+            reason: "agent_busy".into()
+        }
+    );
+}
+
+#[tokio::test]
 async fn heartbeat_sends_only_when_idle() {
     let h = Harness::new("heartbeat", DaemonConfig::default());
     let agent = h.create_agent().await;

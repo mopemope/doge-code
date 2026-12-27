@@ -385,6 +385,14 @@ struct LiveAgent {
     state: AgentState,
 }
 
+/// Bind a heartbeat to the actor whose workspace and state were checked.
+/// A concurrent resume can replace the actor under the same agent ID.
+pub(crate) struct HeartbeatTarget {
+    pub(crate) workspace_id: WorkspaceId,
+    pub(crate) state: AgentState,
+    sender: Option<mpsc::Sender<Command>>,
+}
+
 /// State shared by the manager and every actor.
 struct Shared {
     ledger: Mutex<()>,
@@ -1549,11 +1557,19 @@ impl AgentManager {
                 .map(|entry| entry.sender.clone())
                 .ok_or_else(|| self.not_live(id))?
         };
+        Self::request_via(sender, make, || self.not_live(id)).await
+    }
+
+    async fn request_via<T>(
+        sender: mpsc::Sender<Command>,
+        make: impl FnOnce(oneshot::Sender<Result<T, AgentError>>) -> Command,
+        closed: impl FnOnce() -> AgentError,
+    ) -> Result<T, AgentError> {
         let (reply, answer) = oneshot::channel();
         if sender.send(make(reply)).await.is_err() {
-            return Err(self.not_live(id));
+            return Err(closed());
         }
-        answer.await.unwrap_or_else(|_| Err(self.not_live(id)))
+        answer.await.unwrap_or_else(|_| Err(closed()))
     }
 
     /// Error for an agent without an actor: its stored state, or not found.
@@ -1579,18 +1595,68 @@ impl AgentManager {
         .await
     }
 
+    pub(crate) fn heartbeat_target(&self, id: &AgentId) -> Result<HeartbeatTarget, AgentError> {
+        let live = lock(&self.shared.live);
+        let actor = live.get(id);
+        let agent = match self.load(id) {
+            Err(AgentError::NotFound(_)) if actor.is_some() => {
+                // A missing record alone cannot prove a live target disappeared.
+                return Err(storage("missing live heartbeat target record"));
+            }
+            result => result?,
+        };
+        let Some(actor) = actor else {
+            return Ok(HeartbeatTarget {
+                workspace_id: agent.workspace_id,
+                state: match agent.state {
+                    AgentState::Archived | AgentState::Failed => agent.state,
+                    _ => AgentState::Stopped,
+                },
+                sender: None,
+            });
+        };
+        if actor.workspace_id != agent.workspace_id
+            || matches!(
+                agent.state,
+                AgentState::Archived | AgentState::Stopped | AgentState::Failed
+            )
+        {
+            return Err(storage("inconsistent live heartbeat target record"));
+        }
+        Ok(HeartbeatTarget {
+            workspace_id: actor.workspace_id.clone(),
+            state: actor.state,
+            sender: Some(actor.sender.clone()),
+        })
+    }
+
     /// A heartbeat must never queue behind a turn that started concurrently.
     pub(crate) async fn send_if_idle(
         &self,
         id: &AgentId,
+        target: HeartbeatTarget,
         text: String,
     ) -> Result<SendOutcome, AgentError> {
-        self.request(id, |reply| Command::Send {
-            text,
-            behavior: SendBehavior::Queue,
-            only_idle: true,
-            reply,
-        })
+        let sender = target
+            .sender
+            .ok_or_else(|| AgentError::state(target.state))?;
+        Self::request_via(
+            sender,
+            |reply| Command::Send {
+                text,
+                behavior: SendBehavior::Queue,
+                only_idle: true,
+                reply,
+            },
+            || {
+                // Never resend to a replacement. Check the live registry again
+                // before treating a missing or archived record as final.
+                match self.heartbeat_target(id) {
+                    Ok(current) => AgentError::state(current.state),
+                    Err(err) => err,
+                }
+            },
+        )
         .await
     }
 
@@ -2926,6 +2992,43 @@ mod tests {
             manager.get(&id).expect("record").archived_at.as_deref(),
             Some("2000-01-02T00:00:00.000Z")
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_state_heartbeat_keeps_the_checked_actor() {
+        let (_dir, manager) = purge_test_manager();
+        let id = purge_test_agent(&manager);
+        let mut record = manager.get(&id).unwrap();
+        let (original, commands) = mpsc::channel(1);
+        lock(&manager.shared.live).insert(
+            id.clone(),
+            LiveAgent {
+                sender: original,
+                workspace_id: record.workspace_id.clone(),
+                state: AgentState::Idle,
+            },
+        );
+        // The saved archive conflicts with the actor. Do not end the schedule.
+        assert!(matches!(
+            manager.heartbeat_target(&id),
+            Err(AgentError::Storage(_))
+        ));
+        record.state = AgentState::Idle;
+        manager.shared.put_agent(&record).unwrap();
+        let target = manager.heartbeat_target(&id).unwrap();
+        let (replacement, replacement_commands) = mpsc::channel(1);
+        lock(&manager.shared.live).get_mut(&id).unwrap().sender = replacement;
+        drop(commands);
+        record.state = AgentState::Archived;
+        manager.shared.put_agent(&record).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.send_if_idle(&id, target, "heartbeat".into()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(AgentError::Storage(_))));
+        assert!(replacement_commands.is_empty());
     }
 
     #[test]
