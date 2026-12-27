@@ -331,6 +331,7 @@ pub(super) async fn run_actor(
 
 // Consume the ID exactly once. A stop persisted before completion wins,
 // even if the provider event beat the shutdown command to the actor.
+// Return the outcome actually recorded, including any ledger override.
 fn end_turn(
     shared: &Shared,
     agent: &Agent,
@@ -338,8 +339,8 @@ fn end_turn(
     active: &mut Option<TurnId>,
     mut outcome: TurnOutcome,
     usage: Option<Value>,
-) {
-    let Some(turn_id) = active.take() else { return };
+) -> Option<TurnOutcome> {
+    let turn_id = active.take()?;
     if let Some(binding) = binding {
         outcome = binding
             .finish(shared, &turn_id, outcome)
@@ -357,8 +358,12 @@ fn end_turn(
         .is_err()
     {
         warn!(agent_id=%agent.id,"could not record turn outcome");
+        return None;
     }
+    Some(outcome)
 }
+
+const OUTCOME_WRITE_FAILED: &str = "could not record turn outcome; review required before resuming";
 
 struct Actor {
     active: Option<TurnId>,
@@ -380,7 +385,7 @@ struct Actor {
 }
 
 impl Actor {
-    fn end(&mut self, outcome: TurnOutcome, usage: Option<Value>) {
+    fn end(&mut self, outcome: TurnOutcome, usage: Option<Value>) -> Option<TurnOutcome> {
         end_turn(
             &self.shared,
             &self.agent,
@@ -388,7 +393,7 @@ impl Actor {
             &mut self.active,
             outcome,
             usage,
-        );
+        )
     }
 
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
@@ -507,7 +512,7 @@ impl Actor {
     async fn send_recorded(&mut self, text: &str) -> Result<(), AgentError> {
         if let Err(err) = self.send_active(text).await {
             self.archive_when_done = false;
-            self.end(
+            let recorded = self.end(
                 if not_accepted(&err) {
                     TurnOutcome::Failed
                 } else {
@@ -518,7 +523,9 @@ impl Actor {
             // A rejected request leaves a usable session. After transport
             // loss, another send could overlap a turn that actually started.
             if self.agent.state == AgentState::Running {
-                if matches!(err, ProviderError::Protocol(_)) {
+                if recorded.is_none() {
+                    self.wedged = Some(OUTCOME_WRITE_FAILED.into());
+                } else if matches!(err, ProviderError::Protocol(_)) {
                     self.set_state(AgentState::Idle);
                 } else {
                     self.wedged = Some(err.to_string());
@@ -729,9 +736,6 @@ impl Actor {
         behavior: SendBehavior,
     ) -> Result<SendOutcome, AgentError> {
         self.interrupt_session().await?;
-        self.archive_when_done = false;
-        self.shared.cancel_pending(&self.agent.id);
-        self.discard_queue()?;
         if self.deferred_exit.is_some() {
             self.set_state(AgentState::Idle);
             return Err(provider(ProviderError::Exited));
@@ -761,6 +765,7 @@ impl Actor {
             self.set_state(AgentState::Running);
             return Err(provider(err));
         }
+        let mut outcome = TurnOutcome::Interrupted;
         let mut interrupted_usage = None;
         for event in self.session.drain_interrupt_events() {
             match event {
@@ -769,7 +774,20 @@ impl Actor {
                         .note(Err(ProviderError::AmbiguousTurn))
                         .map_err(provider);
                 }
-                ProviderEvent::TurnCompleted { usage, .. } => interrupted_usage = usage,
+                ProviderEvent::TurnCompleted {
+                    turn_id,
+                    usage,
+                    outcome: result,
+                } => {
+                    // A completion can beat the interrupt reply. An unknown
+                    // result for this turn still requires review.
+                    if turn_id == self.active {
+                        interrupted_usage = usage;
+                        if result == TurnOutcome::Unknown {
+                            outcome = result;
+                        }
+                    }
+                }
                 ProviderEvent::PermissionRequested { .. }
                 | ProviderEvent::PermissionCancelled { .. } => {
                     debug!(agent_id = %self.agent.id, "dropped permission request of interrupted turn");
@@ -785,7 +803,22 @@ impl Actor {
                 }
             }
         }
-        self.end(TurnOutcome::Interrupted, interrupted_usage);
+        let had_turn = self.active.is_some();
+        let recorded = self.end(outcome, interrupted_usage);
+        // The provider already stopped this turn. Honor the requested queue
+        // discard even if we cannot record the interruption.
+        self.archive_when_done = false;
+        self.shared.cancel_pending(&self.agent.id);
+        self.discard_queue()?;
+        if had_turn && recorded.is_none() {
+            self.wedged = Some(OUTCOME_WRITE_FAILED.into());
+            return Err(AgentError::Storage(OUTCOME_WRITE_FAILED.into()));
+        }
+        if recorded == Some(TurnOutcome::Unknown) {
+            return self
+                .note(Err(ProviderError::AmbiguousTurn))
+                .map_err(provider);
+        }
         let events = self.session.events();
         if events.is_closed() && events.is_empty() {
             self.deferred_exit = Some((false, String::new()));
@@ -797,9 +830,6 @@ impl Actor {
         match self.agent.state {
             AgentState::Running | AgentState::WaitingPermission => {
                 self.interrupt_session().await?;
-                self.archive_when_done = false;
-                self.shared.cancel_pending(&self.agent.id);
-                self.discard_queue()?;
                 self.set_state(AgentState::Idle);
                 Ok(())
             }
@@ -985,11 +1015,11 @@ impl Actor {
         if self.active.is_none() {
             return Flow::Continue;
         }
-        self.end(outcome, usage);
-        if self.agent.provider == ProviderKind::Claude && outcome == TurnOutcome::Unknown {
-            return self
-                .fail("turn outcome unknown; review required before resuming".into())
-                .await;
+        let Some(outcome) = self.end(outcome, usage) else {
+            return self.fail(OUTCOME_WRITE_FAILED.into()).await;
+        };
+        if outcome == TurnOutcome::Unknown {
+            return self.fail(ProviderError::AmbiguousTurn.to_string()).await;
         }
         if !matches!(
             self.agent.state,

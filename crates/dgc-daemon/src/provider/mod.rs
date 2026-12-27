@@ -19,8 +19,10 @@
 //!   `TurnCompleted` or `PermissionRequested` for the interrupted turn: the
 //!   manager is about to mark the agent idle or start another turn. It first
 //!   takes the snapshot from [`ProviderSession::drain_interrupt_events`].
-//!   The manager records `TurnCompleted` from the snapshot without a state
-//!   change and discards buffered `PermissionRequested`. An idle-skip
+//!   The manager records the interruption with the matching completion's
+//!   usage and discards buffered `PermissionRequested`. An unknown result
+//!   for the active turn stops the session for review before replacement.
+//!   An idle-skip
 //!   interrupt can invalidate an applied completion that the reader has yet
 //!   to publish. Permission requests
 //!   outstanding at interrupt are treated as cancelled; the adapter answers

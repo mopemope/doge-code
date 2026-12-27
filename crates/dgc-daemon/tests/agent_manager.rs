@@ -1369,6 +1369,150 @@ async fn exited_while_idle_marks_stopped_and_frees_live_entry() {
 }
 
 #[tokio::test]
+async fn turn_recovery_resume_log_failure_keeps_the_previous_record_retryable() {
+    let mut h = Harness::with_config(
+        DEFAULT,
+        DaemonConfig {
+            events_max_bytes: 1,
+            ..Default::default()
+        },
+    );
+    let (agent, session) = h.running("first").await;
+    h.send(&agent.id, "later", SendBehavior::Queue).await;
+    session
+        .emit(ProviderEvent::Exited {
+            success: false,
+            stderr_tail: "first error".into(),
+        })
+        .await;
+    let previous = h.wait_state(&agent.id, AgentState::Failed).await;
+    let rotated = h.queue_path(&agent.id).with_file_name("events.1.jsonl");
+    std::fs::rename(&rotated, rotated.with_extension("backup")).unwrap();
+    std::fs::create_dir(&rotated).unwrap();
+    let result = h.manager.resume(&agent.id).await;
+    assert!(matches!(result, Err(AgentError::Storage(_))), "{result:?}");
+    assert_eq!(h.manager.get(&agent.id).unwrap(), previous);
+    assert_eq!(h.queue_texts(&agent.id), ["later"]);
+    std::fs::remove_dir(&rotated).unwrap();
+    std::fs::rename(rotated.with_extension("backup"), &rotated).unwrap();
+    h.manager.resume(&agent.id).await.unwrap();
+    let mut resumed = h.next_session().await;
+    assert_eq!(resumed.next_call().await, Call::SendUser("later".into()));
+    h.manager.shutdown_all(WAIT).await;
+}
+
+#[tokio::test]
+async fn turn_recovery_codex_unknown_preserves_queue_until_manual_resume() {
+    use dgc_protocol::event::TurnOutcome;
+    let mut h = Harness::new(DEFAULT);
+    let (agent, mut session) = h.running("first").await;
+    h.send(&agent.id, "later", SendBehavior::Queue).await;
+    session
+        .emit(ProviderEvent::TurnCompleted {
+            turn_id: None,
+            usage: None,
+            outcome: TurnOutcome::Unknown,
+        })
+        .await;
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    h.wait_state(&agent.id, AgentState::Failed).await;
+    assert!(h.events(&agent.id).contains(&EventKind::TurnCompleted {
+        outcome: TurnOutcome::Unknown,
+        usage: None,
+    }));
+    assert_eq!(h.queue_texts(&agent.id), ["later"]);
+    h.manager.resume(&agent.id).await.unwrap();
+    let mut resumed = h.next_session().await;
+    assert_eq!(resumed.next_call().await, Call::SendUser("later".into()));
+    h.manager.shutdown_all(WAIT).await;
+}
+
+#[tokio::test]
+async fn turn_recovery_unrecorded_completion_blocks_queue() {
+    check_unrecorded_completion(true).await;
+}
+
+#[tokio::test]
+async fn turn_recovery_unrecorded_completion_blocks_auto_archive() {
+    check_unrecorded_completion(false).await;
+}
+
+fn small_log_harness() -> Harness {
+    Harness::with_config(
+        DEFAULT,
+        DaemonConfig {
+            events_max_bytes: 4096,
+            ..Default::default()
+        },
+    )
+}
+
+fn block_large_completion(h: &Harness, id: &AgentId) -> ProviderEvent {
+    // Only the large completion needs a rotation. Shorter writes still fit.
+    std::fs::create_dir(h.queue_path(id).with_file_name("events.1.jsonl")).unwrap();
+    ProviderEvent::TurnCompleted {
+        turn_id: None,
+        usage: Some(serde_json::json!({"detail": "x".repeat(5000)})),
+        outcome: dgc_protocol::event::TurnOutcome::Succeeded,
+    }
+}
+
+#[tokio::test]
+async fn turn_recovery_unrecorded_interrupt_discards_queue_but_blocks_replacement() {
+    let mut h = small_log_harness();
+    let (agent, mut session) = h.running("first").await;
+    h.send(&agent.id, "discard", SendBehavior::Queue).await;
+    let mut completion = block_large_completion(&h, &agent.id);
+    if let ProviderEvent::TurnCompleted { turn_id, .. } = &mut completion {
+        *turn_id = session.turn.lock().unwrap().clone();
+    }
+    session.interrupt_emits.lock().unwrap().push(completion);
+    let result = h
+        .manager
+        .send(AgentSendParams {
+            agent_id: agent.id.clone(),
+            text: "replacement".into(),
+            behavior: SendBehavior::Interrupt,
+        })
+        .await;
+    assert!(matches!(result, Err(AgentError::Storage(_))), "{result:?}");
+    assert_eq!(session.next_call().await, Call::Interrupt);
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    h.wait_state(&agent.id, AgentState::Failed).await;
+    assert!(h.queue_texts(&agent.id).is_empty());
+}
+
+async fn check_unrecorded_completion(queued: bool) {
+    let mut h = small_log_harness();
+    let agent = h
+        .manager
+        .create_with(
+            h.create_params("first"),
+            CreateOptions {
+                stop_when_idle: true,
+                archive_when_done: true,
+            },
+        )
+        .await
+        .unwrap();
+    let mut session = h.next_session().await;
+    assert_eq!(session.next_call().await, Call::SendUser("first".into()));
+    if queued {
+        h.send(&agent.id, "later", SendBehavior::Queue).await;
+    }
+    session.emit(block_large_completion(&h, &agent.id)).await;
+    assert_eq!(session.next_call().await, Call::Shutdown);
+    h.manager.shutdown_all(WAIT).await;
+    let stored = h.manager.get(&agent.id).unwrap();
+    assert_eq!(stored.state, AgentState::Failed);
+    assert!(stored.archived_at.is_none());
+    assert!(stored.last_error.unwrap().contains("record turn outcome"));
+    if queued {
+        assert_eq!(h.queue_texts(&agent.id), ["later"]);
+    }
+}
+
+#[tokio::test]
 async fn resume_uses_provider_session_id() {
     let mut h = Harness::new(DEFAULT);
     let (agent, session) = h.running("first").await;
@@ -4305,6 +4449,39 @@ mod ledger {
         assert_eq!(current(&h, &run).state, AttemptState::NeedsReview);
         assert!(h.manager.launch_attempt(&run, &a.id).await.is_err());
         assert!(h.manager.reserve_retry(&run, &a.id).is_err());
+    }
+
+    #[tokio::test]
+    async fn turn_recovery_confirmed_stop_dominates_late_unknown() {
+        let mut h = Harness::new(DEFAULT);
+        let run = reserve(&h);
+        let a = current(&h, &run);
+        h.manager.launch_attempt(&run, &a.id).await.unwrap();
+        let mut session = h.next_session().await;
+        h.wait_state(&a.agent_id, AgentState::Running).await;
+        assert_eq!(session.next_call().await, Call::SendUser("first".into()));
+        // The stop is durable, but buffered events win the actor's select.
+        h.manager.request_attempt_stop(&run, &a.id).await.unwrap();
+        session
+            .emit(ProviderEvent::TurnCompleted {
+                turn_id: None,
+                usage: None,
+                outcome: TurnOutcome::Unknown,
+            })
+            .await;
+        assert_eq!(session.next_call().await, Call::Shutdown);
+        h.manager.shutdown_all(WAIT).await;
+        let stopped = current(&h, &run);
+        assert!(stopped.stop_confirmed);
+        assert_eq!(
+            stopped.state,
+            AttemptState::Finished {
+                outcome: TurnOutcome::Interrupted
+            }
+        );
+        let stored = h.manager.get(&a.agent_id).unwrap();
+        assert_eq!(stored.state, AgentState::Stopped);
+        assert!(stored.last_error.is_none());
     }
 
     #[tokio::test]

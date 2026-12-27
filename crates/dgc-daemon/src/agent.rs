@@ -1440,7 +1440,17 @@ impl AgentManager {
         let previous = agent.clone();
         agent.last_error = None;
         agent.stop_when_idle = review;
-        self.shared.store_state(&mut agent, AgentState::Starting)?;
+        // No actor can finish this transition if registration fails. Restore
+        // the entire record, including the previous error and idle policy.
+        // Even a failed put may already have renamed the file before sync.
+        agent.state = AgentState::Starting;
+        if let Err(error) = self.shared.put_agent(&agent).and_then(|()| {
+            self.shared
+                .emit(id, EventKind::StateChanged { state: agent.state })
+        }) {
+            self.shared.put_agent(&previous)?;
+            return Err(error);
+        }
         let resumed = if let Some((run_id, attempt)) = target {
             match self.claim_resume(&run_id, &attempt) {
                 Ok(token) => Some((attempt, token)),
