@@ -93,7 +93,7 @@ impl From<WorkspaceError> for RpcError {
 }
 
 fn store_error(err: StoreError) -> WorkspaceError {
-    tracing::error!(%err, "state store failure");
+    tracing::error!(error_kind = err.kind(), "state store failure");
     WorkspaceError::internal("state store failure")
 }
 
@@ -391,8 +391,13 @@ impl WorkspaceManager {
         }
         let active = self
             .store
-            .list_workspaces()
-            .map_err(store_error)?
+            .list_workspaces_for_removal()
+            .map_err(|err| {
+                tracing::error!(error_kind = err.kind(), "incomplete workspace inventory");
+                WorkspaceError::internal(
+                    "cannot verify all workspaces; check workspace records before removing a project",
+                )
+            })?
             .into_iter()
             .filter(|w| &w.project_id == id && w.state == WorkspaceState::Active)
             .count();

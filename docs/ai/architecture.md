@@ -48,10 +48,12 @@ releases the lock.
 
 - **Paths** (`paths.rs`): XDG locations or `DGC_STATE_ROOT`; directories are
   created 0700.
-- **Store** (`store.rs`): one versioned JSON file per project, workspace and
-  agent; atomic writes, 0600, no symlink following. Unknown versions are
-  rejected. `list_*` skips broken entries with a warning. The purge snapshot
-  requires readable records and returns the unreadable file's name on error.
+- **Store** (`store.rs`) stores each project, workspace, agent and schedule in
+  a versioned 0600 JSON file with atomic writes and no symlink following.
+  Direct reads reject unknown versions and IDs that disagree with the filename.
+  Ordinary lists and schedule recovery skip broken entries with a warning.
+  Project removal requires a complete workspace inventory. Agent purge
+  reports the unreadable agent file's name on error.
 - **Event log** (`events_log.rs`): per agent `events.jsonl` with one rotated
   generation; `seq` is monotonic per agent and survives restarts. It holds
   prompts and agent output; besides it only the agent's `queue.json` (queued

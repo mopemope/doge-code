@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-28 `codex/store-record-identity` → `develop`（起点 `292572a`）。受け入れ条件は、ファイル名と保存 ID の不一致で別のワークツリーを削除したり別プロジェクトで作業場所を作成したりせず、削除済みスケジュールのコピーを再起動時に実行しないこと。所属を確認できないワークスペースがあればプロジェクト登録を解除しない。
+  - 一時 Git リポジトリと偽プロバイダーで修正前に4件再現。Store で project、workspace、agent、schedule の個別取得と一覧の ID 照合を共通化。不正な記録は通常の一覧とスケジュール復旧では除外し、個別取得では拒否する。project rm は全ワークスペース記録を検証し、確認できなければどのプロジェクトでも中止する。保存形式と RPC は変更しない。
+  - 独立レビューの2件を追加テストで再現。ID 不一致のエラーに絶対パスを含めず、agent.get では従来どおり要求したファイル名とエラー種別を返す。`.purging-` の除外は agents ディレクトリに限定し、同じ接頭辞のワークスペース記録も登録解除時に照合する。
+  - 再レビューで追加指摘なし。Linux、Rust 1.99.0、実 CLI を PATH から外し `RUST_TEST_THREADS=4` で `bash scripts/verify.sh test record_identity`（6件）、`test store`（24件）、`test purge`（23件）、`cargo fmt --all` と `bash scripts/verify.sh rust`（fmt、Clippy、1,176件成功、子プロセス用3件は通常対象外）通過。`bash scripts/verify.sh guidance`（40件）も通過。実サービスと macOS は未検証。
+
 - 2026-12-27 `codex/live-agent-lifecycle` → `develop`（起点 `a3093a2`）。受け入れ条件は、エージェントの保存記録が古い、欠けている、読めない場合にも、実行中の停止・ワークツリー削除・Run の作業場所の重複使用・スケジュールの二重起動を防ぎ、待機中の停止を妨げないこと。
   - 一時環境で修正前に5件再現。実行中でも drain が成功し、逆に idle でもタイムアウトした。稼働中のエージェントを見落として workspace archive が成功し、Run の retry が使用中の作業場所を受理し、承認待ちのスケジュールが再度起動した。
   - daemon の live に起動時の workspace ID と actor の状態を保持し、drain、Run の再利用判定、前回のスケジュールの稼働判定に使う。workspace archive は保存記録と稼働中の所属を照合し、矛盾があれば強制指定時も中止する。プロトコルは変更しない。

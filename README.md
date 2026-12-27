@@ -155,7 +155,12 @@ cancels its pending permission requests, and marks the agent `failed` with
 
 `dgc project {add [PATH] | ls | rm ID}` registers a directory (default: the
 current one), lists projects, or removes a project that has no active
-workspaces.
+workspaces. Project and workspace lists skip unreadable records and records
+whose ID differs from the filename. Operations targeting a mismatched record
+fail, even with `workspace archive --force`. If dgc cannot verify every
+workspace record, it blocks `project rm` for all projects because it cannot
+tell which project owns the missing information. Restore the affected
+records from a known good backup before retrying.
 
 `dgc workspace {create --project ID [--worktree --branch NAME [--base REF]
 [--slug S]] | ls [--project ID] | archive ID [--force]}`:
@@ -800,7 +805,9 @@ remains unobserved.
 ## Schedules and heartbeats
 
 A schedule launches a new agent in a workspace on each run. A heartbeat sends
-the same prompt to an existing agent when it is idle.
+the same prompt to an existing agent when it is idle. At startup dgc skips
+schedule and heartbeat records whose filenames do not match their IDs.
+Keeping a copy under a different filename cannot reactivate a removed schedule.
 
 - `dgc schedule create --cron EXPR --workspace WS (--provider P | --profile N)
   [--model M] [--mode MODE] [--name NAME] [--max-runs N] [--expires-in DUR] [--archive-when-done]
