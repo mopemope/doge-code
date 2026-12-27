@@ -593,8 +593,12 @@ impl ScheduleManager {
                 ..
             } => {
                 if let Some(id) = &schedule.last_agent_id {
-                    match self.agents.get(id) {
-                        Ok(agent) if busy(agent.state) => {
+                    let previous = self
+                        .agents
+                        .live_state(id)
+                        .map_or_else(|| self.agents.get(id).map(|agent| agent.state), Ok);
+                    match previous {
+                        Ok(state) if busy(state) => {
                             if manual {
                                 return Err(ScheduleError::InvalidState("previous_run_active"));
                             }

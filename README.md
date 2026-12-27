@@ -108,7 +108,9 @@ with status 1 without recording trust.
   it to shut down and waits until it has released its socket and lock.
 - `dgc daemon stop --drain 10m` waits for running or starting agents,
   pending permissions, unfinished Run tasks and running scripts. It prints
-  changing counts to stderr. Other clients can keep working while it waits.
+  changing counts to stderr. The daemon checks its live sessions even if
+  saved agent records are missing or stale. Other clients can keep working
+  while it waits.
   On a busy timeout it leaves the daemon running and exits 124. Once idle,
   the usual shutdown and socket/lock wait apply. A protocol mismatch stops
   the drain request without terminating an older daemon. If the reply
@@ -174,7 +176,11 @@ archive checks again. Preview cannot be combined with `--force`.
 
 Archiving a workspace stops its scripts before checking worktree safety. If
 that check refuses the archive, the scripts stay stopped and the agents
-remain unchanged. If the check passes, dgc archives the agents. For a worktree
+remain unchanged. Before archiving any agents, dgc checks the workspace's
+agent records against the live sessions. If a live agent's record is
+missing, unreadable or disagrees about workspace membership, the archive
+stops even with `--force`. Check storage and retry after restoring the
+record. If the checks pass, dgc archives the agents. For a worktree
 inside the managed directory, it also removes the worktree (`git worktree remove`)
 and safely deletes its branch (`git branch -d`). The safety check refuses a
 worktree with uncommitted or untracked changes or commits unreachable from its
@@ -194,7 +200,8 @@ directory was deleted or moved, archiving one of its worktree workspaces (no
 
 Direct agent creation, resume, and a handoff that starts an agent wait
 while their workspace is being archived. Once the archive succeeds, dgc
-refuses those requests for that workspace. Direct creates, resumes, and
+refuses those requests for that workspace. A resume or handoff stops if the
+recorded workspace changes while the request waits. Direct creates, resumes, and
 handoffs in other workspaces proceed independently. Scheduled launches and
 script starts in every workspace wait for a running archive to finish. A
 handoff preview (`--dry-run`) can proceed while its source is available.
@@ -455,7 +462,10 @@ dgc runs wait "$RUN" --timeout 30m --json
   was skipped.
   The `error` reason means a filesystem step failed for that agent. Purge
   continues with the remaining targets.
-  Archived agents with an unarchived descendant are kept. Purge requires a
+  Archived agents with an unarchived descendant are kept. If an agent ID
+  differs from its record's filename, lists skip the record and direct
+  lookups fail. Purge stops before deletion because it needs a complete
+  view of the agent tree. Purge requires a
   user connection. Large results list as many IDs as fit within the socket
   budget. Omitted results are reported as `... and N more purged` or
   `... and N more skipped`. The final line is `N purged, M skipped`
@@ -837,9 +847,9 @@ fires once.
 run limit is reached, and ended schedules have no next run. The run limit
 counts successful launches and sends, including manual runs. When the daemon
 finds a timed run more than 120 seconds overdue, it records one `missed` entry
-and computes the next run. A `skipped` entry means the previous scheduled
-agent is still starting, running, or waiting for permission, or a heartbeat's
-agent is busy or stopped. A failed agent also causes a heartbeat to skip.
+and computes the next run. A scheduled launch is `skipped` if the previous
+agent is still starting, running, or waiting for permission, even if its
+record is missing. A heartbeat skips a busy, stopped or failed agent.
 The daemon saves the next run before launching or sending, so a restart loads
 the advanced time. A daemon crash just after a launch or send can
 leave that run absent from the history and count. If a backward clock

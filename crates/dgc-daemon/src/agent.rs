@@ -25,7 +25,7 @@
 //!   out fails the agent, so a wedged session never blocks archive.
 //! - Tracing carries ids and states only, never prompt or output text.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -377,6 +377,14 @@ impl LogCache {
     }
 }
 
+/// Runtime facts needed for drain and workspace coordination. The on-disk
+/// record can lag the actor or be absent from a best-effort listing.
+struct LiveAgent {
+    sender: mpsc::Sender<Command>,
+    workspace_id: WorkspaceId,
+    state: AgentState,
+}
+
 /// State shared by the manager and every actor.
 struct Shared {
     ledger: Mutex<()>,
@@ -386,8 +394,7 @@ struct Shared {
     events_max_bytes: u64,
     events: broadcast::Sender<AgentEvent>,
     removals: watch::Sender<()>,
-    /// Command channels of live agents.
-    live: Mutex<HashMap<AgentId, mpsc::Sender<Command>>>,
+    live: Mutex<HashMap<AgentId, LiveAgent>>,
     // Read and advanced only under `live`. Every first record write goes
     // through create_in_workspace, including schedules and handoffs.
     create_generation: AtomicU64,
@@ -427,16 +434,19 @@ impl Shared {
     }
 
     /// Register and supervise the actor while the caller holds `live`.
-    fn spawn_actor(
-        self: &Arc<Self>,
-        live: &mut HashMap<AgentId, mpsc::Sender<Command>>,
-        launch: Launch,
-    ) {
+    fn spawn_actor(self: &Arc<Self>, live: &mut HashMap<AgentId, LiveAgent>, launch: Launch) {
         let id = launch.agent.id.clone();
         let (sender, commands) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         // Keep the channel's identity without keeping its send side alive.
         let identity = sender.downgrade();
-        live.insert(id.clone(), sender);
+        live.insert(
+            id.clone(),
+            LiveAgent {
+                sender,
+                workspace_id: launch.agent.workspace_id.clone(),
+                state: launch.agent.state,
+            },
+        );
         lock(&self.logs).mark_live(&id);
         let shared = Arc::clone(self);
         let binding = launch.binding.clone();
@@ -473,7 +483,7 @@ impl Shared {
         };
         if !identity
             .upgrade()
-            .is_some_and(|sender| current.same_channel(&sender))
+            .is_some_and(|sender| current.sender.same_channel(&sender))
         {
             // This actor finished normally and a resume already replaced it.
             return;
@@ -667,7 +677,7 @@ impl Shared {
         }
     }
 
-    fn unregister_live(&self, live: &mut HashMap<AgentId, mpsc::Sender<Command>>, id: &AgentId) {
+    fn unregister_live(&self, live: &mut HashMap<AgentId, LiveAgent>, id: &AgentId) {
         live.remove(id);
         self.slot_changed.notify_one();
         lock(&self.logs).mark_not_live(id);
@@ -998,6 +1008,9 @@ impl AgentManager {
             .get_workspace(id)
             .map_err(storage)?
             .ok_or(AgentError::NotFound("workspace"))?;
+        if workspace.id != *id {
+            return Err(storage("workspace ID does not match its record"));
+        }
         if workspace.state != WorkspaceState::Active {
             return Err(AgentError::InvalidState {
                 state: "workspace_archived".to_owned(),
@@ -1162,6 +1175,9 @@ impl AgentManager {
         handoff_source: Option<&AgentId>,
         binding: Option<ledger::Binding>,
     ) -> Result<Agent, AgentError> {
+        if workspace.id != params.workspace_id {
+            return Err(storage("workspace changed before agent launch"));
+        }
         let kind = self.resolve_target(&mut params)?;
         if params.labels.len() > MAX_AGENT_LABELS
             || params.labels.iter().any(|(key, value)| {
@@ -1197,7 +1213,14 @@ impl AgentManager {
                 });
             }
             if let Some(source) = handoff_source {
-                self.handoff_source(source)?;
+                let (current, _) = self.handoff_source(source)?;
+                if current.workspace_id != params.workspace_id
+                    || live
+                        .get(source)
+                        .is_some_and(|entry| entry.workspace_id != params.workspace_id)
+                {
+                    return Err(AgentError::HandoffChanged);
+                }
             }
             let depth = self.child_depth(&params, auto_approve)?;
             let mcp = self.mcp_launch(&id, params.mcp)?;
@@ -1348,6 +1371,9 @@ impl AgentManager {
             let gate = self.workspace_start_gate(&source.workspace_id);
             let _starts = gate.lock.read().await;
             let (_, workspace) = self.handoff_source(&source.id)?;
+            if workspace.id != gate.workspace_id {
+                return Err(AgentError::HandoffChanged);
+            }
             if params
                 .expected_prompt
                 .is_some_and(|expected| expected != prompt)
@@ -1397,11 +1423,12 @@ impl AgentManager {
         let workspace_id = self.load(id)?.workspace_id;
         let gate = self.workspace_start_gate(&workspace_id);
         let _starts = gate.lock.read().await;
-        self.resume_under_gate(id, Start::Resume, None, None)
+        self.resume_under_gate(&gate, id, Start::Resume, None, None)
     }
 
     fn resume_under_gate(
         &self,
+        gate: &WorkspaceStartGate,
         id: &AgentId,
         start: Start,
         target: Option<(dgc_protocol::ids::RunId, dgc_protocol::run::Attempt)>,
@@ -1409,6 +1436,9 @@ impl AgentManager {
     ) -> Result<Agent, AgentError> {
         let mut live = lock(&self.shared.live);
         let mut agent = self.load(id)?;
+        if agent.workspace_id != gate.workspace_id {
+            return Err(storage("workspace changed before agent resume"));
+        }
         let workspace = self.active_workspace(&agent.workspace_id)?;
         if live.contains_key(id) || !matches!(agent.state, AgentState::Stopped | AgentState::Failed)
         {
@@ -1490,7 +1520,9 @@ impl AgentManager {
     ) -> Result<T, AgentError> {
         let sender = {
             let live = lock(&self.shared.live);
-            live.get(id).cloned().ok_or_else(|| self.not_live(id))?
+            live.get(id)
+                .map(|entry| entry.sender.clone())
+                .ok_or_else(|| self.not_live(id))?
         };
         let (reply, answer) = oneshot::channel();
         if sender.send(make(reply)).await.is_err() {
@@ -1571,7 +1603,27 @@ impl AgentManager {
 
     /// Shut the agent's session down (if live) and mark it archived.
     pub async fn archive(&self, id: &AgentId) -> Result<Agent, AgentError> {
-        let sender = lock(&self.shared.live).get(id).cloned();
+        self.archive_matching(id, None).await
+    }
+
+    /// A workspace scan may have waited on other actors. Recheck ownership
+    /// under the lifecycle lock both when selecting a sender and when falling
+    /// back to a stored record after the actor has exited.
+    pub(crate) async fn archive_matching(
+        &self,
+        id: &AgentId,
+        workspace: Option<&WorkspaceId>,
+    ) -> Result<Agent, AgentError> {
+        let sender = {
+            let live = lock(&self.shared.live);
+            let current = live.get(id);
+            if let (Some(expected), Some(entry)) = (workspace, current)
+                && (entry.workspace_id != *expected || self.load(id)?.workspace_id != *expected)
+            {
+                return Err(storage("live agent workspace changed before archive"));
+            }
+            current.map(|entry| entry.sender.clone())
+        };
         if let Some(sender) = sender {
             let (reply, answer) = oneshot::channel();
             if sender.send(Command::Archive { reply }).await.is_ok()
@@ -1584,6 +1636,9 @@ impl AgentManager {
         }
         let live = lock(&self.shared.live);
         let mut agent = self.load(id)?;
+        if workspace.is_some_and(|expected| agent.workspace_id != *expected) {
+            return Err(storage("agent workspace changed before archive"));
+        }
         if live.contains_key(id) || agent.state == AgentState::Archived {
             return Err(AgentError::state(agent.state));
         }
@@ -1614,6 +1669,45 @@ impl AgentManager {
 
     pub fn list(&self) -> Result<Vec<Agent>, AgentError> {
         self.shared.store.list_agents().map_err(storage)
+    }
+
+    pub(crate) fn busy_count(&self) -> usize {
+        lock(&self.shared.live)
+            .values()
+            .filter(|entry| entry.state != AgentState::Idle)
+            .count()
+    }
+
+    pub(crate) fn live_state(&self, id: &AgentId) -> Option<AgentState> {
+        lock(&self.shared.live).get(id).map(|entry| entry.state)
+    }
+
+    pub(crate) fn has_live_agent(&self, workspace: &WorkspaceId) -> bool {
+        lock(&self.shared.live)
+            .values()
+            .any(|entry| entry.workspace_id == *workspace)
+    }
+
+    /// The caller holds the workspace start gate through archival. Require
+    /// agreement in both directions before stopping any of these sessions.
+    pub(crate) fn workspace_archive_targets(
+        &self,
+        workspace: &WorkspaceId,
+    ) -> Result<BTreeSet<AgentId>, AgentError> {
+        let targets: BTreeSet<_> = self
+            .list_after(None)?
+            .filter(|a| a.workspace_id == *workspace && a.state != AgentState::Archived)
+            .map(|a| a.id)
+            .collect();
+        if lock(&self.shared.live)
+            .iter()
+            .any(|(id, entry)| (entry.workspace_id == *workspace) != targets.contains(id))
+        {
+            return Err(AgentError::Storage(
+                "live agent record missing or inconsistent; check storage before archiving".into(),
+            ));
+        }
+        Ok(targets)
     }
 
     pub(crate) fn list_after(
@@ -2128,7 +2222,7 @@ impl AgentManager {
         self.begin_shutdown();
         let senders: Vec<(AgentId, mpsc::Sender<Command>)> = lock(&self.shared.live)
             .iter()
-            .map(|(id, sender)| (id.clone(), sender.clone()))
+            .map(|(id, entry)| (id.clone(), entry.sender.clone()))
             .collect();
         let deadline = Instant::now() + grace + SHUTDOWN_MARGIN;
         let mut answers = Vec::with_capacity(senders.len());
@@ -2825,14 +2919,21 @@ mod tests {
         // and resume has registered its replacement.
         let (old, _old_commands) = mpsc::channel(1);
         let (replacement, _new_commands) = mpsc::channel(1);
-        lock(&manager.shared.live).insert(id.clone(), replacement.clone());
+        lock(&manager.shared.live).insert(
+            id.clone(),
+            LiveAgent {
+                sender: replacement.clone(),
+                workspace_id: WorkspaceId::generate(),
+                state: AgentState::Starting,
+            },
+        );
         manager
             .shared
             .actor_stopped(&id, &old.downgrade(), "returned");
         assert!(
             lock(&manager.shared.live)
                 .get(&id)
-                .is_some_and(|sender| sender.same_channel(&replacement)),
+                .is_some_and(|entry| entry.sender.same_channel(&replacement)),
             "old supervisor removed the replacement"
         );
     }

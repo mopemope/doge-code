@@ -298,11 +298,7 @@ pub(super) async fn run_actor(
                         return;
                     }
                 }
-                if actor
-                    .shared
-                    .store_state(&mut actor.agent, AgentState::Running)
-                    .is_err()
-                {
+                if actor.store_live_state(AgentState::Running).is_err() {
                     actor.fail("cannot persist running agent".into()).await;
                     return;
                 }
@@ -452,11 +448,20 @@ impl Actor {
         result
     }
 
+    // Publish the actor's state independently of storage success. Final
+    // transitions remove the entry under the same lock in Shared::finish.
+    fn store_live_state(&mut self, state: AgentState) -> Result<(), AgentError> {
+        if let Some(entry) = lock(&self.shared.live).get_mut(&self.agent.id) {
+            entry.state = state;
+        }
+        self.shared.store_state(&mut self.agent, state)
+    }
+
     fn set_state(&mut self, state: AgentState) {
         if self.agent.state == state {
             return;
         }
-        if let Err(err) = self.shared.store_state(&mut self.agent, state) {
+        if let Err(err) = self.store_live_state(state) {
             warn!(agent_id = %self.agent.id, ?state, error = %err, "could not store agent state");
         }
         debug!(agent_id = %self.agent.id, ?state, "agent state changed");
@@ -487,8 +492,7 @@ impl Actor {
                     self.agent.state,
                     AgentState::Idle | AgentState::WaitingPermission
                 ) {
-                    self.shared
-                        .store_state(&mut self.agent, AgentState::Running)?;
+                    self.store_live_state(AgentState::Running)?;
                 }
                 Ok(())
             });
