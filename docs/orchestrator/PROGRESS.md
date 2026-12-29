@@ -23,6 +23,9 @@
 
 ## 現在の作業
 
+- 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 4/5 MCP のターン識別と複数待機。
+  - 履歴の連続性から最新の結果と成功回答に別々の ID を返す。wait_agents は最大8子孫を250ms間隔で確認し、any/all とも承認待ちを優先。bash scripts/verify.sh test answer_outcome 7件、cargo test --locked -p dgc-cli --test mcp 33件成功（補助プロセス用3件除外）、Clippy 成功。
+
 - 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 3/5 要対応一覧と監視。
   - CLI と TUI が同じ集計処理を使用。通知は明示起動の5秒ごとの監視で、既存の権限ベルは維持。monitor_ 9件、permission_bell 2件、Clippy、tui-deps 通過。Linux で偽 Claude の失敗と差分2ページ目を [端末記録](supervision-screen.txt) で確認。
 

@@ -600,6 +600,7 @@ or `mcpServers.dgc` in Claude can merge with or override the attachment.
 | `send_agent` | `agent_id`, `text`, `behavior?` | Sends text. Behavior is `queue` (default), `steer`, or `interrupt`. |
 | `get_agent` | `agent_id` | Returns `state`, `title`, `provider`, `last_answer`, and `pending_permission`. |
 | `wait_agent` | `agent_id`, `timeout_secs?` | Returns the same fields as `get_agent` plus `timed_out`. |
+| `wait_agents` | `agent_ids`, `mode?`, `timeout_secs?` | Returns `agents` in request order, each with `agent_id` and the get fields, plus a shared `timed_out`. |
 | `list_agents` | `{}` | Lists descendants, including archived agents, with ID, state, title, and provider. |
 | `interrupt_agent` | `agent_id` | Interrupts the descendant's current turn. |
 | `archive_agent` | `agent_id` | Archives the descendant. |
@@ -616,7 +617,16 @@ four event pages, limited to 16 KiB at a UTF-8 character boundary. The
 history must be continuous from turn start through explicit success, with
 no error or rate limit. A failed, interrupted, unfinished or unknown turn
 can leave an earlier answer in this field. If no answer qualifies, the
-field is empty. Use `dgc wait` to check the latest outcome.
+field is empty. Compare the non-null `last_answer_turn_id` and
+`latest_turn_id` and require `latest_outcome` to be `succeeded` before
+using it for the latest turn. An incomplete turn can have a null outcome.
+An unidentifiable turn has a null ID. An explicit unknown outcome stays `unknown`.
+
+`wait_agents` checks 1–8 distinct descendants every 250 ms, with the same
+timeout defaults. Mode `all` (default) waits for everyone to settle, `any`
+for the first settled descendant. Either returns immediately on observing a
+permission request. Any out-of-scope ID fails the entire call. Only the user
+can respond to a permission request.
 
 A tool failure returns `isError: true` and a JSON object in `content[0].text`
 with a `kind` field and, for two kinds, an integer `code` field. For example,

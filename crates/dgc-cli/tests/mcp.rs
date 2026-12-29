@@ -348,12 +348,13 @@ fn initialize_negotiates_version_and_lists_tools() {
         mcp.write(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         let response = mcp.request("tools/list", json!({}));
         let tools = response["result"]["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         for (name, required) in [
             ("create_agent", json!(["prompt"])),
             ("send_agent", json!(["agent_id", "text"])),
             ("get_agent", json!(["agent_id"])),
             ("wait_agent", json!(["agent_id"])),
+            ("wait_agents", json!(["agent_ids"])),
             ("list_agents", json!([])),
             ("interrupt_agent", json!(["agent_id"])),
             ("archive_agent", json!(["agent_id"])),
@@ -614,6 +615,10 @@ fn answer_outcome_mcp_skips_an_interrupted_turn() {
         let result = tool_json(&mcp.call(tool, json!({"agent_id":child})));
         assert_eq!(result["state"], "idle");
         assert_eq!(result["last_answer"], first["last_answer"]);
+        assert_eq!(result["latest_outcome"], "interrupted");
+        assert!(result["latest_turn_id"].is_string());
+        assert_eq!(result["last_answer_turn_id"], first["latest_turn_id"]);
+        assert_ne!(result["latest_turn_id"], result["last_answer_turn_id"]);
     }
 }
 
@@ -661,9 +666,12 @@ fn wait_agent_returns_last_answer_bounded() {
     let child = daemon.agent(Some(&parent), false);
     let mut mcp = daemon.mcp(&parent);
     let first = tool_json(&mcp.call("wait_agent", json!({"agent_id":child})));
+    assert!(first["latest_turn_id"].is_string());
     assert_eq!(
         first,
         json!({
+            "latest_turn_id":first["latest_turn_id"],"latest_outcome":"succeeded",
+            "last_answer_turn_id":first["latest_turn_id"],
             "state":"idle","title":"test agent","provider":"claude","last_answer":"あ".repeat(5461),
             "pending_permission":false,"timed_out":false
         })
@@ -676,6 +684,9 @@ fn wait_agent_returns_last_answer_bounded() {
     let second = tool_json(&mcp.call("get_agent", json!({"agent_id":child})));
     assert_eq!(second["state"], "running");
     assert_eq!(second["last_answer"], first["last_answer"]);
+    assert_eq!(second["last_answer_turn_id"], first["latest_turn_id"]);
+    assert_ne!(second["latest_turn_id"], first["latest_turn_id"]);
+    assert_eq!(second["latest_outcome"], Value::Null);
 }
 
 #[test]
@@ -1993,4 +2004,63 @@ fn assert_inherited_child_survives() {
             .is_some_and(|info| info.start == before.start && !info.zombie),
         "inherited child {pid} was terminated: {after:?}"
     );
+}
+
+#[test]
+fn wait_agents_enforces_scope_and_reports_turns_in_order() {
+    let daemon = Daemon::idle();
+    let parent = daemon.agent(None, true);
+    let one = daemon.agent(Some(&parent), false);
+    let two = daemon.agent(Some(&parent), false);
+    let unrelated = daemon.agent(None, false);
+    let mut mcp = daemon.mcp(&parent);
+    let r = tool_json(&mcp.call("wait_agents", json!({"agent_ids":[two,one]})));
+    assert_eq!(r["timed_out"], false);
+    assert_eq!(r["agents"][0]["agent_id"], two);
+    assert_eq!(r["agents"][1]["agent_id"], one);
+    for child in r["agents"].as_array().unwrap() {
+        assert_eq!(child["latest_outcome"], "succeeded");
+        assert!(child["latest_turn_id"].is_string());
+        assert_eq!(child["latest_turn_id"], child["last_answer_turn_id"]);
+    }
+    for args in [
+        json!({"agent_ids":[one,unrelated],"mode":"any"}),
+        json!({"agent_ids":[one,one]}),
+        json!({"agent_ids":[]}),
+        json!({"agent_ids":[one],"mode":"bad"}),
+    ] {
+        assert_tool_error(&mcp.call("wait_agents", args));
+    }
+}
+
+#[test]
+fn wait_agents_any_and_all_share_a_deadline() {
+    let daemon = Daemon::running();
+    let parent = daemon.agent(None, true);
+    let one = daemon.agent(Some(&parent), false);
+    let two = daemon.agent(Some(&parent), false);
+    daemon.wait_for_event(&two, json!({"type":"state_changed","state":"running"}));
+    let mut mcp = daemon.mcp(&parent);
+    tool_json(&mcp.call("archive_agent", json!({"agent_id":one})));
+    for (mode, timed_out) in [("all", true), ("any", false)] {
+        let r = tool_json(&mcp.call(
+            "wait_agents",
+            json!({"agent_ids":[one,two],"mode":mode,"timeout_secs":0}),
+        ));
+        assert_eq!(r["timed_out"], timed_out);
+        assert_eq!(r["agents"][1]["state"], "running");
+        assert_eq!(r["agents"][1]["latest_outcome"], Value::Null);
+    }
+}
+
+#[test]
+fn wait_agents_returns_pending_permission_without_answering() {
+    let daemon = Daemon::new(|_| scenario("claude_permission"));
+    let parent = daemon.agent(None, true);
+    let child = daemon.agent(Some(&parent), false);
+    let mut mcp = daemon.mcp(&parent);
+    let r = tool_json(&mcp.call("wait_agents", json!({"agent_ids":[child],"timeout_secs":3})));
+    assert_eq!(r["agents"][0]["pending_permission"], true);
+    assert_eq!(r["timed_out"], false);
+    assert_eq!(daemon.get(&child)["state"], "waiting_permission");
 }

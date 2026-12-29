@@ -57,11 +57,11 @@
 ### Task 4: MCP のターン識別と複数待機
 
 対象は dgc-daemon/src/answer.rs、dgc-cli/src/mcp/tools.rs と dgc-cli/tests/mcp.rs。
-- [ ] answer_outcome_mcp に中断前後のターン ID を追加。wait_agents で any/all、期限、重複、範囲外、承認待ちを検査。
-- [ ] get_agent / wait_agent に latest_turn_id、latest_outcome、last_answer_turn_id を追加。既存の4ページ、16 KiB、成功と連番の条件を共有し、欠損は不明にする。
-- [ ] wait_agents(agent_ids, mode, timeout_secs) を追加。全対象を先に認可。共通の期限と件数上限を設け、キャンセル時は待機を終了。権限待ちを親へ通知し、親に回答させない。
-- [ ] bash scripts/verify.sh test answer_outcome と cargo test --locked -p dgc-cli --test mcp。
-- [ ] feat(mcp) でコミット。
+- [x] answer_outcome_mcp に中断前後のターン ID を追加。wait_agents で any/all、期限、重複、範囲外、承認待ちを検査。
+- [x] get_agent / wait_agent に latest_turn_id、latest_outcome、last_answer_turn_id を追加。既存の4ページ、16 KiB、成功と連番の条件を共有し、欠損は不明にする。
+- [x] wait_agents(agent_ids, mode, timeout_secs) を追加。全対象を先に認可。共通の期限と件数上限を設け、キャンセル時は待機を終了。権限待ちを親へ通知し、親に回答させない。
+- [x] bash scripts/verify.sh test answer_outcome と cargo test --locked -p dgc-cli --test mcp。
+- [x] feat(mcp) でコミット。
 
 ### Task 5: 独立レビューと複数検証
 
