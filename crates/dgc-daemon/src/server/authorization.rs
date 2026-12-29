@@ -20,10 +20,17 @@ impl From<RpcMethod> for Access {
 
         match method {
             Hello | DaemonStatus | ProjectList | WorkspaceList | ProfileList | AgentList
-            | AgentGet | AgentEvents | ScheduleList | ScheduleGet | ScriptLogs | PermissionList
-            | PermissionGet | Subscribe | Unsubscribe => Self::Read,
+            | AgentGet | AgentEvents | ScheduleList | ScheduleGet | ScheduleNext | ScriptLogs
+            | PermissionList | PermissionGet | Subscribe | Unsubscribe => Self::Read,
             AgentCreate | AgentSend | AgentInterrupt | AgentArchive => Self::Descendant,
-            ReviewDiff
+            ReviewStatus
+            | ReviewNote
+            | TurnList
+            | RunCompare
+            | ScheduleUpdate
+            | AgentChild
+            | RunIntegrate
+            | ReviewDiff
             | ReviewRequest
             | ReviewShow
             | ReviewVerify

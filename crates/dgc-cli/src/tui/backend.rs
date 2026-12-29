@@ -217,7 +217,7 @@ impl Backend {
             effects,
             queued_effects: VecDeque::new(),
             events,
-            may_spawn: true,
+            may_spawn: !crate::endpoint::remote(),
             autostart,
             timeouts,
         };

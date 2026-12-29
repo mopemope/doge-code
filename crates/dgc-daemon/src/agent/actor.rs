@@ -14,6 +14,7 @@ use dgc_protocol::model::{
     Agent, AgentState, Decision, PendingPermission, PermissionKind, ProviderKind, Resolution,
     SendBehavior, SendOutcome,
 };
+use dgc_protocol::review::{TurnChange, TurnSnapshot};
 use dgc_protocol::{MAX_ANSWER_BYTES, MAX_DENY_MESSAGE_BYTES, chunk_text, truncate_summary};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -232,6 +233,8 @@ pub(super) async fn run_actor(
         }
     };
     let mut actor = Actor {
+        before: None,
+        history: None,
         // Independent reviewers own no run slot, but their first answer must
         // remain attributable to exactly the review that the user requested.
         independent_review: matches!(
@@ -254,6 +257,12 @@ pub(super) async fn run_actor(
         wedged: None,
         archive_when_done,
     };
+    // Finish optional observation *before* the dispatch and snapshot guards.
+    // None inside Some means the observation failed. Never retry it between
+    // a successful guard and the provider write.
+    if matches!(&start, Start::Create { .. } | Start::Review { .. }) {
+        actor.before = Some(actor.snapshot().await);
+    }
     if let Some(binding) = &actor.binding {
         match binding.can_dispatch(&actor.shared) {
             Ok(true) => {}
@@ -393,6 +402,8 @@ fn end_turn(
 const OUTCOME_WRITE_FAILED: &str = "could not record turn outcome; review required before resuming";
 
 struct Actor {
+    before: Option<Option<TurnSnapshot>>,
+    history: Option<TurnChange>,
     independent_review: bool,
     active: Option<TurnId>,
     binding: Option<Binding>,
@@ -413,15 +424,40 @@ struct Actor {
 }
 
 impl Actor {
+    async fn snapshot(&mut self) -> Option<TurnSnapshot> {
+        let ws = self
+            .shared
+            .store
+            .get_workspace(&self.agent.workspace_id)
+            .ok()??;
+        super::review::turn_snapshot(&ws).await
+    }
+
+    fn save_change(&self, change: TurnChange) {
+        if self
+            .shared
+            .store
+            .put_change(&self.agent.id, change)
+            .is_err()
+        {
+            warn!(agent_id = %self.agent.id, "could not save turn history");
+        }
+    }
+
     fn end(&mut self, outcome: TurnOutcome, usage: Option<Value>) -> Option<TurnOutcome> {
-        end_turn(
+        let result = end_turn(
             &self.shared,
             &self.agent,
             self.binding.as_ref(),
             &mut self.active,
             outcome,
             usage,
-        )
+        );
+        if let Some(mut change) = self.history.take() {
+            change.outcome = result;
+            self.save_change(change);
+        }
+        result
     }
 
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
@@ -537,12 +573,33 @@ impl Actor {
     }
 
     async fn send_active(&mut self, text: &str) -> Result<(), ProviderError> {
-        bounded(
+        if let Some(turn_id) = self.active.clone() {
+            let before = match self.before.take() {
+                Some(snapshot) => snapshot,
+                None => self.snapshot().await,
+            };
+            let change = TurnChange {
+                turn_id,
+                started_at: now_rfc3339(),
+                before,
+                after: None,
+                outcome: None,
+            };
+            self.history = Some(change);
+        }
+        let sent = bounded(
             self.timeouts.call,
             "send_user",
             self.session.send_turn(self.active.clone(), text),
         )
-        .await
+        .await;
+        // Keep optional persistence outside the snapshot guard / send window.
+        if sent.is_ok()
+            && let Some(change) = &self.history
+        {
+            self.save_change(change.clone());
+        }
+        sent
     }
 
     async fn send_recorded(&mut self, text: &str) -> Result<(), AgentError> {
@@ -788,6 +845,15 @@ impl Actor {
             }
             AgentState::Running | AgentState::WaitingPermission => match behavior {
                 SendBehavior::Queue => {
+                    if self
+                        .shared
+                        .max_queued_messages
+                        .is_some_and(|limit| self.queue.len() >= limit)
+                    {
+                        return Err(AgentError::InvalidState {
+                            state: "queue_limit_reached".into(),
+                        });
+                    }
                     self.queue.push_back(QueueItem::new(text, behavior));
                     if let Err(err) = save_queue(&self.queue_path, &self.queue) {
                         self.queue.pop_back();
@@ -1096,6 +1162,13 @@ impl Actor {
         if self.active.is_none() {
             return Flow::Continue;
         }
+        // Withdrawal must not wait for checkout I/O. Shutdown and interrupt
+        // paths deliberately leave the final observation absent.
+        self.shared.cancel_pending(&self.agent.id);
+        let after = self.snapshot().await;
+        if let Some(change) = &mut self.history {
+            change.after = after;
+        }
         let Some(outcome) = self.end(outcome, usage) else {
             return self.fail(OUTCOME_WRITE_FAILED.into()).await;
         };
@@ -1108,8 +1181,6 @@ impl Actor {
         ) {
             return Flow::Continue;
         }
-        // The turn is over; whatever it was waiting for no longer applies.
-        self.shared.cancel_pending(&self.agent.id);
         match self.send_next_queued().await {
             Ok(true) => {
                 self.set_state(AgentState::Running);

@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod daemon;
 pub mod handoff;
+pub mod health;
 pub mod monitor;
 pub mod permit;
 pub mod profile;
@@ -12,6 +13,7 @@ pub mod runs;
 pub mod schedule;
 pub mod script;
 pub mod stdout;
+pub mod workflow;
 pub mod workspace;
 
 use std::error::Error;
@@ -46,9 +48,16 @@ fn parse_duration(value: &str) -> Result<Duration, &'static str> {
         .ok_or("duration is too large")
 }
 
+use crate::endpoint::{FORWARDED, remote};
+
 /// Where the daemon lives: `DGC_STATE_ROOT` (tests and development) puts
 /// everything under that directory, otherwise the XDG locations apply.
 pub fn resolve_paths() -> Result<DaemonPaths, PathsError> {
+    if let Some(socket) = FORWARDED.get() {
+        let mut paths = DaemonPaths::under(socket);
+        paths.socket = socket.clone();
+        return Ok(paths);
+    }
     match std::env::var_os("DGC_STATE_ROOT") {
         Some(root) if !root.is_empty() => DaemonPaths::from_state_root(std::path::Path::new(&root)),
         _ => DaemonPaths::from_env(),
@@ -57,6 +66,9 @@ pub fn resolve_paths() -> Result<DaemonPaths, PathsError> {
 
 /// Connect to the daemon at `paths`, starting it if it is not running.
 pub async fn connect_or_spawn(paths: &DaemonPaths) -> CliResult<Client> {
+    if remote() {
+        return Ok(Client::connect(paths).await?);
+    }
     let exe = std::env::current_exe()?;
     Ok(Client::connect_or_spawn(paths, &exe).await?)
 }

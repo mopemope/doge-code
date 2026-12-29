@@ -4,7 +4,8 @@ use crate::output::{escape_json_line, escape_line};
 use dgc_protocol::{
     ids::AgentId,
     methods::{
-        AgentIdParams, REVIEW_DIFF, REVIEW_REQUEST, REVIEW_SEND, REVIEW_SHOW, REVIEW_VERIFY,
+        AgentIdParams, REVIEW_DIFF, REVIEW_NOTE, REVIEW_REQUEST, REVIEW_SEND, REVIEW_SHOW,
+        REVIEW_STATUS, REVIEW_VERIFY, RUN_COMPARE, TURN_LIST,
     },
     review::*,
 };
@@ -34,6 +35,24 @@ pub struct DiffArgs {
 
 #[derive(clap::Subcommand)]
 pub enum Action {
+    /// Compare this attempt with independent reviews, checks and local findings.
+    #[command(visible_alias = "ls")]
+    Status { agent_id: AgentId },
+    /// Record a local finding without contacting a provider.
+    Note {
+        agent_id: AgentId,
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        text: String,
+    },
+    /// Mark one local finding resolved, or reopen it.
+    Resolve {
+        agent_id: AgentId,
+        number: usize,
+        #[arg(long)]
+        reopen: bool,
+    },
     /// List the last verification for each script on this run attempt.
     Checks { agent_id: AgentId },
     /// Start a new one-turn review session in the checked workspace.
@@ -66,6 +85,43 @@ pub enum Action {
 pub async fn action(command: Action, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let (method, params, label) = match command {
+        Action::Status { agent_id } => {
+            let report: ReviewStatus = client
+                .call(REVIEW_STATUS, &AgentIdParams { id: agent_id })
+                .await?;
+            if json {
+                write_line!("{}", escape_json_line(&serde_json::to_string(&report)?))?;
+            } else {
+                print_report(&report)?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Action::Note {
+            agent_id,
+            snapshot,
+            text,
+        } => (
+            REVIEW_NOTE,
+            serde_json::to_value(ReviewNote::Add {
+                agent_id,
+                snapshot,
+                text,
+            })?,
+            "finding added",
+        ),
+        Action::Resolve {
+            agent_id,
+            number,
+            reopen,
+        } => (
+            REVIEW_NOTE,
+            serde_json::to_value(ReviewNote::Resolve {
+                agent_id,
+                number,
+                resolved: !reopen,
+            })?,
+            "finding updated",
+        ),
         Action::Checks { agent_id } => {
             let report: Review = client
                 .call(REVIEW_DIFF, &serde_json::json!({"target":agent_id}))
@@ -141,6 +197,13 @@ pub async fn action(command: Action, json: bool) -> CliResult<ExitCode> {
     let value: serde_json::Value = client.call(method, &params).await?;
     if json {
         write_line!("{}", escape_json_line(&value.to_string()))?;
+    } else if method == REVIEW_NOTE {
+        let finding: Finding = serde_json::from_value(value)?;
+        write_line!(
+            "{label}  #{}  {}",
+            finding.number,
+            if finding.resolved { "resolved" } else { "open" }
+        )?;
     } else if method == REVIEW_REQUEST {
         write_line!(
             "Review started  {}",
@@ -222,6 +285,167 @@ pub async fn diff(args: DiffArgs, json: bool) -> CliResult<ExitCode> {
         }
         if let Some(snapshot) = &d.snapshot {
             write_line!("\nSnapshot {snapshot}")?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(clap::Args)]
+pub struct Turns {
+    agent_id: AgentId,
+}
+
+fn outcome(value: Option<dgc_protocol::event::TurnOutcome>) -> &'static str {
+    use dgc_protocol::event::TurnOutcome::*;
+    match value {
+        Some(Succeeded) => "succeeded",
+        Some(Interrupted) => "interrupted",
+        Some(Failed) => "failed",
+        Some(Unknown) => "unknown",
+        None => "no outcome",
+    }
+}
+
+pub async fn turns(args: Turns, json: bool) -> CliResult<ExitCode> {
+    let rows: Vec<TurnChange> = connect()
+        .await?
+        .call(TURN_LIST, &AgentIdParams { id: args.agent_id })
+        .await?;
+    if json {
+        write_line!("{}", escape_json_line(&serde_json::to_string(&rows)?))?;
+    } else if rows.is_empty() {
+        write_line!("No turn history recorded")?;
+    } else {
+        for row in rows {
+            write_line!(
+                "{}  {}  {}",
+                row.turn_id,
+                escape_line(&row.started_at),
+                outcome(row.outcome)
+            )?;
+            for (name, state) in [("before", row.before), ("after", row.after)] {
+                if let Some(s) = state {
+                    write_line!(
+                        "  {name}  {}..{}  {}{}",
+                        escape_line(&s.base),
+                        escape_line(&s.head),
+                        escape_line(s.snapshot.as_deref().unwrap_or("unconfirmed")),
+                        if s.incomplete { "  incomplete" } else { "" }
+                    )?;
+                    for file in s.files {
+                        write_line!("    {}", escape_line(&file))?;
+                    }
+                } else {
+                    write_line!("  {name}  unavailable")?;
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_report(report: &ReviewStatus) -> CliResult<()> {
+    write_line!(
+        "  Turn {}  {}  snapshot {}",
+        report.turn_id,
+        outcome(report.outcome),
+        escape_line(report.snapshot.as_deref().unwrap_or("unconfirmed"))
+    )?;
+    write_line!(
+        "  Model report (unverified)  {}",
+        escape_line(report.model_report.as_deref().unwrap_or("unavailable"))
+    )?;
+    for review in &report.reviews {
+        write_line!(
+            "  Independent review {}  {:?}  {}  {}",
+            review.agent_id,
+            review.provider,
+            outcome(review.outcome),
+            if review.matches_snapshot {
+                "matches checkout"
+            } else {
+                "outdated or unavailable"
+            }
+        )?;
+        write_line!(
+            "    {}",
+            escape_line(review.answer.as_deref().unwrap_or("no answer available"))
+        )?;
+    }
+    if report.reviews_incomplete {
+        write_line!("  Independent review list incomplete")?;
+    } else if report.reviews.is_empty() {
+        write_line!("  No independent review recorded")?;
+    }
+    write_line!("  Open findings  {}", report.open_findings)?;
+    for finding in report.findings.iter().flatten() {
+        let current = report.turn_id == finding.turn_id
+            && report.snapshot.as_ref() == Some(&finding.snapshot);
+        write_line!(
+            "    #{}  {}  {}  {}",
+            finding.number,
+            if finding.resolved { "resolved" } else { "open" },
+            if current {
+                "matches checkout"
+            } else {
+                "outdated or unavailable"
+            },
+            escape_line(&finding.text)
+        )?;
+    }
+    if report.checks.is_empty() {
+        write_line!("  No verification recorded")?;
+    }
+    for check in &report.checks {
+        write_line!(
+            "  Check {}  {}",
+            escape_line(&check.script),
+            check.verdict.label()
+        )?;
+    }
+    Ok(())
+}
+
+pub async fn compare(id: dgc_protocol::ids::RunId, json: bool) -> CliResult<ExitCode> {
+    let result: RunComparison = connect()
+        .await?
+        .call(RUN_COMPARE, &serde_json::json!({"id":id}))
+        .await?;
+    if json {
+        write_line!("{}", escape_json_line(&serde_json::to_string(&result)?))?;
+    } else {
+        for task in result.tasks {
+            write_line!(
+                "{}  {}  {}",
+                task.task_id,
+                task.agent_id,
+                task.status.label()
+            )?;
+            if let Some(report) = task.report {
+                print_report(&report)?;
+            } else {
+                write_line!("  Review unavailable")?;
+            }
+            if !task.files_available {
+                write_line!("  File list incomplete")?;
+            }
+        }
+        write_line!(
+            "Overlapping files  {}{}",
+            result.overlaps.len(),
+            if result.incomplete {
+                "  (incomplete comparison)"
+            } else {
+                ""
+            }
+        )?;
+        for (path, tasks) in result.overlaps {
+            let ids = tasks
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            write_line!("  {}  {}", escape_line(&path), ids)?;
         }
     }
     Ok(ExitCode::SUCCESS)

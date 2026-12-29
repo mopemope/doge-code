@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dgc_protocol::ids::{AgentId, ProjectId, ScheduleId, WorkspaceId};
 use dgc_protocol::model::{Agent, Project, Schedule, Workspace};
-use dgc_protocol::review::Evidence;
+use dgc_protocol::review::{Evidence, Finding, TurnChange};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -485,6 +485,31 @@ impl Store {
             .chain(history.previous)
             .take(32)
             .collect())
+    }
+
+    pub(crate) fn turn_changes(&self, id: &AgentId) -> Result<Vec<TurnChange>, StoreError> {
+        Ok(self
+            .get(&self.process_dir(id)?, "turns")?
+            .unwrap_or_default())
+    }
+
+    // The agent actor is the sole writer. Keep starts visible across crashes.
+    pub(crate) fn put_change(&self, id: &AgentId, entry: TurnChange) -> Result<(), StoreError> {
+        let mut history = self.turn_changes(id)?;
+        history.retain(|row| row.turn_id != entry.turn_id);
+        history.truncate(23);
+        history.insert(0, entry);
+        self.put(&self.process_dir(id)?, "turns", &history)
+    }
+
+    pub(crate) fn findings(&self, id: &AgentId) -> Result<Vec<Finding>, StoreError> {
+        Ok(self
+            .get(&self.process_dir(id)?, "findings")?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn put_findings(&self, id: &AgentId, entries: &[Finding]) -> Result<(), StoreError> {
+        self.put(&self.process_dir(id)?, "findings", &entries)
     }
 
     pub(crate) fn put_review_link(

@@ -289,6 +289,8 @@ impl DaemonDispatcher {
         let _launch = if matches!(
             registered,
             RpcMethod::AgentCreate
+                | RpcMethod::AgentChild
+                | RpcMethod::RunIntegrate
                 | RpcMethod::AgentQueue
                 | RpcMethod::AgentResume
                 | RpcMethod::AgentSend
@@ -345,6 +347,11 @@ impl DaemonDispatcher {
             RpcMethod::AgentEvents => handlers::agent_events(agents, params),
             RpcMethod::AgentQueue
             | RpcMethod::AgentResume
+            | RpcMethod::ReviewStatus
+            | RpcMethod::ReviewNote
+            | RpcMethod::TurnList
+            | RpcMethod::RunCompare
+            | RpcMethod::RunIntegrate
             | RpcMethod::ReviewDiff
             | RpcMethod::ReviewRequest
             | RpcMethod::ReviewShow
@@ -354,6 +361,19 @@ impl DaemonDispatcher {
             | RpcMethod::RunList
             | RpcMethod::RunRetry
             | RpcMethod::RunStop => self.runs.call(registered, params).await,
+            RpcMethod::ScheduleUpdate => {
+                handlers::encode(&schedules.update(handlers::parse(params)?).await?)
+            }
+            RpcMethod::ScheduleNext => handlers::encode(&schedules.next(handlers::parse(params)?)?),
+            RpcMethod::AgentChild => {
+                let request: dgc_protocol::methods::AgentCreateParams = handlers::parse(params)?;
+                workspaces
+                    .check_review_checkout(&workspaces.get_workspace(&request.workspace_id)?)
+                    .await?;
+                handlers::encode(&handlers::agent_for_response(
+                    agents.create_isolated_child(request).await?,
+                ))
+            }
             RpcMethod::ScheduleCreate => handlers::schedule_create(schedules, params).await,
             RpcMethod::ScheduleList => handlers::schedule_list(schedules, params),
             RpcMethod::ScheduleGet => handlers::schedule_get(schedules, params),

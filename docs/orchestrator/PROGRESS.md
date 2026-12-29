@@ -23,6 +23,16 @@
 
 ## 現在の作業
 
+- 2026-12-29 M7〜M10 の PR 前レビュー。実装に追加コミットを入れて再起動後に同じ依頼 ID で確認すると、変更前のレビューで完了する問題を再現。ワークフローの後続ステップを、取り込んだ依存元の試行 ID とコミット ID に結び付けた。変更後は新しい依頼 ID が必要。依存元の稼働確認からコミット確定までスクリプト開始も排他し、確定したコミットだけを統合する。通常の Run での受領結果の再取得は維持。再レビューで2件の解消を確認。Rust 1.99.0 で milestone_ 9件、rust（fmt、Clippy、1,251件）、guidance 40件、msrv 1.94.0 が成功。
+
+- 2026-12-29 チャット「8. 推奨する開発ロードマップ」の M7〜M10。#223 の差分ページング、送信キュー、要対応一覧、検証履歴、独立レビュー、MCP 待機を利用。M7〜M10 の追加実装と Linux 検証を完了。新規コマンド使用前にクライアントとデーモンを同じビルドに更新し、デーモンを再起動する。
+  - M7 は停止後の再開判断を CLI で確認し、診断だけでは起動・再送しない。
+  - M8 は各ターンの変更とレビュー指摘、実際の検証結果、並列タスクの重複を比較。証拠の欠落を成功とみなさない。
+  - M9 は役割・分離・同時数・依存関係を検査し、統合は使い捨て可能な専用 worktree で行う。
+  - M10 は明示的なワークフロー実行、予定変更と連続失敗の通知、保存容量管理、SSH 経由の運用。新規 RPC は認可テストと fake provider で検証。
+  - Rust 1.99.0、実 CLI を PATH から除外。対象テスト health_ 6件、run_review 14件、schedule 58件、heartbeat_create_ls_rm_round_trip 1件、socket_auth 21件、parallel_runs 8件、queue_control 2件、monitor_changes 2件、milestone_ 9件が成功。最初に誤った heartbeat のフィルターで0件になり、正しい名前で再実行。
+  - cargo fmt --all、bash scripts/verify.sh rust（fmt、Clippy、1,251件成功、補助3件は通常対象外）、guidance（40件）、msrv（1.94.0）、tui-deps が成功。README の TOML を dry-run し、4段階を確認。別の一時状態のソケットに接続し、[52列の tmux 表示](remote-screen.txt)を記録。実プロバイダー、別ホストへの SSH、macOS は未検証。
+
 - 2026-12-29 監督改善の最終レビュー対応。単一ファイル表示で開始行が省略されるケース、レビュー中の別指示混入、完了後の自動停止による通知重複を再現し、修正。保留キューは旧版での自動送信も防止。偽プロバイダーの [端末記録](supervision-screen.txt) に失敗・成功の併記を追加。
   - Linux、Rust 1.99.0、実 CLI を PATH から外し、bash scripts/verify.sh test の run_review（12件）、monitor_changes（2件）、queue（35件）成功。途中で再ビルドと重なった全体実行で夏時間テストの自己起動が ENOENT。単独再実行と最終版の cargo fmt --all、bash scripts/verify.sh rust（fmt、Clippy、1,231件成功、補助3件は通常対象外）、guidance（40件）、tui-deps を確認。実サービスと macOS は未検証。
 
@@ -297,7 +307,22 @@
 | 5 | Codex の MCP elicitation を権限要求として中継 | 完了 | `feat(daemon): relay Codex MCP elicitations as permission requests`、`fix(daemon): require the dgc MCP server and prompt for its tools under Codex` |
 | 最終修正 | 子の既定モード、モデル検証、Codex elicitation と MCP 内部エラーの応答 | 完了 | `fix: pin sub-agent modes and tighten MCP edges` |
 
+## M7〜M10 の実装と受け入れ
+
+| 項目 | 完了した範囲 | 確認した境界 |
+|---|---|---|
+| M7 日常運用と復旧 | [doctor](health.md)、単体と全候補の再開プレビュー | 停止後に直近の結果、未送信、保留、権限待ち、変更ファイル数を確認。診断で自動起動せず、プレビューで再送しない |
+| M8 品質管理 | [turns、review status/note/resolve、runs compare](quality.md) | 同じ試行の報告、独立レビュー、検証結果と重複パス。古い指摘の登録拒否、再起動後の解決と再開、記録と送信の分離 |
+| M9 協調作業 | [プロファイル、子の分離、依存 Run、統合 worktree](../../README.md#roles-dependencies-and-integration)、使用量と上限 | 自動承認の禁止、同一作業場所の拒否、上限到達、未コミット、競合、成功した複数ブランチの取り込み。元の作業場所は維持 |
+| M10 継続運用 | [workflow](../../README.md#workflows)、[予定変更、履歴、次回時刻](schedules.md)、連続問題の通知、[容量と整理候補](health.md)、[SSH](../../README.md#ssh-access) | 依存ループ拒否、再起動後の重複防止、未信頼や変更後の検証拒否、確認待ち、予定の消費時刻と履歴の保持、切断時の自動起動防止 |
+
 ## 決定事項
+
+- 2026-12-29 M7〜M10。ユーザー指定の範囲はチャットの開発ロードマップ。以下は実装上の選択。既存プロトコル11に追加 RPC と省略可能フィールドを追加。新規操作は予定時刻の読み取り以外ユーザー専用。MCP の作成権限は拡大しない。別 worktree の子も親子関係による操作の対象になる。
+  - Run は予約時にプロファイルを解決して固定。依存先の検証では成功した最新試行の終了を確認し、登録済みのクリーンな worktree のコミットだけを利用。git merge-tree と commit-tree は既存の登録済み子プロセス経路を使う。統合先は新規ブランチ限定。自動 push はしない。
+  - workflow は CLI の明示的な1回の進行とし、同じ依頼 ID で再実行。定義の読み込みと照合には workspace 既存の toml、serde、sha2 を CLI からも使用。定義・入力・解決したプロファイルの変更は拒否。スクリプト起動は明示オプションかつ既存の信頼判定を通す。確認ステップはその呼び出し限り。プロバイダー要求には回答しない。
+  - 既存の libc を CLI 通常依存に移し、転送ソケットと親ディレクトリの所有 UID を実効 UID と照合。転送先では自動起動しない。本人確認は SSH のホスト鍵検証とアカウント認証に依存する。ネットワーク待受は追加しない。
+  - ターン履歴は直近24件、各観測に750ms上限。割り込み時は終了時点が欠け得る。保存された使用量だけを集計し、容量管理は整理候補の提示まで。削除には既存の明示的な purge と安全検査を使う。
 
 - 2026-12-29 保留を含むキューは v2。v1 の読み手が追加フィールドを無視して未確認の指示を送信することを防ぐ。通常キューと解放後は v1 を維持。単一ターンの独立レビューは Run の枠を使用しない別会話とし、元の未コミット変更も読める同じ worktree で起動する。Codex は read-only、Claude は plan。作業ツリーの隔離はなく、利用者が許可を判断する。検証の一覧は同じターンで最大32スクリプトの直近実行で、最新1件の判定を従来のフィールドに残す。
 

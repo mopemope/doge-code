@@ -116,6 +116,60 @@ fn unix_now() -> i64 {
 }
 
 #[test]
+fn schedule_update_keeps_state_and_exposes_history_and_preview() {
+    let env = ScheduleEnv::new();
+    let created = parse_json(&env.create(&["--profile", "review", "--json"], "First"));
+    let schedule_id = id(&created);
+    assert_success(&env.run(&["schedule", "pause", schedule_id]));
+    let edited = parse_json(&env.run(&[
+        "schedule",
+        "update",
+        schedule_id,
+        "--cron",
+        "@yearly",
+        "--prompt",
+        "Second",
+        "--name",
+        "Updated",
+        "--max-runs",
+        "2",
+        "--json",
+    ]));
+    assert_eq!(id(&edited), schedule_id);
+    assert_eq!(edited["target"], created["target"]);
+    assert_eq!(edited["state"], "paused");
+    assert_eq!(edited["prompt"], "Second");
+    assert_eq!(edited["name"], "Updated");
+    assert_eq!(edited["cron"], "@yearly");
+    let next =
+        || parse_json(&env.run(&["schedule", "next", schedule_id, "--count", "3", "--json"]));
+    assert_eq!(next()["times"], json!([]));
+    assert_eq!(
+        parse_json(&env.run(&["schedule", "history", schedule_id, "--json"])),
+        json!([])
+    );
+    let manual = parse_json(&env.run(&["schedule", "run", schedule_id, "--json"]));
+    assert_eq!(manual["outcome"]["kind"], "started");
+    assert_eq!(
+        parse_json(&env.run(&["schedule", "history", schedule_id, "--json"])),
+        json!([manual])
+    );
+    assert!(
+        !env.run(&["schedule", "update", schedule_id, "--max-runs", "1"])
+            .status
+            .success()
+    );
+    let resumed = parse_json(&env.run(&["schedule", "resume", schedule_id, "--json"]));
+    assert_eq!(next()["times"], json!([resumed["next_run_at"]]));
+    let output = env.run(&["schedule", "next", schedule_id]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output).trim(),
+        format_local(resumed["next_run_at"].as_i64().expect("run time"))
+    );
+}
+
+#[test]
 fn schedule_create_ls_show_rm_round_trip() {
     let env = ScheduleEnv::new();
     let created = env.create(
@@ -389,6 +443,32 @@ fn heartbeat_create_ls_rm_round_trip() {
             assert!(text.contains("Check in"), "{text:?}");
         }
     }
+
+    let edited = env.run(&[
+        "heartbeat",
+        "update",
+        schedule_id,
+        "--cron",
+        "@yearly",
+        "--expires-in",
+        "1h",
+        "--json",
+    ]);
+    let updated = parse_json(&edited);
+    assert_eq!(edited.stderr, created.stderr);
+    assert_eq!(updated["target"]["agent_id"], agent.id.as_str());
+    assert_eq!(updated["cron"], "@yearly");
+    assert_eq!(updated["prompt"], "Check in");
+    assert_eq!(
+        parse_json(&env.run(&["heartbeat", "history", schedule_id, "--json"])),
+        json!([])
+    );
+    assert_success(&env.run(&["heartbeat", "next", schedule_id]));
+    assert!(
+        !env.run(&["schedule", "update", schedule_id, "--prompt", "wrong kind"])
+            .status
+            .success()
+    );
 
     std::fs::remove_file(
         env.env

@@ -847,6 +847,7 @@ fn tree_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
 
 fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
     match c {
+        'z' => state.zoom = !state.zoom,
         'k' => move_cursor(state, -1),
         'j' => move_cursor(state, 1),
         'i' => focus_input(state),

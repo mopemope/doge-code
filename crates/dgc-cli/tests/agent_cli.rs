@@ -3728,3 +3728,9 @@ fn run_review_request_refuses_followup_input_while_permission_is_pending() {
     a.wait_state(id, "stopped");
     assert!(!stdout(&a.run(&["logs", id])).contains("unrelated task"));
 }
+
+#[path = "agent_cli/quality.rs"]
+mod quality;
+
+#[path = "agent_cli/milestones.rs"]
+mod milestones;

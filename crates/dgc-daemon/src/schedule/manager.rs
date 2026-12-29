@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use dgc_protocol::ids::{ScheduleId, WorkspaceId};
 use dgc_protocol::methods::{
-    AgentCreateParams, ScheduleCreateParams, ScheduleKind, ScheduleListEntry, ScheduleTargetParams,
+    AgentCreateParams, ScheduleCreateParams, ScheduleKind, ScheduleListEntry, ScheduleNextParams,
+    ScheduleNextResult, ScheduleTargetParams, ScheduleUpdateParams,
 };
 use dgc_protocol::model::{
     AgentState, ProviderKind, RunOutcome, Schedule, ScheduleRun, ScheduleState, ScheduleTarget,
@@ -88,7 +89,7 @@ struct Entry {
 }
 
 type Entries = BTreeMap<ScheduleId, Arc<Mutex<Entry>>>;
-type ScheduleView = BTreeMap<ScheduleId, Arc<Schedule>>;
+type ScheduleView = BTreeMap<ScheduleId, (Arc<Schedule>, ScheduleTiming)>;
 
 /// Owns schedule mutations and serializes work per schedule.
 #[derive(Clone)]
@@ -118,7 +119,7 @@ impl ScheduleManager {
         for record in store.list_schedule_records()? {
             let timing = record.timing();
             let schedule = Arc::new(record.schedule);
-            view.insert(schedule.id.clone(), Arc::clone(&schedule));
+            view.insert(schedule.id.clone(), (Arc::clone(&schedule), timing));
             entries.insert(schedule.id.clone(), new_entry(schedule, timing));
         }
         Ok(Self {
@@ -151,14 +152,12 @@ impl ScheduleManager {
         params: ScheduleCreateParams,
         now: Option<i64>,
     ) -> Result<Schedule, ScheduleError> {
-        if params.prompt.trim().is_empty() || params.prompt.len() > MAX_PROMPT_BYTES {
-            return Err(invalid("prompt must be nonempty and at most 64 KiB"));
-        }
-        if params.max_runs == Some(0) {
-            return Err(invalid("max_runs must be positive"));
-        }
-        validate_field_len("name", params.name.as_deref().unwrap_or_default())?;
-        validate_field_len("cron", &params.cron)?;
+        validate_settings(
+            &params.prompt,
+            params.max_runs,
+            params.name.as_deref(),
+            &params.cron,
+        )?;
         let _gate = self.run_gate.read().await;
         let target = self.resolve_target(params.target)?;
         if params.archive_when_done && matches!(target, ScheduleTarget::Agent { .. }) {
@@ -200,7 +199,7 @@ impl ScheduleManager {
             schedule.id.clone(),
             new_entry(Arc::clone(&snapshot), timing),
         );
-        self.publish(&snapshot);
+        self.publish(&snapshot, timing);
         Ok(schedule)
     }
 
@@ -209,7 +208,7 @@ impl ScheduleManager {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
-            .map(|schedule| (**schedule).clone())
+            .map(|(schedule, _)| (**schedule).clone())
             .ok_or(ScheduleError::NotFound)
     }
 
@@ -222,15 +221,8 @@ impl ScheduleManager {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|schedule| {
-                kind.is_none_or(|kind| {
-                    matches!(
-                        (kind, &schedule.target),
-                        (ScheduleKind::NewAgent, ScheduleTarget::NewAgent { .. })
-                            | (ScheduleKind::Agent, ScheduleTarget::Agent { .. })
-                    )
-                })
-            })
+            .map(|(schedule, _)| schedule)
+            .filter(|schedule| kind.is_none_or(|kind| kind == target_kind(&schedule.target)))
             .map(|schedule| {
                 let issues = schedule
                     .recent_runs
@@ -271,6 +263,111 @@ impl ScheduleManager {
             .collect())
     }
 
+    /// Edit in place, preserving both launch policy and the timed dispatch cursor.
+    pub async fn update(&self, params: ScheduleUpdateParams) -> Result<Schedule, ScheduleError> {
+        if params.cron.is_none()
+            && params.name.is_none()
+            && params.prompt.is_none()
+            && params.max_runs.is_none()
+            && params.expires_at.is_none()
+        {
+            return Err(invalid("at least one schedule setting is required"));
+        }
+        let entry = self.entry(&params.id).await?;
+        let mut entry = entry.lock().await;
+        let mut schedule = entry
+            .schedule
+            .as_deref()
+            .cloned()
+            .ok_or(ScheduleError::NotFound)?;
+        if params.kind != target_kind(&schedule.target) {
+            return Err(invalid("schedule kind does not match target"));
+        }
+        let now = self.clock.now_unix();
+        if schedule.state == ScheduleState::Ended || limit_reached(&schedule, now).is_some() {
+            return Err(ScheduleError::InvalidState("ended"));
+        }
+        if let Some(prompt) = params.prompt {
+            schedule.prompt = prompt;
+        }
+        if let Some(name) = params.name {
+            schedule.name = Some(name);
+        }
+        if let Some(max) = params.max_runs {
+            if max <= schedule.runs {
+                return Err(invalid(
+                    "max_runs must exceed the number of successful runs",
+                ));
+            }
+            schedule.max_runs = Some(max);
+        }
+        if let Some(expiry) = params.expires_at {
+            if expiry <= now {
+                return Err(invalid("expires_at must be in the future"));
+            }
+            schedule.expires_at = Some(expiry);
+        }
+        let cron = params.cron.as_deref().unwrap_or(&schedule.cron);
+        validate_settings(
+            &schedule.prompt,
+            schedule.max_runs,
+            schedule.name.as_deref(),
+            cron,
+        )?;
+        if cron != schedule.cron {
+            schedule.next_run_at = Some(self.next_run(cron, entry.timing.search_after(now))?);
+            schedule.cron = cron.to_owned();
+        }
+        self.save_edit(&mut entry, &schedule)?;
+        Ok(schedule)
+    }
+
+    /// Future automatic occurrences only. A pending late firing is not a prediction.
+    pub fn next(&self, params: ScheduleNextParams) -> Result<ScheduleNextResult, ScheduleError> {
+        if !(1..=100).contains(&params.count) {
+            return Err(invalid("count must be between 1 and 100"));
+        }
+        let (schedule, timing) = self
+            .view
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&params.id)
+            .cloned()
+            .ok_or(ScheduleError::NotFound)?;
+        let mut times = Vec::new();
+        let now = self.clock.now_unix();
+        if schedule.state == ScheduleState::Active && limit_reached(&schedule, now).is_none() {
+            let cron =
+                CronExpr::parse(&schedule.cron).map_err(|_| invalid("invalid cron expression"))?;
+            let count = schedule
+                .max_runs
+                .map_or(params.count, |max| params.count.min(max - schedule.runs));
+            let mut after = timing.search_after(now);
+            for _ in 0..count {
+                let Some(next) = cron.next_after(after, self.clock.as_ref()) else {
+                    break;
+                };
+                if schedule.expires_at.is_some_and(|expiry| next >= expiry) {
+                    break;
+                }
+                times.push(next);
+                after = next;
+            }
+        }
+        Ok(ScheduleNextResult { times })
+    }
+
+    // Unlike a run, these changes have no external side effects and can
+    // remain unpublished if the disk write fails.
+    fn save_edit(&self, entry: &mut Entry, schedule: &Schedule) -> Result<(), ScheduleError> {
+        self.store.put_schedule_record(schedule, entry.timing)?;
+        let snapshot = Arc::new(schedule.clone());
+        self.publish(&snapshot, entry.timing);
+        entry.schedule = Some(snapshot);
+        entry.dirty = false;
+        Ok(())
+    }
+
     pub async fn pause(&self, id: &ScheduleId) -> Result<Schedule, ScheduleError> {
         let entry = self.entry(id).await?;
         let mut entry = entry.lock().await;
@@ -283,11 +380,7 @@ impl ScheduleManager {
             return Err(ScheduleError::InvalidState("ended"));
         }
         schedule.state = ScheduleState::Paused;
-        self.store.put_schedule_record(&schedule, entry.timing)?;
-        let snapshot = Arc::new(schedule.clone());
-        self.publish(&snapshot);
-        entry.schedule = Some(snapshot);
-        entry.dirty = false;
+        self.save_edit(&mut entry, &schedule)?;
         Ok(schedule)
     }
 
@@ -324,13 +417,8 @@ impl ScheduleManager {
                 Some(self.next_run(&schedule.cron, entry.timing.search_after(now))?);
             schedule.state = ScheduleState::Active;
         }
-        self.store.put_schedule_record(&schedule, entry.timing)?;
-        let ended = schedule.state == ScheduleState::Ended;
-        let snapshot = Arc::new(schedule.clone());
-        self.publish(&snapshot);
-        entry.schedule = Some(snapshot);
-        entry.dirty = false;
-        if ended {
+        self.save_edit(&mut entry, &schedule)?;
+        if schedule.state == ScheduleState::Ended {
             return Err(ScheduleError::InvalidState("ended"));
         }
         Ok(schedule)
@@ -539,7 +627,7 @@ impl ScheduleManager {
                 entry.timing = previous;
                 return Err(err.into());
             }
-            self.publish(&Arc::new(schedule.clone()));
+            self.publish(&Arc::new(schedule.clone()), entry.timing);
             self.try_run(schedule, target, false).await?
         };
         record(schedule, due, now, outcome);
@@ -746,17 +834,17 @@ impl ScheduleManager {
 
     fn persist(&self, entry: &mut Entry) -> Result<(), ScheduleError> {
         if let Some(schedule) = &entry.schedule {
-            self.publish(schedule);
+            self.publish(schedule, entry.timing);
         }
         entry.dirty = true;
         self.flush(entry)
     }
 
-    fn publish(&self, schedule: &Arc<Schedule>) {
+    fn publish(&self, schedule: &Arc<Schedule>, timing: ScheduleTiming) {
         self.view
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(schedule.id.clone(), Arc::clone(schedule));
+            .insert(schedule.id.clone(), (Arc::clone(schedule), timing));
     }
 
     fn flush(&self, entry: &mut Entry) -> Result<(), ScheduleError> {
@@ -847,6 +935,29 @@ fn busy(state: AgentState) -> bool {
         state,
         AgentState::Starting | AgentState::Running | AgentState::WaitingPermission
     )
+}
+
+fn target_kind(target: &ScheduleTarget) -> ScheduleKind {
+    match target {
+        ScheduleTarget::NewAgent { .. } => ScheduleKind::NewAgent,
+        ScheduleTarget::Agent { .. } => ScheduleKind::Agent,
+    }
+}
+
+fn validate_settings(
+    prompt: &str,
+    max_runs: Option<u32>,
+    name: Option<&str>,
+    cron: &str,
+) -> Result<(), ScheduleError> {
+    if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
+        return Err(invalid("prompt must be nonempty and at most 64 KiB"));
+    }
+    if max_runs == Some(0) {
+        return Err(invalid("max_runs must be positive"));
+    }
+    validate_field_len("name", name.unwrap_or_default())?;
+    validate_field_len("cron", cron)
 }
 
 fn validate_field_len(field: &str, value: &str) -> Result<(), ScheduleError> {
@@ -994,6 +1105,133 @@ mod tests {
             expires_at: None,
         };
         (dir, manager, clock, params)
+    }
+
+    fn update_params(id: &ScheduleId) -> ScheduleUpdateParams {
+        ScheduleUpdateParams {
+            id: id.clone(),
+            kind: ScheduleKind::NewAgent,
+            name: None,
+            prompt: None,
+            cron: None,
+            max_runs: None,
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn schedule_update_preserves_consumed_time_and_history_after_restart() {
+        let (_dir, manager, clock, params) = fixture();
+        let schedule = manager.create(params).await.expect("create");
+        let id = &schedule.id;
+        // Consume the first minute, then edit after a backward clock jump.
+        manager.tick(DUE + 121).await;
+        let mut edit = update_params(id);
+        edit.cron = Some("1-4 * * * *".into());
+        edit.prompt = Some("new prompt".into());
+        edit.expires_at = Some(DUE + 180);
+        let updated = manager.update(edit).await.expect("update");
+        assert_eq!(updated.next_run_at, Some(DUE + 60));
+        assert_eq!(updated.target, schedule.target);
+        assert_eq!(updated.recent_runs.len(), 1);
+        assert_eq!(updated.recent_runs[0].outcome, RunOutcome::Missed);
+        let restarted =
+            ScheduleManager::new(manager.store, manager.agents, manager.workspaces, clock)
+                .expect("restart");
+        restarted.tick(DUE).await;
+        let next = restarted
+            .next(ScheduleNextParams {
+                id: id.clone(),
+                count: 10,
+            })
+            .expect("preview");
+        assert_eq!(next.times, [DUE + 60, DUE + 120]);
+        assert_eq!(restarted.get(id).expect("snapshot"), updated);
+        let row = restarted.list(None).expect("list").pop().expect("entry");
+        assert_eq!(row.last_issue_at, Some(DUE + 121));
+        assert_eq!(row.consecutive_issues, 1);
+    }
+
+    #[tokio::test]
+    async fn schedule_update_validates_atomically_and_cannot_revive_expired_entries() {
+        let (_dir, manager, clock, mut params) = fixture();
+        params.expires_at = Some(DUE);
+        let schedule = manager.create(params).await.expect("create");
+        let id = &schedule.id;
+        let base = update_params(id);
+        for invalid in [
+            base.clone(),
+            ScheduleUpdateParams {
+                cron: Some("0 8 31 feb *".into()),
+                name: Some("changed".into()),
+                ..base.clone()
+            },
+            ScheduleUpdateParams {
+                name: Some("x".repeat(MAX_FIELD_BYTES + 1)),
+                ..base.clone()
+            },
+            ScheduleUpdateParams {
+                prompt: Some(" ".into()),
+                ..base.clone()
+            },
+            ScheduleUpdateParams {
+                max_runs: Some(0),
+                ..base.clone()
+            },
+            ScheduleUpdateParams {
+                expires_at: Some(NOW),
+                ..base.clone()
+            },
+            ScheduleUpdateParams {
+                kind: ScheduleKind::Agent,
+                name: Some("changed".into()),
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                manager
+                    .update(invalid)
+                    .await
+                    .expect_err("invalid update")
+                    .code(),
+                INVALID_PARAMS
+            );
+        }
+        for count in [0, 101] {
+            assert_eq!(
+                manager
+                    .next(ScheduleNextParams {
+                        id: id.clone(),
+                        count
+                    })
+                    .expect_err("invalid preview")
+                    .code(),
+                INVALID_PARAMS
+            );
+        }
+        clock.0.store(DUE, Ordering::SeqCst);
+        let extend = ScheduleUpdateParams {
+            expires_at: Some(DUE + 600),
+            ..base
+        };
+        assert_eq!(
+            manager
+                .update(extend.clone())
+                .await
+                .expect_err("expired before tick")
+                .code(),
+            INVALID_STATE
+        );
+        assert_eq!(manager.get(id).expect("view"), schedule);
+        assert_eq!(
+            manager.store.get_schedule(id).expect("read").as_ref(),
+            Some(&schedule)
+        );
+        manager.tick(DUE).await;
+        assert_eq!(
+            manager.update(extend).await.expect_err("ended").code(),
+            INVALID_STATE
+        );
     }
 
     async fn blocked_tick(delay: i64, expiry: Option<i64>) -> Schedule {

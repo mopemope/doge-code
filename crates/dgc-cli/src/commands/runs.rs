@@ -22,6 +22,12 @@ pub enum Command {
         provider: Provider,
         #[arg(long = "task", required = true)]
         tasks: Vec<String>,
+        /// Pin the model and non-auto mode from this profile.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Require successful, stopped, clean runs and incorporate their commits.
+        #[arg(long)]
+        depends_on: Vec<RunId>,
     },
     /// Wait for the attempts current at the first observation.
     Wait {
@@ -34,6 +40,16 @@ pub enum Command {
         #[arg(long)]
         project: Option<ProjectId>,
     },
+    /// Compare task outcomes and overlapping changes.
+    Compare { id: RunId },
+    /// Combine successful committed results into a new managed verification worktree.
+    Integrate {
+        id: RunId,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        script: Option<String>,
+    },
     /// Show task and attempt history.
     Show { id: RunId },
     /// Stop only the current attempt of one task.
@@ -45,6 +61,32 @@ pub enum Command {
 pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let (method, params) = match command {
+        Command::Integrate { id, branch, script } => {
+            let ws: dgc_protocol::model::Workspace = client
+                .call(
+                    dgc_protocol::methods::RUN_INTEGRATE,
+                    &json!({"id":id,"branch":branch}),
+                )
+                .await?;
+            if json {
+                write_line!("{}", escape_json_line(&serde_json::to_string(&ws)?))?;
+            } else {
+                write_line!("{}  {}", ws.id, escape_line(&ws.path.display().to_string()))?;
+            }
+            if let Some(name) = script {
+                let _: Value = client
+                    .call(
+                        dgc_protocol::methods::SCRIPT_START,
+                        &dgc_protocol::methods::ScriptNameParams {
+                            workspace_id: ws.id,
+                            name,
+                        },
+                    )
+                    .await?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Compare { id } => return super::review::compare(id, json).await,
         Command::Wait { id, timeout } => {
             return super::monitor::wait_run(client, id, timeout, json).await;
         }
@@ -53,10 +95,15 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
             base,
             request_id,
             provider,
+            profile,
+            depends_on,
             tasks,
         } => (
             RUN_START,
             serde_json::to_value(StartRun {
+                profile,
+                depends_on,
+                workflow_digest: None,
                 project_id: project,
                 base,
                 request_id,

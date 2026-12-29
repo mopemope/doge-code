@@ -339,6 +339,97 @@ pub(crate) async fn resolve_commit(root: &Path, base: &str) -> Result<String, Wo
     Ok(commit)
 }
 
+/// Pin a clean commit while the caller excludes agent and script starts.
+pub(crate) async fn prerequisite_head(
+    path: &Path,
+    original: &str,
+) -> Result<String, WorkspaceError> {
+    let fail = || {
+        WorkspaceError::InvalidState(
+            "integration requires clean, committed descendants without conflicts".into(),
+        )
+    };
+    let head = resolve_commit(path, "HEAD").await?;
+    let status = git(
+        path,
+        &[
+            os("status"),
+            os("--porcelain=v1"),
+            os("--untracked-files=all"),
+            os("--ignore-submodules=none"),
+        ],
+    )
+    .await?;
+    if !status.success
+        || !status.stdout.is_empty()
+        || !git(
+            path,
+            &[
+                os("merge-base"),
+                os("--is-ancestor"),
+                os(original),
+                os(&head),
+            ],
+        )
+        .await?
+        .success
+        || resolve_commit(path, "HEAD").await? != head
+    {
+        return Err(fail());
+    }
+    Ok(head)
+}
+
+/// Materialize only Git objects. Never merge into a user's checkout, branch or index.
+pub(crate) async fn integration_commit(
+    path: &Path,
+    base: &str,
+    head: &str,
+) -> Result<String, WorkspaceError> {
+    if head == base {
+        return Ok(head.to_owned());
+    }
+    let fail = || {
+        WorkspaceError::InvalidState(
+            "integration conflict or Git could not create the merge commit".into(),
+        )
+    };
+    let merge = git(
+        path,
+        &[os("merge-tree"), os("--write-tree"), os(base), os(head)],
+    )
+    .await?;
+    let tree = merge.stdout.trim();
+    if !merge.success
+        || !matches!(tree.len(), 40 | 64)
+        || !tree.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(fail());
+    }
+    let commit = git(
+        path,
+        &[
+            os("-c"),
+            os("user.name=dgc"),
+            os("-c"),
+            os("user.email=dgc@localhost"),
+            os("commit-tree"),
+            os(tree),
+            os("-p"),
+            os(base),
+            os("-p"),
+            os(head),
+            os("-m"),
+            os("dgc integration check"),
+        ],
+    )
+    .await?;
+    if !commit.success {
+        return Err(fail());
+    }
+    resolve_commit(path, commit.stdout.trim()).await
+}
+
 impl WorkspaceManager {
     pub fn new(store: Arc<Store>, worktrees_dir: PathBuf) -> Self {
         Self {

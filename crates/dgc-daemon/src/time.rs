@@ -48,7 +48,7 @@ pub(crate) fn rfc3339_before_at(now: SystemTime, age: Duration) -> Option<String
 
 /// A sortable RFC 3339 instant. Normalize the UTC offset and retain the
 /// original fraction (without trailing zeros) for exact decimal comparison.
-pub(crate) fn parse_rfc3339(value: &str) -> Option<(i64, bool, &str)> {
+pub fn parse_rfc3339(value: &str) -> Option<(i64, bool, &str)> {
     if !matches!(value.as_bytes().get(10), Some(b'T' | b't')) {
         return None;
     }

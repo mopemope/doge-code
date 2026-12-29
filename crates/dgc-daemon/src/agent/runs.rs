@@ -187,6 +187,44 @@ impl Runs {
                 };
                 encode(&crate::handlers::agent_for_response(agent))
             }
+            RpcMethod::ReviewStatus => encode(&self.review_status(parse(params)?).await?),
+            RpcMethod::ReviewNote => encode(&self.review_note(parse(params)?).await?),
+            RpcMethod::TurnList => encode(&self.turn_list(parse(params)?)?),
+            RpcMethod::RunIntegrate => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Query {
+                    id: RunId,
+                    branch: String,
+                }
+                let Query { id, branch } = parse(params)?;
+                let _guard = self.admission.lock().await;
+                let run = self.agents.run_record(&id)?;
+                let origin = run.origin.ok_or_else(|| invalid("not a parallel run"))?;
+                let heads = self.prerequisites(&origin.project_id, &[id]).await?;
+                let base = self
+                    .combine(&origin.project_id, origin.base_commit, &heads)
+                    .await?;
+                encode(
+                    &self
+                        .workspaces
+                        .create_workspace(WorkspaceCreateParams {
+                            project_id: origin.project_id,
+                            isolation: Isolation::Worktree,
+                            base_ref: Some(base),
+                            branch: Some(branch),
+                            slug: None,
+                        })
+                        .await?,
+                )
+            }
+            RpcMethod::RunCompare => {
+                #[derive(serde::Deserialize)]
+                struct Query {
+                    id: RunId,
+                }
+                encode(&self.compare(parse::<Query>(params)?.id).await?)
+            }
             RpcMethod::ReviewDiff => encode(&self.review(parse(params)?).await?),
             RpcMethod::ReviewRequest => self.request_review(parse(params)?).await,
             RpcMethod::ReviewShow => self.show_review(parse(params)?).await,
@@ -351,7 +389,69 @@ impl Runs {
             .resume_under_gate(&gate, id, start, Some(target), reply)?)
     }
 
-    async fn reserve(&self, p: StartRun) -> Result<RunId, RpcError> {
+    async fn prerequisites(
+        &self,
+        project: &dgc_protocol::ids::ProjectId,
+        ids: &[RunId],
+    ) -> Result<Vec<(AttemptId, String)>, RpcError> {
+        let mut heads = Vec::new();
+        if ids.len() > 32 {
+            return Err(invalid("too many prerequisites"));
+        }
+        for id in ids {
+            let run = self.agents.run_record(id)?;
+            let origin = run.origin.ok_or_else(|| invalid("not a parallel run"))?;
+            if origin.project_id != *project || run.tasks.is_empty() {
+                return Err(invalid("wrong prerequisite project or empty run"));
+            }
+            for task in &run.tasks {
+                let a = task.attempts.last().ok_or_else(|| invalid("no attempt"))?;
+                if !matches!(
+                    a.state,
+                    AttemptState::Finished {
+                        outcome: TurnOutcome::Succeeded
+                    }
+                ) || !a.stop_confirmed
+                    || a.stop_requested
+                {
+                    return Err(invalid("prerequisite must succeed and stop"));
+                }
+                let gate = self.agents.workspace_start_gate(&task.input.workspace_id);
+                let _starts = gate.write().await;
+                let _scripts = self.scripts.exclude_starts().await;
+                self.check_quiet(task)?;
+                let ws = self.agents.active_workspace(&task.input.workspace_id)?;
+                if ws.project_id != *project
+                    || ws.branch.as_deref() != Some(&branch(task))
+                    || ws.base_ref.as_ref() != Some(&origin.base_commit)
+                {
+                    return Err(invalid("prerequisite workspace changed"));
+                }
+                self.workspaces.check_review_checkout(&ws).await?;
+                let head =
+                    crate::workspace::prerequisite_head(&ws.path, &origin.base_commit).await?;
+                heads.push((a.id.clone(), head));
+            }
+        }
+        Ok(heads)
+    }
+
+    async fn combine(
+        &self,
+        project: &dgc_protocol::ids::ProjectId,
+        mut base: String,
+        heads: &[(AttemptId, String)],
+    ) -> Result<String, RpcError> {
+        if !heads.is_empty() {
+            let repo = self.workspaces.get_project(project)?;
+            for (_, head) in heads {
+                base = crate::workspace::integration_commit(&repo.path, &base, head).await?;
+            }
+        }
+        Ok(base)
+    }
+
+    async fn reserve(&self, mut p: StartRun) -> Result<RunId, RpcError> {
         if p.request_id.trim().is_empty()
             || p.request_id.len() > 256
             || p.base.trim().is_empty()
@@ -364,6 +464,22 @@ impl Runs {
                 "supply request_id, explicit base and 1..32 nonempty tasks",
             ));
         }
+        // An ordinary receipt is immutable. Workflow advancement also consumes
+        // the recorded result, so bind it to the same source attempts and Git
+        // commits used to construct this step, never a synthetic merge timestamp.
+        let _admission = self.admission.lock().await;
+        let pinned = if let Some(digest) = &mut p.workflow_digest
+            && !p.depends_on.is_empty()
+        {
+            use sha2::{Digest, Sha256};
+            let heads = self.prerequisites(&p.project_id, &p.depends_on).await?;
+            let bytes = serde_json::to_vec(&(&*digest, &heads))
+                .map_err(|_| invalid("cannot identify workflow prerequisites"))?;
+            *digest = format!("{:x}", Sha256::digest(bytes));
+            Some(heads)
+        } else {
+            None
+        };
         // Lookup before resolving a moving or deleted ref. Recheck after
         // resolution under the same ledger lock as the durable write.
         if let Some(run) = self
@@ -373,8 +489,37 @@ impl Runs {
         {
             return replay(run, &p);
         }
-        self.agents.adapter(p.provider)?;
+        let adapter = self.agents.adapter(p.provider)?;
+        let mut template = AgentCreateParams {
+            workspace_id: WorkspaceId::generate(),
+            title: String::new(),
+            provider: Some(p.provider),
+            profile: p.profile.clone(),
+            model: None,
+            mode: None,
+            initial_prompt: String::new(),
+            labels: Default::default(),
+            parent_id: None,
+            mcp: false,
+        };
+        self.agents.resolve_target(&mut template)?;
+        template.profile = None;
+        template
+            .mode
+            .get_or_insert_with(|| non_auto_default_mode(p.provider).into());
+        if template.mcp
+            || adapter
+                .validate_mode(template.mode.as_deref())
+                .map_err(|e| RpcError::new(INVALID_PARAMS, e))?
+        {
+            return Err(invalid("run profiles cannot enable MCP or auto-approval"));
+        }
         let base_commit = self.workspaces.run_base(&p.project_id, &p.base).await?;
+        let heads = match pinned {
+            Some(heads) => heads,
+            None => self.prerequisites(&p.project_id, &p.depends_on).await?,
+        };
+        let base_commit = self.combine(&p.project_id, base_commit, &heads).await?;
         let shared = &self.agents.shared;
         let _guard = lock(&shared.ledger);
         if let Some(run) = shared
@@ -392,18 +537,15 @@ impl Runs {
             .map(|prompt| AgentCreateParams {
                 workspace_id: WorkspaceId::generate(),
                 title: truncate_title(prompt.lines().next().unwrap_or_default()),
-                provider: Some(p.provider),
-                profile: None,
-                model: None,
-                mode: Some(non_auto_default_mode(p.provider).into()),
                 initial_prompt: prompt,
-                labels: Default::default(),
-                parent_id: None,
-                mcp: false,
+                ..template.clone()
             })
             .collect();
         let mut run = AgentManager::new_run(&p.request_id, inputs);
         run.origin = Some(RunOrigin {
+            depends_on: p.depends_on,
+            profile: p.profile,
+            workflow_digest: p.workflow_digest,
             project_id: p.project_id,
             base: p.base,
             base_commit,
@@ -496,7 +638,7 @@ impl Runs {
         Ok(())
     }
 
-    fn page(&self, id: Option<RunId>, batch: bool) -> Result<RunPage, AgentError> {
+    pub(super) fn page(&self, id: Option<RunId>, batch: bool) -> Result<RunPage, AgentError> {
         let mut records = self.records()?;
         records.retain(|r| r.origin.is_some());
         records.reverse();
@@ -586,21 +728,23 @@ impl Runs {
 }
 
 fn replay(run: &Run, p: &StartRun) -> Result<RunId, RpcError> {
-    if run
-        .origin
-        .as_ref()
-        .is_some_and(|o| o.project_id == p.project_id && o.base == p.base)
-        && run
-            .tasks
-            .iter()
-            .map(|t| (&t.input.initial_prompt, t.input.provider))
-            .eq(p.tasks.iter().map(|s| (s, Some(p.provider))))
+    if run.origin.as_ref().is_some_and(|o| {
+        o.project_id == p.project_id
+            && o.base == p.base
+            && o.profile == p.profile
+            && o.depends_on == p.depends_on
+            && o.workflow_digest == p.workflow_digest
+    }) && run
+        .tasks
+        .iter()
+        .map(|t| (&t.input.initial_prompt, t.input.provider))
+        .eq(p.tasks.iter().map(|s| (s, Some(p.provider))))
     {
         Ok(run.id.clone())
     } else {
         Err(RpcError::new(
             INVALID_PARAMS,
-            "request_id already reserved with different input",
+            "request_id already reserved with different input or prerequisite changed; use a new request ID",
         ))
     }
 }

@@ -2,6 +2,7 @@
 
 mod attention;
 mod commands;
+mod endpoint;
 mod mcp;
 mod output;
 mod tui;
@@ -13,6 +14,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "dgc", version, about = "dgc orchestrator client")]
 struct Cli {
+    /// Use only this private SSH-forwarded Unix socket. Never start a daemon.
+    #[arg(long)]
+    remote_socket: Option<std::path::PathBuf>,
     /// Print machine-readable JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
@@ -23,6 +27,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run a named workflow from an explicit TOML file.
+    Workflow {
+        #[command(subcommand)]
+        command: commands::workflow::Command,
+    },
+    /// Launch a child in another managed worktree in the same project.
+    Child(commands::agent::Child),
+    /// Show recorded changes by turn.
+    Turns(commands::review::Turns),
+    /// Summarize recorded usage.
+    Usage(commands::health::Usage),
+    /// Inspect storage and cleanup candidates.
+    Storage(commands::health::Storage),
+    /// Diagnose daemon, storage and recovery issues.
+    Doctor(commands::health::Doctor),
     /// Open the terminal UI (the default without a subcommand).
     Tui,
     /// List requests, failed work and blocked run slots.
@@ -102,6 +121,27 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(socket) = cli.remote_socket {
+        if matches!(
+            &cli.command,
+            Some(
+                Command::Daemon { .. }
+                    | Command::Mcp { .. }
+                    | Command::Doctor(_)
+                    | Command::Storage(_)
+                    | Command::Status { storage: true }
+                    | Command::Project { .. }
+                    | Command::Workflow { .. }
+            )
+        ) {
+            eprintln!("error: this command requires a local connection");
+            return ExitCode::FAILURE;
+        }
+        if let Err(e) = endpoint::use_forward(socket) {
+            eprintln!("error: {}", output::escape_line(&e.to_string()));
+            return ExitCode::FAILURE;
+        }
+    }
     let result = match cli.command {
         None | Some(Command::Tui) => run_tui(cli.json).await,
         Some(Command::Status { storage }) => {
@@ -116,6 +156,12 @@ async fn main() -> ExitCode {
         Some(Command::Agent(command)) => commands::agent::run(command, cli.json).await,
         Some(Command::Profile { command }) => commands::profile::run(command, cli.json).await,
         Some(Command::Diff(args)) => commands::review::diff(args, cli.json).await,
+        Some(Command::Doctor(args)) => commands::health::doctor(args, cli.json).await,
+        Some(Command::Storage(args)) => commands::health::storage(args, cli.json).await,
+        Some(Command::Usage(args)) => commands::health::usage(args, cli.json).await,
+        Some(Command::Turns(args)) => commands::review::turns(args, cli.json).await,
+        Some(Command::Child(args)) => commands::agent::child(args, cli.json).await,
+        Some(Command::Workflow { command }) => commands::workflow::run(command, cli.json).await,
         Some(Command::Review { command }) => commands::review::action(command, cli.json).await,
         Some(Command::Runs { command }) => commands::runs::run(command, cli.json).await,
         Some(Command::Schedule { command }) => commands::schedule::run(command, cli.json).await,
