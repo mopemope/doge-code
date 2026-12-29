@@ -418,6 +418,7 @@ impl AgentManager {
                 workspace,
                 None,
                 Some(binding.clone()),
+                None,
             )
             .await
         }

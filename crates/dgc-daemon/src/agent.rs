@@ -1219,7 +1219,7 @@ impl AgentManager {
         let gate = self.workspace_start_gate(&params.workspace_id);
         let _starts = gate.lock.read().await;
         let workspace = self.active_workspace(&params.workspace_id)?;
-        self.create_in_workspace(params, options, workspace, None, None)
+        self.create_in_workspace(params, options, workspace, None, None, None)
             .await
     }
 
@@ -1231,6 +1231,7 @@ impl AgentManager {
         workspace: Workspace,
         handoff_source: Option<&AgentId>,
         binding: Option<ledger::Binding>,
+        reviewer: Option<review::ReviewerStart>,
     ) -> Result<Agent, AgentError> {
         if workspace.id != params.workspace_id {
             return Err(storage("workspace changed before agent launch"));
@@ -1255,7 +1256,12 @@ impl AgentManager {
             .map_err(AgentError::InvalidParams)?;
         let (id, turn_id) = match &binding {
             Some(b) => (b.attempt.agent_id.clone(), b.attempt.turn_id.clone()),
-            None => (AgentId::generate(), TurnId::generate()),
+            None => (
+                AgentId::generate(),
+                reviewer
+                    .as_ref()
+                    .map_or_else(TurnId::generate, |r| r.link.reviewer_turn_id.clone()),
+            ),
         };
         let (agent, answer) = {
             // Keep the source/parent check, initial writes and actor registration
@@ -1325,6 +1331,15 @@ impl AgentManager {
                         &params.initial_prompt,
                         SendBehavior::Queue,
                     )
+                })
+                .and_then(|()| {
+                    if let Some(r) = &reviewer {
+                        self.shared
+                            .store
+                            .put_review_link(&agent.id, &r.link)
+                            .map_err(storage)?;
+                    }
+                    Ok(())
                 });
             if let Err(err) = recorded {
                 // Do not leave a record that claims to be starting.
@@ -1334,7 +1349,13 @@ impl AgentManager {
                 return Err(err);
             }
             info!(agent_id = %agent.id, provider = ?agent.provider, auto_approve, "agent created");
-            let (started, answer) = if options.stop_when_idle && binding.is_none() {
+            let review_guard = reviewer
+                .as_ref()
+                .map(|r| (Box::new(workspace.clone()), r.link.snapshot.clone()));
+            let (started, answer) = if let Some(r) = reviewer {
+                // The caller drops admission and workspace gates before awaiting startup.
+                (Some(r.started), None)
+            } else if options.stop_when_idle && binding.is_none() {
                 let (started, answer) = oneshot::channel();
                 (Some(started), Some(answer))
             } else {
@@ -1350,6 +1371,7 @@ impl AgentManager {
                 binding,
                 resumed: None,
                 start: Start::Create {
+                    review_guard,
                     turn_id,
                     prompt: params.initial_prompt,
                 },
@@ -1445,6 +1467,7 @@ impl AgentManager {
                     CreateOptions::default(),
                     workspace,
                     Some(&source.id),
+                    None,
                     None,
                 )
                 .await?,

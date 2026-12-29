@@ -66,11 +66,11 @@
 ### Task 5: 独立レビューと複数検証
 
 対象は dgc-daemon/src/{agent/review.rs,agent/runs.rs,script/mod.rs,store.rs}、dgc-protocol/src/{methods,review}.rs、dgc-cli/src/{commands/review.rs,output.rs} と認可表。
-- [ ] run_review で同一差分の2スクリプト、再実行、差分変更、古い証跡、独立レビューの起動と拒否条件を検査。
-- [ ] review checks AGENT にスクリプトごとの最新証跡と判定を表示。従来の最新1件も維持。開始・終了・現在が一致し、正常終了した検証だけ合格。本文は検証用非公開ファイルのみに保存。
-- [ ] review request AGENT --provider PROVIDER --snapshot HASH を利用者が明示実行。対象の最新完了、停止、作業場所、差分を照合し、元の会話を使わない独立したレビューを起動。対象とレビューの関連を保持し、元の差分との一致を確認できるようにする。モデルの回答をテスト結果に混ぜない。
-- [ ] bash scripts/verify.sh test run_review と test socket_auth。レビュー結果の自動返送やマージなし。
-- [ ] feat(review) でコミット。
+- [x] run_review で同一差分の2スクリプト、再実行、差分変更、古い証跡、独立レビューの起動と拒否条件を検査。
+- [x] review checks AGENT にスクリプトごとの最新証跡と判定を表示。従来の最新1件も維持。開始・終了・現在が一致し、正常終了した検証だけ合格。本文は検証用非公開ファイルのみに保存。
+- [x] review request AGENT --provider PROVIDER --snapshot HASH を利用者が明示実行。対象の最新完了、停止、作業場所、差分を照合し、元の会話を使わない独立したレビューを起動。対象とレビューの関連を保持し、元の差分との一致を確認できるようにする。モデルの回答をテスト結果に混ぜない。
+- [x] bash scripts/verify.sh test run_review と test socket_auth。レビュー結果の自動返送やマージなし。
+- [x] feat(review) でコミット。
 
 ## 最終検証
 

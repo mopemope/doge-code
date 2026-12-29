@@ -294,6 +294,7 @@ impl DaemonDispatcher {
                 | RpcMethod::AgentSend
                 | RpcMethod::AgentHandoff
                 | RpcMethod::ReviewSend
+                | RpcMethod::ReviewRequest
                 | RpcMethod::ReviewVerify
                 | RpcMethod::RunStart
                 | RpcMethod::RunRetry
@@ -345,6 +346,8 @@ impl DaemonDispatcher {
             RpcMethod::AgentQueue
             | RpcMethod::AgentResume
             | RpcMethod::ReviewDiff
+            | RpcMethod::ReviewRequest
+            | RpcMethod::ReviewShow
             | RpcMethod::ReviewVerify
             | RpcMethod::ReviewSend
             | RpcMethod::RunStart

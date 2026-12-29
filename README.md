@@ -58,7 +58,9 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 10. Protocol 10 distinguishes requests that support session approval.
+or a purge in progress can take longer. This release uses socket protocol 11.
+Protocol 11 adds paged review data, independent review sessions and
+queue controls. Protocol 10 added session approval availability.
 Every command that connects to the daemon requires the restart when upgrading
 from an earlier protocol. The next command starts the new daemon.
 
@@ -351,6 +353,31 @@ snapshots passes. A nonzero exit fails. Missing evidence, a stopped check,
 an outdated snapshot and no check are distinct from a pass. A model's
 report never counts as verification.
 
+Use `dgc review checks AGENT` to see up to 32 distinct scripts, newest
+first. Starting a script replaces its own previous result immediately.
+Every row is compared against the current checkout. A passing latest check
+does not clear another script's failure. In `--json diff`, `verification`
+and `evidence` describe the latest launch, and `checks` has one summary
+per retained script. This is a history of observed checks, not a required
+test suite.
+
+**Independent review.** Run
+`dgc review request AGENT --provider codex --snapshot HASH`
+or select `--provider claude`. Keep the reviewer ID. Use
+`dgc review show REVIEWER` to check the original turn and snapshot
+against the active checkout and see a recent answer preview (4 KiB).
+Use `dgc logs REVIEWER` for the conversation. A match compares the
+current checkout with the requested one. Changes made and reverted
+between observations may go undetected.
+
+The reviewer is a standalone, one-turn agent in the same worktree, outside
+the run slot count. It starts a fresh conversation without the dgc MCP
+attachment or the original transcript. It uses Codex `read-only` or
+Claude `plan`, with the provider's own settings and permissions. The worktree
+is shared and can change. Review the provider's requests before responding.
+The daemon rechecks the snapshot after provider initialization, before
+sending. No review is forwarded automatically or counted as verification.
+
 **Feedback.** On a patch row press `c`, type a note and press Enter to
 keep it locally. Use `u` to undo the last note, `s` to preview all notes,
 then Enter to send or Esc to go back. Leaving the pane with drafts asks
@@ -360,7 +387,8 @@ array such as `[{"section":"staged","row":7,"text":"Handle empty input"}]`.
 Count rows from 1 within committed, staged, unstaged or untracked, including
 Git headers. Up to 64 notes fit in one 32 KiB feedback prompt.
 
-Both actions require the latest completed attempt with confirmed shutdown
+Verification, independent review and feedback require the latest completed
+attempt with confirmed shutdown
 and a quiet workspace. Send resumes the same provider session for a separate
 turn, preserving the original result. dgc rechecks the patch and untracked
 contents before resuming and again before sending. If they changed, undo

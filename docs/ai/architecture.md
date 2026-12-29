@@ -221,6 +221,13 @@ when its configuration omits a provider path.
 
 ## Relaying permission decisions
 
+Socket protocol 11 adds user-only `agent.queue`, `review.request` and
+`review.show`. Patch hashes cover complete sections before pagination.
+`checks/<agent>.json` keeps the latest evidence with up to 31 previous
+scripts on that turn. A standalone reviewer records only the review link
+in `agents/<reviewer>/review.json`. Its prompt and response use the normal
+private event log. Review sessions do not own the original run's slot.
+
 Socket protocol 10 exposes `session_scope` on actionable requests. Both the adapter and actor reject unavailable scopes. Codex withdrawals match the thread and typed server request ID. An ambiguous unstarted Claude interrupt stops the session for review before replacement.
 
 Socket protocol 9 added local turn IDs and explicit terminal outcomes.

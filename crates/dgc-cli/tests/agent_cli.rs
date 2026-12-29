@@ -2014,6 +2014,19 @@ fn run_review_verification_requires_trust_and_current_evidence() {
                 assert_eq!(e["snapshot"], snapshot);
                 assert_eq!(e["command"], format!("exit {code}"));
                 assert!(e["environment"].as_str().unwrap().contains("/bin/sh"));
+                if name == "bad" {
+                    // The pre-v11 store held a single flattened evidence record.
+                    assert_success(&a.run(&["daemon", "stop"]));
+                    let file = a.env.paths.state_dir.join(format!("checks/{agent}.json"));
+                    let mut legacy: Value =
+                        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                    legacy["data"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("previous")
+                        .unwrap();
+                    fs::write(file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+                }
                 break;
             }
             assert!(Instant::now() < deadline, "{report}");
@@ -2022,6 +2035,25 @@ fn run_review_verification_requires_trust_and_current_evidence() {
     }
     assert_success(&a.run(&["daemon", "stop"]));
     assert_eq!(review_diff(&a, &agent)["verification"], "passed");
+    let checks = || json(&a.run(&["--json", "review", "checks", &agent]));
+    let all = checks();
+    assert_eq!(all["checks"][0]["script"], "ok");
+    assert_eq!(all["checks"][0]["verdict"], "passed");
+    assert_eq!(all["checks"][1]["script"], "bad");
+    assert_eq!(all["checks"][1]["verdict"], "failed");
+    assert!(all["checks"][1].get("command").is_none());
+    assert_success(&verify("bad"));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let summary = checks();
+        assert_eq!(summary["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(summary["checks"][0]["script"], "bad");
+        if summary["checks"][0]["verdict"] == "failed" {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(50));
+    }
     assert_success(&verify("write"));
     let deadline = Instant::now() + WAIT;
     loop {
@@ -2033,6 +2065,13 @@ fn run_review_verification_requires_trust_and_current_evidence() {
         assert!(Instant::now() < deadline, "{report}");
         sleep(Duration::from_millis(50));
     }
+    assert!(
+        checks()["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["verdict"] == "stale")
+    );
     fs::remove_file(dir.join("generated")).unwrap();
     assert_eq!(review_diff(&a, &agent)["verification"], "stale");
     fs::write(dir.join("new"), "changed").unwrap();
@@ -3520,4 +3559,125 @@ fn monitor_watch_reports_once_without_replying_or_exposing_text() {
     assert_eq!(row["permission_id"], p["id"]);
     assert!(!lines.contains("Request permission"));
     assert_eq!(a.wait_permission(&id)["id"], p["id"]);
+}
+
+#[test]
+fn run_review_request_is_fresh_bound_and_separate_from_checks() {
+    let (a, agent, _, dir) = review_checkout();
+    let path = dir.join("untracked");
+    fs::write(&path, "before").unwrap();
+    let report = review_diff(&a, &agent);
+    let snapshot = report["diff"]["snapshot"].as_str().unwrap();
+    let request = || {
+        a.run(&[
+            "--json",
+            "review",
+            "request",
+            &agent,
+            "--provider",
+            "claude",
+            "--snapshot",
+            snapshot,
+        ])
+    };
+    fs::write(&path, "after").unwrap();
+    let rejected = request();
+    assert!(
+        !rejected.status.success() && stderr(&rejected).contains("diff changed"),
+        "{}",
+        stderr(&rejected)
+    );
+    fs::write(&path, "before").unwrap();
+    let receipt = json(&request());
+    let reviewer = receipt["agent_id"].as_str().unwrap();
+    assert_ne!(reviewer, agent);
+    let fresh = a.wait_state(reviewer, "stopped");
+    assert_eq!(fresh["mode"], "plan");
+    assert_ne!(fresh["auto_approve"], true);
+    assert_ne!(fresh["mcp"], true);
+    assert_eq!(fresh["path"], dir.to_str().unwrap());
+    assert_success(&a.run(&["daemon", "stop"]));
+    let show = || json(&a.run(&["--json", "review", "show", reviewer]));
+    let review = show();
+    assert_eq!(review["target_id"], agent);
+    assert_eq!(review["target_turn_id"], report["turn_id"]);
+    assert_eq!(review["snapshot"], snapshot);
+    assert_eq!(review["matches_snapshot"], true);
+    assert_eq!(review["outcome"], "succeeded");
+    assert!(review["answer"].as_str().unwrap().contains("pong"));
+    assert_eq!(review_diff(&a, &agent)["verification"], "not_run");
+    assert_eq!(
+        stdout(&a.run(&["logs", &agent]))
+            .matches("turn started")
+            .count(),
+        1
+    );
+    fs::write(&path, "changed").unwrap();
+    assert_eq!(show()["matches_snapshot"], false);
+    assert!(!a.run(&["review", "show", &agent]).status.success());
+}
+
+#[test]
+fn run_review_request_rechecks_after_provider_start() {
+    let (a, agent, _, dir) = review_checkout();
+    let report = review_diff(&a, &agent);
+    let wrapper = a.env.dir.path().join("bin/claude");
+    let original = fs::read_to_string(&wrapper).unwrap();
+    write_script(
+        &wrapper,
+        &original.replace("#!/bin/sh", "#!/bin/sh\nprintf race > new"),
+        0o700,
+    );
+    let output = a.run(&[
+        "review",
+        "request",
+        &agent,
+        "--provider",
+        "claude",
+        "--snapshot",
+        report["diff"]["snapshot"].as_str().unwrap(),
+    ]);
+    assert!(dir.join("new").exists());
+    assert!(
+        !output.status.success() && stderr(&output).contains("diff changed"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn run_review_request_cross_provider_uses_fresh_read_only_codex() {
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
+    codex_turn_fixture(
+        &a,
+        false,
+        r#"{"send":{"id":"${turn}","result":{"turn":{"id":"first"}}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"first","status":"completed"}}}}"#,
+    );
+    let project = parallel_project(&a);
+    let receipt = parallel_start(&a, &project, "cross-provider");
+    let run = parallel_wait(
+        &a,
+        receipt["id"].as_str().unwrap(),
+        &["succeeded", "succeeded"],
+    );
+    let agent = run["tasks"][0]["attempts"][0]["agent_id"].as_str().unwrap();
+    let report = review_diff(&a, agent);
+    let req = json(&a.run(&[
+        "--json",
+        "review",
+        "request",
+        agent,
+        "--provider",
+        "codex",
+        "--snapshot",
+        report["diff"]["snapshot"].as_str().unwrap(),
+    ]));
+    assert_eq!(req["mode"], "read-only");
+    let reviewer = req["agent_id"].as_str().unwrap();
+    a.wait_state(reviewer, "stopped");
+    let record = json(&a.run(&["--json", "review", "show", reviewer]));
+    assert_eq!(record["outcome"], "succeeded");
+    assert_eq!(record["provider"], "codex");
+    assert_eq!(record["matches_snapshot"], true);
 }

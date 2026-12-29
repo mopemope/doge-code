@@ -61,6 +61,7 @@ pub(super) enum Command {
 
 pub(super) enum Start {
     Create {
+        review_guard: Option<(Box<dgc_protocol::model::Workspace>, String)>,
         prompt: String,
         turn_id: TurnId,
     },
@@ -204,7 +205,11 @@ pub(super) async fn run_actor(
                 None,
             );
             if binding.is_none()
-                && let Start::Create { prompt, .. } = start
+                && let Start::Create {
+                    prompt,
+                    review_guard: None,
+                    ..
+                } = start
             {
                 queue.push_front(QueueItem::new(prompt, SendBehavior::Queue));
                 if save_queue(&queue_path, &queue).is_err() {
@@ -258,7 +263,22 @@ pub(super) async fn run_actor(
         }
     }
     let begun = match start {
-        Start::Create { prompt, .. } => actor.send_recorded(&prompt).await.map(|()| true),
+        Start::Create {
+            prompt,
+            review_guard,
+            ..
+        } => {
+            if let Some((workspace, snapshot)) = review_guard
+                && !super::review::unchanged(&workspace, &snapshot).await
+            {
+                actor.end(TurnOutcome::Interrupted, None);
+                Err(AgentError::InvalidState {
+                    state: "diff changed, review again".into(),
+                })
+            } else {
+                actor.send_recorded(&prompt).await.map(|()| true)
+            }
+        }
         Start::Resume | Start::Hold => actor.send_next_queued().await,
         Start::Review {
             workspace,

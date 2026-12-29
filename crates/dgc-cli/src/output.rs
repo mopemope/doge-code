@@ -642,7 +642,23 @@ pub(crate) fn review_summary(review: &dgc_protocol::review::Review) -> Vec<Strin
             count(u.output_tokens),
             count(u.total_tokens)
         ));
-        lines.push(format!("Verification  {}", review.verification.label()));
+        if review.checks.len() > 1 {
+            lines.push(format!(
+                "Checks  {}",
+                review
+                    .checks
+                    .iter()
+                    .map(|c| format!("{} {}", escape_line(&c.script), c.verdict.label()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            lines.push(format!(
+                "Latest verification  {}",
+                review.verification.label()
+            ));
+        } else {
+            lines.push(format!("Verification  {}", review.verification.label()));
+        }
         if let Some(e) = &review.evidence {
             lines.push(format!(
                 "{}  {}  exit {}  signal {}",

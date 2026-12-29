@@ -94,6 +94,8 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         AGENT_QUEUE,
         AGENT_RESUME,
         REVIEW_DIFF,
+        REVIEW_REQUEST,
+        REVIEW_SHOW,
         REVIEW_VERIFY,
         REVIEW_SEND,
         RUN_START,

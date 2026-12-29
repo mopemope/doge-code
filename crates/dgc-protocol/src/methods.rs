@@ -64,6 +64,8 @@ rpc_methods! {
     AgentResume => AGENT_RESUME = "agent.resume",
     AgentEvents => AGENT_EVENTS = "agent.events",
     ReviewDiff => REVIEW_DIFF = "review.diff",
+    ReviewRequest => REVIEW_REQUEST = "review.request",
+    ReviewShow => REVIEW_SHOW = "review.show",
     ReviewVerify => REVIEW_VERIFY = "review.verify",
     ReviewSend => REVIEW_SEND = "review.send",
     RunStart => RUN_START = "run.start",

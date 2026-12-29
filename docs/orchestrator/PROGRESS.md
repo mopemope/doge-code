@@ -23,6 +23,9 @@
 
 ## 現在の作業
 
+- 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 5/5 独立したレビューと検証結果の一覧。
+  - review request / show は元と同じ作業場所で1ターンの別会話を起動し、送信直前と表示時に照合する。review checks は最大32種類。旧1件形式との互換性、偽 Claude → Codex、起動中の変更、再起動と再実行を含め run_review 11件、socket_auth 21件、Clippy 成功。
+
 - 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 4/5 MCP のターン識別と複数待機。
   - 履歴の連続性から最新の結果と成功回答に別々の ID を返す。wait_agents は最大8子孫を250ms間隔で確認し、any/all とも承認待ちを優先。bash scripts/verify.sh test answer_outcome 7件、cargo test --locked -p dgc-cli --test mcp 33件成功（補助プロセス用3件除外）、Clippy 成功。
 

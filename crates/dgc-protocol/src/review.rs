@@ -132,7 +132,10 @@ pub struct Review {
     pub outcome: Option<TurnOutcome>,
     pub model_report: Option<String>,
     pub usage: Usage,
+    /// The latest launch, retained for existing clients.
     pub verification: Verdict,
+    #[serde(default)]
+    pub checks: Vec<CheckSummary>,
     pub evidence: Option<Evidence>,
 }
 
@@ -155,5 +158,25 @@ pub struct Feedback {
 pub struct Verify {
     pub agent_id: AgentId,
     pub script: String,
+    pub snapshot: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckSummary {
+    pub script: String,
+    pub verdict: Verdict,
+    pub snapshot: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRequest {
+    pub agent_id: AgentId,
+    pub provider: crate::model::ProviderKind,
     pub snapshot: String,
 }

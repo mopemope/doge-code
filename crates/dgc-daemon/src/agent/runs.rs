@@ -188,6 +188,8 @@ impl Runs {
                 encode(&crate::handlers::agent_for_response(agent))
             }
             RpcMethod::ReviewDiff => encode(&self.review(parse(params)?).await?),
+            RpcMethod::ReviewRequest => self.request_review(parse(params)?).await,
+            RpcMethod::ReviewShow => self.show_review(parse(params)?).await,
             RpcMethod::ReviewVerify => self.verify(parse(params)?).await,
             RpcMethod::ReviewSend => self.feedback(parse(params)?).await,
             RpcMethod::RunStart => Ok(json!({"id":self.reserve(parse(params)?).await?})),
