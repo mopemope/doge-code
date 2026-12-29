@@ -34,6 +34,9 @@ pub struct AgentEvent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
     TurnStarted,
+    Progress {
+        text: String,
+    },
     AssistantText {
         text: String,
         #[serde(rename = "final")]

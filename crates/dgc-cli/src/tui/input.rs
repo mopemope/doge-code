@@ -142,7 +142,7 @@ pub fn spawn_reader(events: mpsc::UnboundedSender<TermEvent>) -> io::Result<()> 
     Ok(())
 }
 
-/// A one-line text field with a cursor.
+/// A text field. Only the conversation composer inserts explicit line breaks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LineEditor {
     text: String,
@@ -183,6 +183,97 @@ impl LineEditor {
         }
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+    }
+
+    pub(super) fn newline(&mut self) {
+        self.text.insert(self.cursor, '\n');
+        self.cursor += 1;
+    }
+
+    pub(super) fn visible_lines(&self, height: usize) -> (usize, Vec<Self>) {
+        if height == 0 {
+            return (0, vec![]);
+        }
+        let current = self.text[..self.cursor].matches('\n').count();
+        let start = (current + 1).saturating_sub(height);
+        let col = self.text[..self.cursor]
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .len();
+        let rows = self
+            .text
+            .split('\n')
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .map(|(i, line)| Self {
+                text: line.to_owned(),
+                cursor: if i == current { col } else { 0 },
+            })
+            .collect();
+        (current - start, rows)
+    }
+
+    pub(super) fn complete_path(&mut self, root: &std::path::Path) -> Result<(), String> {
+        let token = self.text[..self.cursor]
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or("");
+        let prefix = token.strip_prefix('@').ok_or("Type @path before Ctrl-F")?;
+        let (dir, part) = prefix.rsplit_once('/').unwrap_or((".", prefix));
+        let mut path = root.to_owned();
+        if prefix.starts_with('/') || root.is_symlink() {
+            return Err("Choose a workspace path".into());
+        }
+        for component in dir.split('/') {
+            if component == "." {
+                continue;
+            }
+            if matches!(component, ".." | ".git" | "") {
+                return Err("Choose a workspace path".into());
+            }
+            path.push(component);
+            if path.is_symlink() {
+                return Err("Cannot complete a symlink".into());
+            }
+        }
+        let mut found = Vec::new();
+        for (i, item) in std::fs::read_dir(path)
+            .map_err(|_| "Cannot read directory")?
+            .enumerate()
+        {
+            if i >= 4096 {
+                return Err("Directory too large".into());
+            }
+            let item = item.map_err(|_| "Cannot read entry")?;
+            let Ok(mut name) = item.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with(part)
+                || name == ".git"
+                || name.chars().any(char::is_whitespace)
+                || crate::output::escape_line(&name) != name
+            {
+                continue;
+            }
+            let Ok(kind) = item.file_type() else { continue };
+            if kind.is_dir() {
+                name.push('/');
+            } else if !kind.is_file() {
+                continue;
+            }
+            found.push(name);
+        }
+        found.sort();
+        match found.as_slice() {
+            [] => Err("No matching path".into()),
+            [only] => {
+                self.paste(&only[part.len()..]);
+                Ok(())
+            }
+            many => Err(format!("Matches: {}", many[..many.len().min(6)].join("  "))),
+        }
     }
 
     /// Insert pasted text at the cursor on this one line: each line break
@@ -266,6 +357,27 @@ impl LineEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m18_local_file_completion_and_multiline() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/日本.rs"), "ignored").unwrap();
+        std::os::unix::fs::symlink("src", dir.path().join("link")).unwrap();
+        let mut e = LineEditor::default();
+        for prefix in ["@../", "@/", "@link/", "@.git/"] {
+            e.set_text(prefix);
+            assert!(e.complete_path(dir.path()).is_err());
+        }
+        e.set_text("review @sr");
+        e.complete_path(dir.path()).unwrap();
+        e.insert('日');
+        e.complete_path(dir.path()).unwrap();
+        e.newline();
+        e.paste("a\nb");
+        assert_eq!(e.text(), "review @src/日本.rs\na b");
+        assert_eq!(e.visible_lines(1).1[0].text(), "a b");
+        assert_eq!(e.visible_lines(0), (0, vec![]));
+    }
 
     fn type_str(editor: &mut LineEditor, text: &str) {
         for c in text.chars() {

@@ -125,7 +125,11 @@ impl Runs {
             .store
             .list_agents()
             .map_err(|_| invalid("review list unavailable"))?;
-        agents.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        agents.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         Ok(agents)
     }
 
@@ -161,8 +165,12 @@ impl Runs {
         let findings = store
             .findings(id)
             .map_err(|_| invalid("findings unavailable"))?;
+        let (latest_turn, latest_outcome) = self
+            .latest_result(id)
+            .map_or((None, None), |(id, o)| (Some(id), o));
         let mut reviews = Vec::new();
         let mut reviews_incomplete = false;
+        let mut reviews_truncated = false;
         // Workspaces can contain unrelated agents. Only an explicit persisted
         // link to this exact attempt identifies an independent reviewer.
         for agent in agents
@@ -178,14 +186,24 @@ impl Runs {
                 }
             };
             if reviews.len() >= if compact { 1 } else { 16 } {
-                reviews_incomplete = true;
+                reviews_truncated = true;
                 break;
             }
-            let matches = review.diff.snapshot.as_ref() == Some(&link.snapshot);
+            let matches = review.diff.snapshot.as_ref() == Some(&link.snapshot)
+                && latest_turn.as_ref() == Some(link.reviewed_turn.as_ref().unwrap_or(&turn_id));
             match self.independent(agent, &link, matches, if compact { 512 } else { 4096 }) {
                 Ok(row) => reviews.push(row),
                 Err(_) => reviews_incomplete = true,
             }
+        }
+        let pinned = store
+            .latest_review(id)
+            .map_err(|_| invalid("latest review unavailable"))?;
+        match (pinned, reviews.first()) {
+            (None, None) => {}
+            (Some((reviewer, turn)), Some(row))
+                if row.agent_id == reviewer && row.reviewer_turn_id == turn => {}
+            _ => reviews_incomplete = true,
         }
         let paths = (compact && review.diff.snapshot.is_some() && review.diff.pages == 1)
             .then(|| paths(&review.diff).into_iter().map(str::to_owned).collect());
@@ -195,6 +213,8 @@ impl Runs {
         }
         Ok((
             ReviewStatus {
+                latest_turn,
+                latest_outcome,
                 agent_id: id.clone(),
                 turn_id,
                 snapshot: review.diff.snapshot,
@@ -202,6 +222,7 @@ impl Runs {
                 model_report: report,
                 reviews,
                 reviews_incomplete,
+                reviews_truncated,
                 open_findings: findings.iter().filter(|entry| !entry.resolved).count(),
                 findings: (!compact).then_some(findings),
                 checks: review.checks,

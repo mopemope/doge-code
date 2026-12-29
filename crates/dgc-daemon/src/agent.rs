@@ -2386,7 +2386,7 @@ impl AgentManager {
 
     /// One page of stored events, from a sequence cursor or the end of the log.
     pub fn events_page(&self, params: &AgentEventsParams) -> Result<Vec<AgentEvent>, AgentError> {
-        self.read_events(params, |history| match params.tail {
+        self.read_events(&params.agent_id, |history| match params.tail {
             Some(n) => history.tail(n.min(MAX_EVENTS_LIMIT), None),
             None => history.page(params.since_seq, params.clamped_limit()),
         })
@@ -2396,27 +2396,28 @@ impl AgentManager {
         &self,
         params: &AgentEventsParams,
     ) -> Result<Vec<AgentEvent>, AgentError> {
-        self.read_events(params, |history| {
+        self.read_events(&params.agent_id, |history| {
             history.tail(params.clamped_limit(), Some(params.since_seq))
         })
     }
 
+    pub(crate) fn review_events(&self, id: &AgentId) -> Result<Vec<AgentEvent>, AgentError> {
+        self.read_events(id, EventHistory::review_tail)
+    }
+
     fn read_events(
         &self,
-        params: &AgentEventsParams,
+        id: &AgentId,
         read: impl FnOnce(&EventHistory) -> Result<Vec<AgentEvent>, EventLogError>,
     ) -> Result<Vec<AgentEvent>, AgentError> {
-        self.load(&params.agent_id)?;
-        let slot = self.shared.log_slot(&params.agent_id);
+        self.load(id)?;
+        let slot = self.shared.log_slot(id);
         // Keep both generations stable while reading, without creating or
         // repairing logs merely because a client requested history.
         let _guard = lock(&slot);
-        self.load(&params.agent_id)?;
-        let history = EventHistory::open(
-            &self.shared.agent_dir(&params.agent_id),
-            params.agent_id.clone(),
-        )
-        .map_err(storage)?;
+        self.load(id)?;
+        let history =
+            EventHistory::open(&self.shared.agent_dir(id), id.clone()).map_err(storage)?;
         read(&history).map_err(storage)
     }
 

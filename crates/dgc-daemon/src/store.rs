@@ -42,6 +42,8 @@ struct CheckHistory {
 
 #[derive(serde::Deserialize, Serialize)]
 pub(crate) struct ReviewLink {
+    #[serde(default)]
+    pub reviewed_turn: Option<dgc_protocol::ids::TurnId>,
     pub target_id: AgentId,
     pub target_turn_id: dgc_protocol::ids::TurnId,
     pub reviewer_turn_id: dgc_protocol::ids::TurnId,
@@ -534,7 +536,21 @@ impl Store {
         id: &AgentId,
         link: &ReviewLink,
     ) -> Result<(), StoreError> {
+        // Pin the newest request on the target before starting the reviewer.
+        // A missing review (purged, interrupted write) must never revive an older approval.
+        self.put(
+            &self.process_dir(&link.target_id)?,
+            "latest-review",
+            &(id, &link.reviewer_turn_id),
+        )?;
         self.put(&self.process_dir(id)?, "review", link)
+    }
+
+    pub(crate) fn latest_review(
+        &self,
+        target: &AgentId,
+    ) -> Result<Option<(AgentId, dgc_protocol::ids::TurnId)>, StoreError> {
+        self.get(&self.process_dir(target)?, "latest-review")
     }
 
     pub(crate) fn review_link(&self, id: &AgentId) -> Result<Option<ReviewLink>, StoreError> {

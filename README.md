@@ -58,7 +58,7 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 11.
+or a purge in progress can take longer. This release uses socket protocol 13. Upgrade both ends and restart before using the stricter workflow and delivery checks.
 Protocol 11 adds paged review data, independent review sessions and
 queue controls. Protocol 10 added session approval availability.
 Every command that connects to the daemon requires the restart when upgrading
@@ -99,6 +99,60 @@ output to write. If that write detects the closed pipe, the exit status is 0
 even if the agent failed. The exit code conveys no agent status in that case.
 If `dgc script trust` detects a closed pipe while writing the preview, it exits
 with status 1 without recording trust.
+
+## Development tasks
+
+Run from a local Git checkout. The project is registered on demand. Each
+task starts a single Run on a new branch from committed HEAD. Uncommitted
+changes stay in place. Use `--base REF` for another starting point.
+In a managed worktree, dgc resolves the ref in that worktree, including
+`HEAD` and `HEAD~1`.
+`--worktree` makes the default explicit. Codex is the default provider.
+`--profile NAME`, `--provider claude`, `--model NAME` and `--plan` (planning
+prompt with Claude plan or Codex read-only) select launch settings.
+For Codex, `--effort minimal|low|medium|high|xhigh` sets reasoning effort
+for each turn. The provider decides which values the selected model supports.
+Omit it for provider defaults. In the new-agent form, choose Codex with
+Tab, edit the model field and cycle effort with Ctrl-E. Changing the provider
+or profile resets effort.
+
+```sh
+dgc dev --request-id bug-42 --check check "Fix the failing test"
+dgc task status TASK
+dgc task history TASK
+dgc task send TASK "Add a regression test"
+dgc script trust --workspace WS
+dgc task verify TASK check
+dgc task review TASK --provider claude
+dgc task wait TASK --timeout 10m
+dgc task retry TASK ATTEMPT
+dgc task create --from-agent AGENT "Continue from the committed fix"
+```
+
+Use the printed task, agent, workspace and attempt IDs. Repeat the same
+request ID and inputs for a lost launch receipt. Without an ID the CLI
+generates a new key. From-agent starts a fresh conversation at the clean
+source HEAD. Committed patches can span multiple pages. The original
+conversation and workspace are retained.
+Send resumes for one turn. Retry needs a failed original attempt and
+follows Run retry rules. History shows attempts and recent turns for the
+current attempt. Status, verify and review use the latest checkout.
+Review and verify launch asynchronously and never grant script trust.
+Check the diff and review output before acting. Use `attention` for requests.
+
+Task wait returns 0 for a successful stopped task with a current approved
+review, no open notes and all required checks passing. Repeat `--check` on
+dev to select required scripts (default `check`). Other results include
+1 for manual action, 3 for failure, 4 for permission, 5 for review, 6 for
+interruption and 124 for timeout. Wait follows one-shot follow-ups through
+provider shutdown. A permission request on a resumed session takes priority
+over a failed original attempt. The original failure still requires a retry.
+An idle manually resumed session needs user action.
+No command advances a workflow implicitly.
+This repository provides [dgc.json](dgc.json) and [workflow.toml](workflow.toml).
+Configure a non-auto, non-MCP developer profile for the workflow, then
+supply a task with `workflow run feature --file workflow.toml --prompt TEXT`
+and the project, base and request ID as described below.
 
 ## Daemon
 
@@ -455,10 +509,29 @@ Wait returns 0 for completion, 1 for an action or pause, 3 for failure, 4 for
 permission, 5 for review, 6 for interruption or cancellation and 124 for
 timeout. Manual confirmation remains invocation-only. Add a separate step
 with `require_review = true` or `require_integration = true` depending on
-one profile step. The former requires a successful independent review of
-the current snapshot and no open findings. It makes no judgment about the
-reviewer's prose. The latter requires a passing integration of the same
-attempts and committed heads. Neither submits work automatically.
+one profile step. Neither submits work automatically.
+
+- `require_review` requires the latest independent review of the current
+  turn and snapshot to succeed with no open findings. The final answer
+  must be a JSON object such as `{"verdict":"approved","findings":[]}`
+  (4096 bytes maximum). Free text, unfinished messages and malformed answers
+  are inconclusive. If the latest reviewer was purged or the review predates
+  the saved reviewer identity, request a new review.
+- `require_integration` requires a passing integration of the same attempts
+  and committed heads.
+
+Add `required_checks = ["lint", "test"]` to the integration step to require
+both scripts on the newest integration for these heads. An unsuccessful or
+missing latest follow-up blocks progression even when the original Run passed.
+`runs wait` still reports the original attempts.
+
+`review show` reports the model verdict separately from execution. For
+`changes_requested`, use `dgc review import REVIEWER --snapshot HASH` to
+copy up to 16 structured findings into private notes. Each needs severity
+(low, medium, high or critical), file, positive line number, description and
+reproduction. Identical notes on this snapshot are skipped. Resolve the notes
+and request a new review after fixing. No model verdict grants permission.
+Missing history, an incomplete review list or changed target requires inspection.
 
 ## Following GitHub delivery
 
@@ -471,7 +544,7 @@ dgc delivery show "$RUN"
 dgc delivery watch --repo owner/repo --pr 42 --base develop --through-merge --draft
 ```
 
-- The optional Run link is immutable. Only repository, number and base are
+- The optional Run link is immutable. A linked PR head must match the clean, stopped single task HEAD or a passing integration for the current attempts and commits. A mismatch returns 1 without creating a link. Only repository, number and base are
   recorded under `deliveries/`. Only local user clients can watch. The
   daemon receives no login data or comment bodies. GitHub operations are
   read-only. Review draft text as untrusted external input. Nothing is
@@ -509,6 +582,22 @@ Use Up/Down, Page Up/Down, Home/End and Left/Right to read the patch.
 `R` reloads, Esc returns. [Recorded example](docs/orchestrator/run-review-screen.txt).
 Restart an older daemon after upgrading to pick up the new methods.
 
+In this pane, use `c` to draft a line comment, `u` to undo, `s` then Enter
+to send the drafts and `v` to run a named trusted script. Use `m` with no
+drafts to send a follow-up to a stopped task. Press `C` (Codex) or `L`
+(Claude), then Enter to request an independent review. Esc cancels.
+Use `t` for review results and `R` for the current patch. Only the latest
+matching review with complete history is marked current. If sending a
+follow-up fails, check the logs before retrying. Press `m` to reopen the
+draft, or reload the patch with `R` first if it changed. Actions require
+a run agent with a complete snapshot.
+
+On an untracked filename, `f` loads the same preview as
+`dgc diff AGENT --file PATH --snapshot HASH`. Only a complete snapshot
+with a regular UTF-8 file up to 24 KiB and no NUL bytes includes the body.
+Preview lines are informational. Anchor comments to the filename.
+[Development session recording](docs/orchestrator/development-screen.txt).
+
 - `dgc workspace path WS` prints the active checkout path. `dgc show AGENT`
   includes the path and branch when available.
 - `dgc diff AGENT_OR_WS [--base REF] [--stat]` shows the current checkout in
@@ -544,7 +633,8 @@ This starts the named script asynchronously. Reload to inspect the latest
 check. Its private record includes the turn, script, command, directory,
 OS, architecture, shell, times, exit status and start/end snapshot hashes.
 Only an observed, uninterrupted exit 0 with matching start, end and current
-snapshots passes. A nonzero exit fails. Missing evidence, a stopped check,
+snapshots passes. The trusted `dgc.json` must also match the configuration
+used at launch, including when Git ignores that file. A nonzero exit fails. Missing evidence, a stopped check,
 an outdated snapshot and no check are distinct from a pass. A model's
 report never counts as verification.
 
@@ -1007,7 +1097,7 @@ Plan text is limited to 64 KiB.
 If Claude sent no plan text, the request still accepts approval or denial.
 
 - `dgc permit answer ID --choice 1=blue --choice 2=a --choice 2=b --other 3="green, but darker"`
-  answers a Claude question request. Use the 1-based question number and the
+  answers a Claude or Codex question request. Use the 1-based question number and the
   exact choice label. Each question needs an answer. Repeat `--choice` for a
   multi-select question. `--other` can accompany choices on a multi-select
   question or serve as the sole answer to either kind of question.
@@ -1029,7 +1119,7 @@ Requests stay pending until answered, cancelled by the provider, interrupted,
 or the daemon stops. A summary longer than 4 KiB is cut and ends with
 `…(truncated, N bytes total)`. The provider's payload is in
 `permit show ID --json` (`raw`, up to 64 KiB; larger payloads are replaced by
-`{"truncated":true}`). Claude's questions and plan text appear in the
+`{"truncated":true}`). Questions and Claude plan text appear in the
 structured `questions` and `body` fields. A Codex request for extra sandbox
 permissions (network access, file system paths) is listed with kind `other` and a
 `permissions: ...` summary; `allow` grants them for the turn,
@@ -1402,7 +1492,17 @@ agent or another agent keeps changing the checkout, confirmation can keep
 reporting “the state changed”. Interrupt or stop the source agent first. Pending
 permission dialogs wait while the handoff dialog is open.
 
-Sending: `i` focuses the input; `Enter` sends the line to the agent that was
+Press `z` in tree focus to expand the conversation. The stream highlights
+Markdown headings, bullets, quotes and fenced code in answers and progress.
+Codex plans and commentary are progress events, separate from final answers.
+
+In conversation input, Ctrl-N inserts a line break. Up to four lines are
+visible at once. Type `@src/ma` and press Ctrl-F to complete a local
+workspace path. Only the name is inserted. Multiple matches appear in the
+status bar. Completion skips symlinks, `.git`, whitespace and control
+characters and stops at 4096 directory entries. It is disabled remotely.
+
+Sending: `i` focuses the input. `Enter` sends the draft to the agent that was
 selected when you pressed `i` (the input title shows it: `→ agt_…xxxxxx TITLE`).
 An unsent draft belongs to the agent it was typed for: after `Esc`, selecting
 another agent shows that agent's own draft (empty if none) and never sends the
@@ -1428,6 +1528,13 @@ text stays with that removed agent and is not shown again.
 
 ### Permission dialog
 
+Codex `item/tool/requestUserInput` uses this dialog and `dgc permit answer`.
+Each question takes a single answer. Use Other for free text. Denying or
+cancelling returns no answers. dgc refuses secret or unsupported questions,
+including duplicate IDs, more than four questions, over eight choices per
+question or request parameters larger than 16 KiB. The provider can withdraw
+a request. dgc never picks an answer on a timer.
+
 The status bar counts pending approvals, questions and plans separately.
 Each running TUI sends a terminal bell once per pending request ID, including
 requests found at startup. Reconnecting does not ring again for the same ID.
@@ -1448,13 +1555,13 @@ request details. For Claude, Bash shows the command, file tools (Write, Edit,
 `notebook_path` or `path`, or the input as compact JSON. For Codex it shows the
 command, a file change summary, or the requested permissions. The provider's
 payload is in `dgc permit show ID --json` (`raw`, up to 64 KiB; larger payloads are
-replaced by `{"truncated":true}`). Claude questions and plan text are carried
+replaced by `{"truncated":true}`). Questions and Claude plan text are carried
 in the structured `questions` and `body` fields. A `↪` in the left margin marks
 a wrapped continuation.
 
 | Request | Approval or answer | Review controls |
 |---|---|---|
-| Claude question | `Enter` submits after every question has an answer. | `1`–`9` selects a single answer or moves the cursor in a multiple-choice question. `Space` toggles that choice. `Tab` / `Shift-Tab` moves between questions. `o` opens Other. |
+| Claude or Codex question | `Enter` submits after every question has an answer. | `1`–`9` selects a single answer or moves the cursor in a multiple-choice question. `Space` toggles that choice. `Tab` / `Shift-Tab` moves between questions. `o` opens Other. |
 | Claude plan | `a` approves this plan. | The escaped plan path, when present, appears before the body. A missing body shows `Claude sent no plan text`. A body capped at 64 KiB ends with a truncation notice. |
 | Other request | `a` allows once. Only requests supporting session approval show and accept `s`. | The daemon marks summaries it capped at 4 KiB. |
 
@@ -1787,6 +1894,12 @@ can probe an unconfigured provider with `--version`.
 - **M13** covers [integration history and verification](#roles-dependencies-and-integration).
 - **M14** covers [persistent workflow control and evidence gates](#workflows).
 - **M15** covers [read-only GitHub tracking](#following-github-delivery).
+
+- **M16** checks review verdicts, required tests and PR identity.
+
+- **M17** adds [development tasks](#development-tasks).
+
+- **M18** adds Codex questions, progress and [interactive review](docs/orchestrator/development-screen.txt).
 
 ## License
 

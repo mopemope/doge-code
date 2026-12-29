@@ -91,6 +91,8 @@ struct Step {
     require_review: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_integration: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_checks: Vec<String>,
     #[serde(default)]
     depends_on: Vec<String>,
 }
@@ -107,7 +109,13 @@ fn order<'a>(plan: &'a Definition, prompt: Option<&str>) -> CliResult<Vec<&'a St
     }
     let mut names = HashSet::new();
     for s in &plan.steps {
-        if !valid(&s.name)
+        if (!s.required_checks.is_empty() && !s.require_integration)
+            || s.required_checks.len() > 32
+            || s.required_checks
+                .iter()
+                .enumerate()
+                .any(|(i, c)| c.len() > 32 || !valid(c) || s.required_checks[..i].contains(c))
+            || !valid(&s.name)
             || !names.insert(&s.name)
             || [
                 s.profile.is_some(),
@@ -289,7 +297,7 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         }
     }
     let digest = format!("{:x}", hash.finalize());
-    let spec:Vec<_>=steps.iter().map(|s|json!({"name":s.name,"depends_on":s.depends_on,"script":s.script,"require_user":s.require_user,"require_review":s.require_review,"require_integration":s.require_integration,"profile":s.profile,"provider":providers.get(&s.name)})).collect();
+    let spec:Vec<_>=steps.iter().map(|s|json!({"name":s.name,"depends_on":s.depends_on,"script":s.script,"require_user":s.require_user,"require_review":s.require_review,"require_integration":s.require_integration,"required_checks":s.required_checks,"profile":s.profile,"provider":providers.get(&s.name)})).collect();
     let prompts: Vec<_> = steps
         .iter()
         .map(|s| s.prompt.as_ref().or(prompt.as_ref()))

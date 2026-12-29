@@ -13,6 +13,7 @@ assert sys.argv[1:4]==['api','--hostname','github.com']
 head='a'*40
 from pathlib import Path
 base=Path(sys.argv[0]).parent/'commit'
+if (base.parent/'head').exists(): head=(base.parent/'head').read_text()
 merge=base.read_text() if base.exists() else 'b'*40
 merged=key=='merged'
 sha=merge if merged else head
@@ -79,6 +80,31 @@ fn m15_delivery_checks_both_revisions_and_links_run() {
     let r = parallel_start(&a, &project, "delivery");
     let run = r["id"].as_str().unwrap();
     let page = parallel_wait(&a, run, &["succeeded", "succeeded"]);
+    let folder = a.env.dir.path().join("mock-gh");
+    fs::create_dir_all(&folder).unwrap();
+    let ws = page["tasks"][0]["workspace_id"].as_str().unwrap();
+    let path = PathBuf::from(stdout(&a.run(&["workspace", "path", ws])).trim());
+    fs::write(
+        path.join("dgc.json"),
+        r#"{"version":1,"scripts":{"ok":{"command":"exit 0"}}}"#,
+    )
+    .unwrap();
+    git(&path, &["add", "."]);
+    git(&path, &["commit", "-qm", "add script"]);
+    assert_success(&a.run(&["script", "trust", "--workspace", ws, "--yes"]));
+    let linked = json(&a.run(&[
+        "--json",
+        "runs",
+        "integrate",
+        run,
+        "--branch",
+        "linked",
+        "--script",
+        "ok",
+        "--wait",
+    ]));
+    let head = linked["integrations"][0]["head"].as_str().unwrap();
+    fs::write(folder.join("head"), head).unwrap();
     let green = json(&watch(&a, "green", &["--run", run]));
     assert_eq!(green["event"], "pull_request");
     assert_eq!(green["passed"], 2);
@@ -88,14 +114,10 @@ fn m15_delivery_checks_both_revisions_and_links_run() {
     assert_eq!(link["link"]["pr"], 12);
     let merged = json(&watch(&a, "merged", &["--run", run]));
     assert_eq!(merged["sha"], "b".repeat(40));
-    assert_eq!(merged["head"], "a".repeat(40));
+    assert_eq!(merged["head"], head);
     assert_eq!(merged["event"], "push");
     assert_eq!(merged["candidates"].as_array().unwrap().len(), 0);
-    fs::write(
-        a.env.dir.path().join("mock-gh/commit"),
-        page["base_commit"].as_str().unwrap(),
-    )
-    .unwrap();
+    fs::write(a.env.dir.path().join("mock-gh/commit"), head).unwrap();
     let local = json(&watch(&a, "merged", &["--run", run]));
     assert_eq!(local["candidates"].as_array().unwrap().len(), 2, "{local}");
 }
@@ -134,4 +156,19 @@ fn m15_delivery_incomplete_or_failed_is_never_green() {
     let failed = watch(&a, "offline", &[]);
     assert!(!failed.status.success());
     assert!(!stderr(&failed).contains("raw provider"));
+}
+#[test]
+fn m16_delivery_rejects_unrelated_head() {
+    let a = AgentEnv::new("claude_turn", None);
+    let project = parallel_project(&a);
+    let r = parallel_start(&a, &project, "identity");
+    let id = r["id"].as_str().unwrap();
+    parallel_wait(&a, id, &["succeeded", "succeeded"]);
+    let out = watch(&a, "green", &["--run", id]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["state"],
+        "head_mismatch"
+    );
+    assert!(json(&a.run(&["--json", "delivery", "show", id]))["link"].is_null());
 }

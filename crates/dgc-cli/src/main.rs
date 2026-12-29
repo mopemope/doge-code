@@ -27,6 +27,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start one development task in a managed worktree.
+    Dev(commands::dev::Dev),
+    /// Inspect and continue a development task.
+    Task {
+        #[command(subcommand)]
+        command: commands::dev::Task,
+    },
     /// Observe GitHub PRs, checks and post-merge builds.
     Delivery {
         #[command(subcommand)]
@@ -140,6 +147,8 @@ async fn main() -> ExitCode {
                     | Command::Doctor(_)
                     | Command::Storage(_)
                     | Command::Status { storage: true }
+                    | Command::Dev(_)
+                    | Command::Task { .. }
                     | Command::Project { .. }
                     | Command::Delivery { .. }
                     | Command::Workflow { .. }
@@ -154,6 +163,8 @@ async fn main() -> ExitCode {
         }
     }
     let result = match cli.command {
+        Some(Command::Dev(args)) => commands::dev::start(args, None, cli.json).await,
+        Some(Command::Task { command }) => commands::dev::task(command, cli.json).await,
         None | Some(Command::Tui) => run_tui(cli.json).await,
         Some(Command::Status { storage }) => {
             commands::monitor::overview(false, storage, cli.json).await

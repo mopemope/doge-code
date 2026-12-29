@@ -141,6 +141,7 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         } => (
             RUN_START,
             serde_json::to_value(StartRun {
+                development: None,
                 profile,
                 depends_on,
                 workflow_digest: None,

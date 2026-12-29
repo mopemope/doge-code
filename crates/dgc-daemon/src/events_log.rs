@@ -107,6 +107,32 @@ impl EventHistory {
         Ok((first_page, self.tail(limit, None)?))
     }
 
+    /// Internal review needs the complete latest turn even if the start
+    /// falls outside an RPC page. Scan both retained generations once,
+    /// keeping the normal page for the original attempt's report.
+    pub(crate) fn review_tail(&self) -> Result<Vec<AgentEvent>, EventLogError> {
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        let mut started = false;
+        let mut done = false;
+        for path in [&self.current, &self.rotated] {
+            for_each_event_reverse(path, &self.agent_id, u64::MAX, |event, len| {
+                started |= matches!(event.kind, EventKind::TurnStarted);
+                bytes += len + 1;
+                events.push(event);
+                done = started
+                    && (events.len() >= dgc_protocol::methods::MAX_EVENTS_LIMIT as usize
+                        || bytes >= MAX_EVENTS_PAGE_BYTES);
+                !done
+            })?;
+            if done {
+                break;
+            }
+        }
+        events.reverse();
+        Ok(events)
+    }
+
     pub(crate) fn tail(
         &self,
         limit: u32,

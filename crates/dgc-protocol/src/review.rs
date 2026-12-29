@@ -39,6 +39,9 @@ pub struct Diff {
     pub staged: String,
     pub unstaged: String,
     pub untracked: Vec<String>,
+    /// Small UTF-8 untracked file explicitly requested by literal name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
     pub truncated: bool,
     /// Absent when Git output or untracked content cannot be fully checked.
     pub snapshot: Option<String>,
@@ -151,6 +154,8 @@ pub struct Note {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Feedback {
+    #[serde(default)]
+    pub message: Option<String>,
     pub agent_id: AgentId,
     pub snapshot: String,
     pub notes: Vec<Note>,
@@ -229,6 +234,8 @@ pub struct Finding {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndependentReview {
+    pub verdict: String,
+    pub issues: Vec<ReviewIssue>,
     pub agent_id: AgentId,
     pub target_id: AgentId,
     pub target_turn_id: TurnId,
@@ -243,6 +250,8 @@ pub struct IndependentReview {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewStatus {
+    pub latest_turn: Option<TurnId>,
+    pub latest_outcome: Option<TurnOutcome>,
     pub agent_id: AgentId,
     pub turn_id: TurnId,
     pub snapshot: Option<String>,
@@ -250,6 +259,9 @@ pub struct ReviewStatus {
     pub model_report: Option<String>,
     pub reviews: Vec<IndependentReview>,
     pub reviews_incomplete: bool,
+    /// Older records were omitted after the newest reviews were read successfully.
+    #[serde(default)]
+    pub reviews_truncated: bool,
     pub findings: Option<Vec<Finding>>,
     pub open_findings: usize,
     pub checks: Vec<CheckSummary>,
@@ -270,4 +282,36 @@ pub struct RunComparison {
     pub tasks: Vec<ComparisonRow>,
     pub overlaps: std::collections::BTreeMap<String, Vec<crate::ids::TaskId>>,
     pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewIssue {
+    pub severity: String,
+    pub file: String,
+    pub line: u32,
+    pub description: String,
+    pub reproduction: String,
+}
+impl ReviewIssue {
+    pub fn note(&self) -> String {
+        format!(
+            "[{}] {}:{} {} ({})",
+            self.severity, self.file, self.line, self.description, self.reproduction
+        )
+    }
+}
+impl ReviewStatus {
+    pub fn approved(&self) -> bool {
+        self.latest_outcome == Some(TurnOutcome::Succeeded)
+            && self.snapshot.is_some()
+            && self.open_findings == 0
+            && !self.reviews_incomplete
+            && self.reviews.first().is_some_and(|r| {
+                r.matches_snapshot
+                    && r.verdict == "approved"
+                    && r.outcome == Some(TurnOutcome::Succeeded)
+                    && r.state == crate::model::AgentState::Stopped
+            })
+    }
 }

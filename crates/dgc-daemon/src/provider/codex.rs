@@ -60,6 +60,8 @@
 //!   - `shutdown` answers pending MCP elicitations with `cancel` before
 //!     closing stdin.
 //! - Event mapping (server → [`ProviderEvent`]):
+//!   - Plans and commentary/partial answers emit Progress. Questions
+//!     use the active thread and turn. Secret or unsupported forms are refused.
 //!   - `item/agentMessage/delta` text is aggregated per `itemId` and emitted
 //!     on `item/completed` as `AssistantText { final_: true }` (the item's
 //!     own `text` unless the buffer was split). A message that never
@@ -116,6 +118,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+mod interactive;
 use dgc_protocol::event::{EventKind, TurnOutcome};
 use dgc_protocol::model::{Decision, PermissionKind, ProviderKind};
 use dgc_protocol::{MAX_EVENT_TEXT_BYTES, chunk_text, truncate_summary};
@@ -405,6 +408,7 @@ enum ApprovalRequest {
     },
     /// MCP tool approval, answered with an action and no form content.
     Elicitation,
+    Questions(Vec<String>),
 }
 
 impl Approval {
@@ -423,7 +427,9 @@ impl Approval {
             ApprovalRequest::Decision { offered } => offered
                 .as_ref()
                 .is_none_or(|offered| offered.iter().any(|d| d == decision)),
-            ApprovalRequest::Permissions { .. } | ApprovalRequest::Elicitation => false,
+            ApprovalRequest::Permissions { .. }
+            | ApprovalRequest::Elicitation
+            | ApprovalRequest::Questions(_) => false,
         }
     }
 
@@ -449,6 +455,7 @@ impl Approval {
                 }
                 Decision::Deny => wire::permissions_grant(&self.server_id, &json!({}), "turn"),
             },
+            ApprovalRequest::Questions(_) => json!({"id":self.server_id,"result":{"answers":{}}}),
             ApprovalRequest::Elicitation => match d {
                 Decision::Allow | Decision::AllowForSession => {
                     wire::elicitation(&self.server_id, "accept")
@@ -474,6 +481,7 @@ struct ToolItem {
 
 /// Agent message text aggregated from deltas.
 struct Message {
+    progress: bool,
     item_id: String,
     turn_id: String,
     text: String,
@@ -554,7 +562,13 @@ impl State {
         self.messages = kept;
         flushed
             .into_iter()
-            .flat_map(|message| text_events(&message.text, false))
+            .flat_map(|message| {
+                if message.progress {
+                    interactive::progress(&message.text)
+                } else {
+                    text_events(&message.text, false)
+                }
+            })
             .collect()
     }
 
@@ -644,6 +658,7 @@ struct CodexSession {
     reader: Option<JoinHandle<()>>,
     shutting_down: Arc<AtomicBool>,
     next_id: u64,
+    effort: Option<String>,
     thread_id: String,
 }
 
@@ -679,11 +694,20 @@ impl CodexSession {
             shutting_down,
             next_id: 0,
             thread_id: String::new(),
+            effort: None,
         }
     }
 
     /// Handshake, then start or resume the thread.
     async fn open(&mut self, spec: &AgentSpec, policy: Policy) -> Result<(), ProviderError> {
+        if spec
+            .effort
+            .as_deref()
+            .is_some_and(|v| !dgc_protocol::model::valid_effort(v))
+        {
+            return Err(ProviderError::Protocol("invalid reasoning effort".into()));
+        }
+        self.effort = spec.effort.clone();
         self.call(Rpc::Initialize, wire::initialize_params())
             .await?;
         self.shared
@@ -807,7 +831,10 @@ impl ProviderSession for CodexSession {
         text: &'a str,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
         Box::pin(async move {
-            let params = json!({"threadId": self.thread_id, "input": wire::text_input(text)});
+            let mut params = json!({"threadId": self.thread_id, "input": wire::text_input(text)});
+            if let Some(effort) = &self.effort {
+                params["effort"] = json!(effort);
+            }
             self.shared.state().local_turn = turn_id;
             self.call(Rpc::TurnStart(StartEvidence::Awaiting), params)
                 .await
@@ -930,7 +957,7 @@ impl ProviderSession for CodexSession {
         response: PermissionResponse,
     ) -> BoxFut<'a, Result<(), ProviderError>> {
         Box::pin(async move {
-            if response.answers.is_some() || response.message.is_some() {
+            if response.message.is_some() {
                 return Err(ProviderError::Protocol(
                     "invalid Codex permission response".to_owned(),
                 ));
@@ -947,12 +974,10 @@ impl ProviderSession for CodexSession {
                             "session approval unavailable".into(),
                         ));
                     }
-                    let approval = state
-                        .approvals
-                        .remove(provider_request_id)
-                        .ok_or(ProviderError::PermissionNotFound)?;
+                    let reply = interactive::reply(pending, &response)?;
+                    state.approvals.remove(provider_request_id);
                     drop(state);
-                    Ok(approval.answer(response.decision).to_string())
+                    Ok(reply.to_string())
                 })
                 .await
         })
@@ -972,7 +997,10 @@ impl ProviderSession for CodexSession {
             let approvals = std::mem::take(&mut self.shared.state().approvals);
             let cancel_elicitations = async {
                 for approval in approvals.into_values() {
-                    if matches!(approval.request, ApprovalRequest::Elicitation) {
+                    if matches!(
+                        approval.request,
+                        ApprovalRequest::Elicitation | ApprovalRequest::Questions(_)
+                    ) {
                         self.shared.write(&approval.cancel()).await?;
                     }
                 }
@@ -1272,16 +1300,30 @@ fn notification(state: &mut State, method: &str, params: &Value) -> Vec<Provider
             }
             Vec::new()
         }
+        // The actor attributes untagged events to its active local turn.
+        // Only publish item text or mutate buffers for this exact provider turn.
+        "item/started"
+        | "item/agentMessage/delta"
+        | "item/completed"
+        | "thread/tokenUsage/updated"
+        | "turn/plan/updated"
+            if state.thread_id.is_none()
+                || state.current_turn.is_none()
+                || params["threadId"].as_str() != state.thread_id.as_deref()
+                || params["turnId"].as_str() != state.current_turn.as_deref() =>
+        {
+            Vec::new()
+        }
+        "turn/plan/updated" => interactive::plan(params),
         "turn/started" | "turn/completed" => turn_notification(state, method, params),
         "item/started" => item_started(state, params),
         "item/agentMessage/delta" => message_delta(state, params),
         "item/completed" => item_completed(state, params),
         "thread/tokenUsage/updated" => {
-            if let Some(turn_id) = params["turnId"].as_str()
-                && state.current_turn.as_deref() == Some(turn_id)
-            {
-                state.usage = Some((turn_id.to_owned(), params["tokenUsage"].clone()));
-            }
+            state.usage = state
+                .current_turn
+                .clone()
+                .map(|turn| (turn, params["tokenUsage"].clone()));
             Vec::new()
         }
         "error" => {
@@ -1329,6 +1371,13 @@ fn notification(state: &mut State, method: &str, params: &Value) -> Vec<Provider
     }
 }
 
+fn is_progress(item: &Value) -> bool {
+    matches!(
+        item["phase"].as_str(),
+        Some("commentary" | "partial_answer")
+    )
+}
+
 fn item_started(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
     let item = &params["item"];
     let (Some(item_id), Some(turn_id)) = (item["id"].as_str(), params["turnId"].as_str()) else {
@@ -1340,6 +1389,7 @@ fn item_started(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
             // here, so its text does not run into this one.
             let events = state.flush_messages(|message| message.item_id != item_id);
             state.messages.push(Message {
+                progress: is_progress(item),
                 item_id: item_id.to_owned(),
                 turn_id: turn_id.to_owned(),
                 text: String::new(),
@@ -1392,6 +1442,7 @@ fn message_delta(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
         Some(index) => index,
         None => {
             state.messages.push(Message {
+                progress: false,
                 item_id: item_id.to_owned(),
                 turn_id: params["turnId"].as_str().unwrap_or("").to_owned(),
                 text: String::new(),
@@ -1406,7 +1457,12 @@ fn message_delta(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
         return Vec::new();
     }
     message.chunked = true;
-    text_events(&std::mem::take(&mut message.text), false)
+    let text = std::mem::take(&mut message.text);
+    if message.progress {
+        interactive::progress(&text)
+    } else {
+        text_events(&text, false)
+    }
 }
 
 fn item_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
@@ -1421,14 +1477,20 @@ fn item_completed(state: &mut State, params: &Value) -> Vec<ProviderEvent> {
                 .iter()
                 .position(|m| m.item_id == item_id)
                 .map(|index| state.messages.remove(index));
+            let progress = is_progress(item) || buffered.as_ref().is_some_and(|m| m.progress);
             let text = match (buffered, item["text"].as_str()) {
                 (Some(message), _) if message.chunked => message.text,
                 (_, Some(text)) => text.to_owned(),
                 (Some(message), None) => message.text,
                 (None, None) => String::new(),
             };
-            text_events(&text, true)
+            if progress {
+                interactive::progress(&text)
+            } else {
+                text_events(&text, true)
+            }
         }
+        Some("plan") => interactive::progress(item["text"].as_str().unwrap_or("")),
         Some("commandExecution") => {
             state.items.remove(item_id);
             let status = item["status"].as_str().unwrap_or("unknown");
@@ -1596,7 +1658,13 @@ async fn server_request(
     id: &Value,
     params: &Value,
 ) -> Vec<ProviderEvent> {
+    let questions = (method == "item/tool/requestUserInput")
+        .then(|| interactive::questions(params))
+        .flatten();
     let (kind, tool_summary) = match method {
+        "item/tool/requestUserInput" if questions.is_some() => {
+            (PermissionKind::Question, Some("Codex questions".into()))
+        }
         "item/commandExecution/requestApproval" => (PermissionKind::Command, None),
         "item/fileChange/requestApproval" => (PermissionKind::FileChange, None),
         "item/permissions/requestApproval" => (PermissionKind::Other, None),
@@ -1620,7 +1688,9 @@ async fn server_request(
         }
     };
     let provider_request_id = id.to_string();
+    let (ids, questions) = questions.map(|(ids, q)| (ids, Some(q))).unwrap_or_default();
     let request = match kind {
+        PermissionKind::Question => ApprovalRequest::Questions(ids),
         PermissionKind::Tool => ApprovalRequest::Elicitation,
         PermissionKind::Other => ApprovalRequest::Permissions {
             requested: params["permissions"].clone(),
@@ -1644,8 +1714,17 @@ async fn server_request(
         } else {
             turn_id
         };
-        let active = kind != PermissionKind::Tool
-            || (turn_id.is_some() && turn_id == state.current_turn.as_deref());
+        let current = turn_id.is_some() && turn_id == state.current_turn.as_deref();
+        let active = match kind {
+            PermissionKind::Tool => current,
+            PermissionKind::Question => {
+                current
+                    && state.thread_id.is_some()
+                    && params["threadId"].as_str() == state.thread_id.as_deref()
+                    && !state.approvals.contains_key(&provider_request_id)
+            }
+            _ => true,
+        };
         let approval = Approval {
             thread_id: params["threadId"].as_str().map(str::to_owned),
             server_id: id.clone(),
@@ -1681,6 +1760,7 @@ async fn server_request(
                 summary: truncate_summary(&summary),
                 raw: params.clone(),
                 details: super::PermissionDetails {
+                    questions,
                     session_scope,
                     ..Default::default()
                 },
@@ -1912,6 +1992,10 @@ mod tests {
         {
             let mut msg = serde_json::from_str::<Value>(line).unwrap()["msg"]["params"].take();
             msg["turnId"] = json!("first");
+            // The production handshake establishes the thread before any samples.
+            state
+                .thread_id
+                .get_or_insert_with(|| msg["threadId"].as_str().unwrap().to_owned());
             for _ in 0..2 {
                 notification(&mut state, "thread/tokenUsage/updated", &msg);
             }
@@ -2004,6 +2088,48 @@ mod tests {
         assert_eq!(decision(Decision::Deny), "cancel");
     }
 
+    #[test]
+    fn delivery_review_other_turn_items_cannot_supply_an_answer() {
+        let mut s = State {
+            thread_id: Some("thread".into()),
+            current_turn: Some("turn".into()),
+            ..Default::default()
+        };
+        for params in [
+            json!({"threadId":"thread"}),
+            json!({"turnId":"turn"}),
+            json!({}),
+        ] {
+            let mut msg = params;
+            msg["item"] =
+                json!({"type":"agentMessage","id":"m","phase":"final_answer","text":"old"});
+            assert!(notification(&mut s, "item/completed", &msg).is_empty());
+        }
+        for (thread, turn) in [("other", "turn"), ("thread", "other")] {
+            let params = json!({"threadId":thread,"turnId":turn,"itemId":"m","delta":"old","item":{"type":"agentMessage","id":"m","phase":"final_answer","text":"old"}});
+            for method in ["item/started", "item/agentMessage/delta", "item/completed"] {
+                assert!(notification(&mut s, method, &params).is_empty());
+                assert!(s.messages.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn m18_long_commentary_stays_out_of_answers() {
+        let mut s = State::default();
+        let params =
+            json!({"turnId":"t","item":{"type":"agentMessage","phase":"commentary","id":"m"}});
+        item_started(&mut s, &params);
+        let events = message_delta(
+            &mut s,
+            &json!({"itemId":"m","delta":"x".repeat(MAX_MESSAGE_BUFFER_BYTES)}),
+        );
+        assert!(!events.is_empty());
+        assert!(
+            events
+                .iter()
+                .all(|e| matches!(e, ProviderEvent::Event(EventKind::Progress { .. })))
+        );
+    }
     #[test]
     fn a_huge_completed_message_is_split_into_bounded_events() {
         let text = "c".repeat(2 * 1024 * 1024);

@@ -67,6 +67,7 @@ fn fake_adapter_at(path: &Path) -> ClaudeAdapter {
 
 fn spec(dir: &TempDir, model: Option<&str>, resume: Option<&str>) -> AgentSpec {
     AgentSpec {
+        effort: None,
         agent_id: AgentId::generate(),
         cwd: dir.path().to_path_buf(),
         model: model.map(str::to_owned),

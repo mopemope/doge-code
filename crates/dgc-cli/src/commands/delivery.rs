@@ -327,7 +327,10 @@ impl Watch {
         if workflows != self.workflows(target, event, branch).await? || p != self.pull().await? {
             return Ok(json!({"state":"changed","sha":target}));
         }
-        let local:Value=connect().await?.call(DELIVERY,&json!({"run":self.run,"link":{"repo":self.repo,"pr":self.pr,"base":self.base},"merge":merged.then_some(target)})).await?;
+        let local:Value=connect().await?.call(DELIVERY,&json!({"run":self.run,"link":{"repo":self.repo,"pr":self.pr,"base":self.base},"head":p["headRefOid"],"merge":merged.then_some(target)})).await?;
+        if local["matched"] == false {
+            result["state"] = json!("head_mismatch");
+        }
         result["candidates"] = local["candidates"].clone();
         Ok(result)
     }
@@ -341,6 +344,7 @@ impl Watch {
             }
             let state = r["state"].as_str().ok_or("unknown delivery status")?;
             match state {
+                "head_mismatch" => return Ok(ExitCode::from(1)),
                 "failed" => return Ok(ExitCode::from(3)),
                 "review" => return Ok(ExitCode::from(5)),
                 "passed" if self.once || previous == r => return Ok(ExitCode::SUCCESS),

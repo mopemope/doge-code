@@ -499,6 +499,7 @@ pub fn permission_details(permission: &PendingPermission) -> String {
 /// are indented by four spaces, so every event starts with `[`.
 pub fn event_line(event: &AgentEvent) -> String {
     let body = match &event.kind {
+        EventKind::Progress { text } => format!("progress: {text}"),
         EventKind::TurnStarted => "turn started".to_owned(),
         EventKind::AssistantText { text, final_: true } => format!("assistant: {text}"),
         EventKind::AssistantText {

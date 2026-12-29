@@ -511,7 +511,21 @@ impl Runs {
         let (target, start, reply) = match feedback {
             Some((p, reply)) => {
                 let (workspace, target, diff) = self.checked(id, &p.snapshot).await?;
-                let prompt = review::comments(&diff, &p.notes)?;
+                let prompt = match &p.message {
+                    Some(text)
+                        if p.notes.is_empty()
+                            && !text.trim().is_empty()
+                            && text.len() <= 32 * 1024 =>
+                    {
+                        text.clone()
+                    }
+                    Some(_) => {
+                        return Err(invalid(
+                            "expected a non-empty follow-up up to 32 KiB without notes",
+                        ));
+                    }
+                    None => review::comments(&diff, &p.notes)?,
+                };
                 (
                     target,
                     Start::Review {
@@ -560,6 +574,10 @@ impl Runs {
                     }
                 ) || !a.stop_confirmed
                     || a.stop_requested
+                    || !matches!(
+                        self.latest_result(&a.agent_id),
+                        Some((_, Some(TurnOutcome::Succeeded)))
+                    )
                 {
                     return Err(invalid("prerequisite must succeed and stop"));
                 }
@@ -655,6 +673,30 @@ impl Runs {
             parent_id: None,
             mcp: false,
         };
+        if let Some(dev) = &p.development {
+            super::integration::validate(&dev.checks)?;
+            if p.tasks.len() != 1 || dev.checks.is_empty() {
+                return Err(invalid("development needs one task and at least one check"));
+            }
+            template.model = dev.model.clone();
+            if let Some(effort) = &dev.effort {
+                if p.provider != dgc_protocol::model::ProviderKind::Codex
+                    || !dgc_protocol::model::valid_effort(effort)
+                {
+                    return Err(invalid("invalid Codex reasoning effort"));
+                }
+                template.labels.insert("dgc.effort".into(), effort.clone());
+            }
+            if dev.plan {
+                template.mode = Some(
+                    match p.provider {
+                        dgc_protocol::model::ProviderKind::Claude => "plan",
+                        dgc_protocol::model::ProviderKind::Codex => "read-only",
+                    }
+                    .into(),
+                );
+            }
+        }
         self.agents.resolve_target(&mut template)?;
         template.profile = None;
         template
@@ -696,6 +738,7 @@ impl Runs {
             .collect();
         let mut run = AgentManager::new_run(&p.request_id, inputs);
         run.origin = Some(RunOrigin {
+            development: p.development,
             depends_on: p.depends_on,
             profile: p.profile,
             workflow_digest: p.workflow_digest,
@@ -893,6 +936,7 @@ fn replay(run: &Run, p: &StartRun) -> Result<RunId, RpcError> {
     if run.origin.as_ref().is_some_and(|o| {
         o.project_id == p.project_id
             && o.base == p.base
+            && o.development == p.development
             && o.profile == p.profile
             && o.depends_on == p.depends_on
             && o.workflow_digest == p.workflow_digest

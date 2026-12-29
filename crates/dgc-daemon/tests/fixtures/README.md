@@ -619,3 +619,11 @@ app-server 生成スキーマに基づき、次のどちらかで `rate_limited`
 | 通知 `turn/started`, `item/agentMessage/delta`, `item/started`, `item/completed`, `turn/completed`, `error`, `account/rateLimits/updated` | すべて確認。`account/rateLimits/updated` は毎応答出る。使用量は `thread/tokenUsage/updated` |
 | サーバー要求 id | 予想に記載なし。**0 から始まり dgc の要求 id と番号空間が別** |
 | `thread/resume{threadId}` | 確認。`excludeTurns:true` 推奨（無いと deprecationNotice） |
+
+## M18 Codex 対話
+
+`codex/scenarios/interactive.jsonl` は 0.173.0 の開始手順と
+[App Server](https://learn.chatgpt.com/docs/app-server)、
+[質問の型](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/request_user_input.rs)
+に基づく合成シナリオ。effort、計画、途中報告、秘密入力拒否、通常の単一選択、最終応答を確認する。
+実サービスでの追加計測は未実施。

@@ -5,7 +5,7 @@ use dgc_protocol::{
     event::TurnOutcome,
     ids::{AttemptId, ProjectId, RunId, WorkspaceId},
     methods::AgentIdParams,
-    model::{AgentState, ProviderKind},
+    model::ProviderKind,
     review::{Verdict, Verify},
     rpc::{INVALID_STATE, RpcError},
     run::{AttemptStatus, Run, RunAction, StartRun},
@@ -24,6 +24,8 @@ pub(super) struct Step {
     require_user: bool,
     require_review: bool,
     require_integration: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_checks: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Flow {
@@ -97,7 +99,13 @@ impl Flow {
         }
         for (i, s) in self.steps.iter().enumerate() {
             let prior = &self.steps[..i];
-            if !valid(&s.name)
+            if (!s.required_checks.is_empty() && !s.require_integration)
+                || s.required_checks.len() > 32
+                || s.required_checks
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| c.len() > 32 || !valid(c) || s.required_checks[..i].contains(c))
+                || !valid(&s.name)
                 || prior.iter().any(|p| p.name == s.name)
                 || s.depends_on
                     .iter()
@@ -133,7 +141,7 @@ impl Flow {
     }
 }
 pub(super) enum Gate {
-    Integration(RunId, WorkspaceId),
+    Integration(RunId, WorkspaceId, Vec<String>),
     Snapshot(RunId, dgc_protocol::ids::AgentId, String, Option<String>),
 }
 impl Runs {
@@ -146,8 +154,11 @@ impl Runs {
         let mut checked = false;
         for gate in gates {
             let ok = match gate {
-                Gate::Integration(run, ws) if p.depends_on.contains(run) => {
-                    self.integration_gate(run, &p.project_id).await?.as_ref() == Some(ws)
+                Gate::Integration(run, ws, required) if p.depends_on.contains(run) => {
+                    self.integration_gate(run, &p.project_id, required)
+                        .await?
+                        .as_ref()
+                        == Some(ws)
                 }
                 Gate::Snapshot(run, agent, snapshot, script) if p.depends_on.contains(run) => {
                     let report = self
@@ -160,15 +171,7 @@ impl Runs {
                                     && &c.snapshot == snapshot
                                     && c.verdict == Verdict::Passed
                             }),
-                            None => {
-                                report.open_findings == 0
-                                    && !report.reviews_incomplete
-                                    && report.reviews.iter().any(|r| {
-                                        r.matches_snapshot
-                                            && r.outcome == Some(TurnOutcome::Succeeded)
-                                            && r.state == AgentState::Stopped
-                                    })
-                            }
+                            None => report.approved(),
                         }
                 }
                 _ => continue,
@@ -312,12 +315,14 @@ impl Runs {
         &self,
         run: &RunId,
         project: &ProjectId,
+        required: &[String],
     ) -> Result<Option<WorkspaceId>, RpcError> {
         let heads = match self.prerequisites(project, std::slice::from_ref(run)).await {
             Ok(v) => v,
             Err(_) => return Ok(None),
         };
         let mut after = None;
+        let mut latest = None;
         loop {
             let result = self
                 .integrations(integration::Query {
@@ -327,13 +332,22 @@ impl Runs {
                 })
                 .await?;
             let row = &result["integrations"][0];
-            if row["passed"] == true && row["heads"] == json!(heads) {
-                return Ok(serde_json::from_value(row["workspace_id"].clone()).ok());
+            if row["heads"] == json!(heads) {
+                latest = if row["passed"] == true
+                    && required.iter().all(|n| {
+                        row["scripts"]
+                            .as_array()
+                            .is_some_and(|scripts| scripts.iter().any(|s| s == n))
+                    }) {
+                    serde_json::from_value(row["workspace_id"].clone()).ok()
+                } else {
+                    None
+                };
             }
             after = serde_json::from_value(result["next"].clone())
                 .map_err(|_| invalid("integration cursor unavailable"))?;
             if after.is_none() {
-                return Ok(None);
+                return Ok(latest);
             }
         }
     }
@@ -384,6 +398,7 @@ impl Runs {
                 let id = if let Some(input) = &input {
                     self.reserve(
                         StartRun {
+                            development: None,
                             project_id: f.project.clone(),
                             request_id: key,
                             base: pinned.clone(),
@@ -467,7 +482,17 @@ impl Runs {
                 row["status"] = json!(a.status);
                 if a.status == AttemptStatus::Succeeded {
                     if a.attempt.stop_confirmed && !a.attempt.stop_requested && t.slot.is_none() {
-                        ready.insert(s.name.clone(), vec![id]);
+                        match self
+                            .latest_result(&a.attempt.agent_id)
+                            .and_then(|(_, outcome)| outcome)
+                        {
+                            Some(TurnOutcome::Succeeded) => {
+                                ready.insert(s.name.clone(), vec![id]);
+                            }
+                            Some(TurnOutcome::Failed) => row["status"] = json!("failed"),
+                            Some(TurnOutcome::Interrupted) => row["status"] = json!("interrupted"),
+                            _ => row["status"] = json!("needs_review"),
+                        }
                     } else {
                         row["status"] = json!("awaiting_stop");
                     }
@@ -496,8 +521,15 @@ impl Runs {
                 let agent = a.agent_id;
                 row["agent_id"] = json!(agent);
                 if s.require_integration {
-                    if let Some(ws) = self.integration_gate(run, &f.project).await? {
-                        gates.push(Gate::Integration(run.clone(), ws.clone()));
+                    if let Some(ws) = self
+                        .integration_gate(run, &f.project, &s.required_checks)
+                        .await?
+                    {
+                        gates.push(Gate::Integration(
+                            run.clone(),
+                            ws.clone(),
+                            s.required_checks.clone(),
+                        ));
                         row["workspace_id"] = json!(ws);
                         row["status"] = json!("passed");
                         ready.insert(s.name.clone(), deps);
@@ -511,14 +543,7 @@ impl Runs {
                     row["snapshot"] = json!(report.snapshot);
                     if s.require_review {
                         row["open_findings"] = json!(report.open_findings);
-                        if report.open_findings == 0
-                            && !report.reviews_incomplete
-                            && report.reviews.iter().any(|r| {
-                                r.matches_snapshot
-                                    && r.outcome == Some(TurnOutcome::Succeeded)
-                                    && r.state == AgentState::Stopped
-                            })
-                        {
+                        if report.approved() {
                             gates.push(Gate::Snapshot(
                                 run.clone(),
                                 agent.clone(),

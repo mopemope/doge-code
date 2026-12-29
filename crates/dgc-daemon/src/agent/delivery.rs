@@ -19,21 +19,66 @@ pub(super) struct Query {
     run: Option<RunId>,
     link: Option<Link>,
     merge: Option<String>,
+    head: Option<String>,
 }
 
 impl Runs {
     pub(super) async fn delivery(
         &self,
-        Query { run, link, merge }: Query,
+        Query {
+            run,
+            link,
+            merge,
+            head,
+        }: Query,
     ) -> Result<Value, RpcError> {
         let Some(id) = run else { return Ok(json!({})) };
+        // Keep follow-ups and retries out of the interval between observing
+        // the task heads and recording the immutable PR association.
+        let admission = self.admission.lock().await;
         let record = self.agents.run_record(&id)?;
         if record.origin.is_none() {
             return Err(RpcError::new(INVALID_STATE, "expected a parallel run"));
         }
         let store = &self.agents.shared.store;
+        if link.is_some() {
+            let head = head.ok_or_else(|| RpcError::new(INVALID_STATE, "missing PR head"))?;
+            let project = &record
+                .origin
+                .as_ref()
+                .ok_or_else(|| RpcError::new(INVALID_STATE, "missing origin"))?
+                .project_id;
+            let heads = self
+                .prerequisites(project, std::slice::from_ref(&id))
+                .await?;
+            let mut matched = heads.len() == 1 && heads[0].1 == head;
+            if !matched {
+                let mut after = None;
+                loop {
+                    let page = self
+                        .integrations(super::integration::Query {
+                            run: id.clone(),
+                            workspace: None,
+                            after,
+                        })
+                        .await?;
+                    let r = &page["integrations"][0];
+                    if r["heads"] == json!(heads) && r["head"] == head && r["passed"] == true {
+                        matched = true;
+                        break;
+                    }
+                    after = serde_json::from_value(page["next"].clone())
+                        .map_err(|_| RpcError::new(INVALID_STATE, "invalid cursor"))?;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                return Ok(json!({"matched":false}));
+            }
+        }
         let saved = {
-            let _lock = self.admission.lock().await;
             let old = store.delivery(&id).map_err(unavailable)?;
             if let Some(new) = link {
                 if new.pr == 0
@@ -56,6 +101,7 @@ impl Runs {
                 old
             }
         };
+        drop(admission);
         let mut candidates = vec![];
         if let Some(sha) =
             merge.filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))

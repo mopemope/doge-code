@@ -317,6 +317,11 @@ fn limit_raw(raw: Value) -> Value {
     }
 }
 
+/// Values supported by dgc's Codex reasoning-effort control.
+pub fn valid_effort(value: &str) -> bool {
+    matches!(value, "minimal" | "low" | "medium" | "high" | "xhigh")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
