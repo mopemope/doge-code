@@ -630,7 +630,7 @@ impl Runs {
             "action_required"
         };
         Ok(
-            json!({"id":f.id,"phase":f.phase,"base":pinned,"steps":rows,"complete":complete,"reason":reason}),
+            json!({"id":f.id,"digest":f.digest,"phase":f.phase,"base":pinned,"steps":rows,"complete":complete,"reason":reason}),
         )
     }
 }
