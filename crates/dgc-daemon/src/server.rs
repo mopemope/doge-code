@@ -350,6 +350,7 @@ impl DaemonDispatcher {
             | RpcMethod::ReviewStatus
             | RpcMethod::ReviewNote
             | RpcMethod::TurnList
+            | RpcMethod::RunCapacity
             | RpcMethod::RunCompare
             | RpcMethod::RunIntegrate
             | RpcMethod::ReviewDiff

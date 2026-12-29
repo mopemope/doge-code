@@ -10,6 +10,11 @@ use std::process::ExitCode;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Show queued tasks and slots without shutdown evidence.
+    Blocked {
+        #[arg(long)]
+        project: Option<ProjectId>,
+    },
     /// Use one explicit base and repeat --task once per independent prompt.
     Start {
         #[arg(long)]
@@ -61,6 +66,7 @@ pub enum Command {
 pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let (method, params) = match command {
+        Command::Blocked { project } => return capacity(project, json, true).await,
         Command::Integrate { id, branch, script } => {
             let ws: dgc_protocol::model::Workspace = client
                 .call(
@@ -209,6 +215,57 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         write_line!("{}", escape_json_line(&receipt.to_string()))?;
     } else {
         write_line!("{id}")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn capacity(
+    project: Option<ProjectId>,
+    json: bool,
+    only_blocked: bool,
+) -> CliResult<ExitCode> {
+    let report: Value = connect()
+        .await?
+        .call(
+            dgc_protocol::methods::RUN_CAPACITY,
+            &json!({"project":project}),
+        )
+        .await?;
+    if json {
+        let v = if only_blocked {
+            json!({"blocked":report["blocked"]})
+        } else {
+            report
+        };
+        write_line!("{}", escape_json_line(&v.to_string()))?;
+    } else {
+        if !only_blocked {
+            let limit = |key: &str| {
+                report[key]
+                    .as_u64()
+                    .map_or_else(|| "unlimited".into(), |n| n.to_string())
+            };
+            write_line!(
+                "run slots {}/{}  agents {}/{}",
+                report["slots_used"],
+                report["slot_limit"],
+                report["agents"],
+                limit("agent_limit")
+            )?;
+            for (id, n) in report["projects"].as_object().into_iter().flatten() {
+                write_line!("{}  {}/{}", escape_line(id), n, limit("project_limit"))?;
+            }
+        }
+        for item in report["blocked"].as_array().into_iter().flatten() {
+            write_line!(
+                "{}",
+                escape_line(
+                    &["reason", "project", "run", "task", "attempt", "agent"]
+                        .map(|key| item[key].as_str().unwrap_or("?"))
+                        .join("  ")
+                )
+            )?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

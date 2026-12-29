@@ -3732,5 +3732,7 @@ fn run_review_request_refuses_followup_input_while_permission_is_pending() {
 #[path = "agent_cli/quality.rs"]
 mod quality;
 
+#[path = "agent_cli/capacity.rs"]
+mod capacity;
 #[path = "agent_cli/milestones.rs"]
 mod milestones;
