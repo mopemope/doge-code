@@ -428,6 +428,38 @@ This has no effect on provider permission requests. `--json` reports step
 states and a `complete` flag. Exit 0 means the advancement request succeeded.
 No scheduler runs the remaining steps in the background.
 
+Use the workflow ID `NAME.REQUEST` printed by the first run.
+
+```sh
+dgc workflow ls
+dgc workflow show feature.ticket42
+dgc workflow wait feature.ticket42 --timeout 1m
+dgc workflow pause feature.ticket42
+dgc workflow resume feature.ticket42
+dgc workflow retry feature.ticket42 implement ATTEMPT_ID
+dgc workflow cancel feature.ticket42
+```
+
+The daemon stores step metadata and an input digest under `workflows/`.
+Prompts stay in the original runs. Repeat the original command and file to
+advance. Show, wait and resume only report readiness. Pause blocks additional
+steps. Cancellation permanently ends advancement for this ID. Both leave
+already submitted runs and checks alone. To stop one, use `runs stop` or
+`script stop`. Retry accepts only the named failed attempt with confirmed
+shutdown and a clean checkout. Use the workflow command to retry these runs.
+Repeat any required `--confirm STEP` on the retry itself.
+Upgrade both CLI and daemon together. In the TUI press `B` for the
+[workflow ID, step position and phase](docs/orchestrator/workflow-screen.txt).
+
+Wait returns 0 for completion, 1 for an action or pause, 3 for failure, 4 for
+permission, 5 for review, 6 for interruption or cancellation and 124 for
+timeout. Manual confirmation remains invocation-only. Add a separate step
+with `require_review = true` or `require_integration = true` depending on
+one profile step. The former requires a successful independent review of
+the current snapshot and no open findings. It makes no judgment about the
+reviewer's prose. The latter requires a passing integration of the same
+attempts and committed heads. Neither submits work automatically.
+
 ## Reviewing a run
 
 Compare implementation reports, independent reviews, open findings and actual

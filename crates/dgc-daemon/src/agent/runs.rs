@@ -28,6 +28,7 @@ pub(crate) struct Runs {
     pub(super) workspaces: Arc<WorkspaceManager>,
     pub(super) scripts: Arc<ScriptManager>,
     pub(super) admission: tokio::sync::Mutex<()>,
+    pub(super) flows: tokio::sync::Mutex<()>,
     pub(super) receipts: super::receipt::Locks,
     limit: usize,
     queue: mpsc::UnboundedSender<Ticket>,
@@ -53,6 +54,7 @@ impl Runs {
             workspaces,
             scripts,
             queue,
+            flows: Default::default(),
             receipts: Default::default(),
             limit,
             admission: tokio::sync::Mutex::new(()),
@@ -354,7 +356,14 @@ impl Runs {
             RpcMethod::ReviewShow => self.show_review(parse(params)?).await,
             RpcMethod::ReviewVerify => self.verify(parse(params)?).await,
             RpcMethod::ReviewSend => self.feedback(parse(params)?).await,
-            RpcMethod::RunStart => Ok(json!({"id":self.reserve(parse(params)?).await?})),
+            RpcMethod::Workflow => self.workflow(parse(params)?).await,
+            RpcMethod::RunStart => {
+                let p: StartRun = parse(params)?;
+                if p.workflow_digest.is_some() {
+                    return Err(invalid("upgrade CLI to use workflow run"));
+                }
+                Ok(json!({"id":self.reserve(p,&[]).await?}))
+            }
             RpcMethod::RunList => {
                 #[derive(serde::Deserialize)]
                 struct Query {
@@ -386,56 +395,68 @@ impl Runs {
                 Ok(json!({"id":id}))
             }
             RpcMethod::RunRetry => {
-                self.enabled()?;
-                let RunAction { id, attempt } = parse(params)?;
-                let _admission = self.admission.lock().await;
-                let run = self
-                    .records()?
-                    .into_iter()
-                    .find(|r| r.id == id)
-                    .ok_or(AgentError::NotFound("run"))?;
-                let (origin, task, a) = target(&run, &attempt)?;
-                if !a.stop_confirmed
-                    || a.state
-                        != (AttemptState::Finished {
-                            outcome: TurnOutcome::Failed,
-                        })
+                let p: RunAction = parse(params)?;
+                if self
+                    .agents
+                    .run_record(&p.id)?
+                    .origin
+                    .is_some_and(|o| o.workflow_digest.is_some())
                 {
-                    return Err(invalid(
-                        "only a failed attempt with confirmed shutdown can be retried",
-                    ));
+                    return Err(invalid("use workflow retry for workflow steps"));
                 }
-                let gate = self.agents.workspace_start_gate(&task.input.workspace_id);
-                let _starts = gate.write().await;
-                let _scripts = self.scripts.exclude_starts().await;
-                if task
-                    .attempts
-                    .iter()
-                    .all(|a| a.failure_stage == Some(FailureStage::WorktreeCreation))
-                {
-                    self.check_quiet(task)?;
-                    if self
-                        .agents
-                        .shared
-                        .store
-                        .get_workspace(&task.input.workspace_id)
-                        .map_err(unavailable)?
-                        .is_some()
-                    {
-                        return Err(invalid("partial workspace exists; inspect before recovery"));
-                    }
-                } else {
-                    self.check_checkout(origin, task).await?;
-                }
-                // A retry may queue at capacity. Only the dispatcher can launch it.
-                let next = self.agents.reserve_retry(&id, &attempt)?;
-                self.enqueue(&id, &next)?;
-                Ok(json!({"id":id}))
+                self.retry(p).await
             }
             _ => Err(invalid("unexpected run method")),
         }
     }
 
+    pub(super) async fn retry(&self, action: RunAction) -> Result<Value, RpcError> {
+        self.enabled()?;
+        let RunAction { id, attempt } = action;
+        let _admission = self.admission.lock().await;
+        let run = self
+            .records()?
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or(AgentError::NotFound("run"))?;
+        let (origin, task, a) = target(&run, &attempt)?;
+        if !a.stop_confirmed
+            || a.state
+                != (AttemptState::Finished {
+                    outcome: TurnOutcome::Failed,
+                })
+        {
+            return Err(invalid(
+                "only a failed attempt with confirmed shutdown can be retried",
+            ));
+        }
+        let gate = self.agents.workspace_start_gate(&task.input.workspace_id);
+        let _starts = gate.write().await;
+        let _scripts = self.scripts.exclude_starts().await;
+        if task
+            .attempts
+            .iter()
+            .all(|a| a.failure_stage == Some(FailureStage::WorktreeCreation))
+        {
+            self.check_quiet(task)?;
+            if self
+                .agents
+                .shared
+                .store
+                .get_workspace(&task.input.workspace_id)
+                .map_err(unavailable)?
+                .is_some()
+            {
+                return Err(invalid("partial workspace exists; inspect before recovery"));
+            }
+        } else {
+            self.check_checkout(origin, task).await?;
+        }
+        // A retry may queue at capacity. Only the dispatcher can launch it.
+        let next = self.agents.reserve_retry(&id, &attempt)?;
+        self.enqueue(&id, &next)?;
+        Ok(json!({"id":id}))
+    }
     pub(super) fn attempt(
         &self,
         id: &AgentId,
@@ -514,7 +535,7 @@ impl Runs {
             .resume_under_gate(&gate, id, start, Some(target), reply)?)
     }
 
-    async fn prerequisites(
+    pub(super) async fn prerequisites(
         &self,
         project: &dgc_protocol::ids::ProjectId,
         ids: &[RunId],
@@ -576,7 +597,11 @@ impl Runs {
         Ok(base)
     }
 
-    async fn reserve(&self, mut p: StartRun) -> Result<RunId, RpcError> {
+    pub(super) async fn reserve(
+        &self,
+        mut p: StartRun,
+        gates: &[super::workflow::Gate],
+    ) -> Result<RunId, RpcError> {
         if p.request_id.trim().is_empty()
             || p.request_id.len() > 256
             || p.base.trim().is_empty()
@@ -593,14 +618,15 @@ impl Runs {
         // the recorded result, so bind it to the same source attempts and Git
         // commits used to construct this step, never a synthetic merge timestamp.
         let _admission = self.admission.lock().await;
-        let pinned = if let Some(digest) = &mut p.workflow_digest
+        let pinned = if let Some(digest) = &p.workflow_digest
             && !p.depends_on.is_empty()
         {
             use sha2::{Digest, Sha256};
             let heads = self.prerequisites(&p.project_id, &p.depends_on).await?;
-            let bytes = serde_json::to_vec(&(&*digest, &heads))
+            self.recheck_gates(gates, &p, &heads).await?;
+            let bytes = serde_json::to_vec(&(digest, &heads))
                 .map_err(|_| invalid("cannot identify workflow prerequisites"))?;
-            *digest = format!("{:x}", Sha256::digest(bytes));
+            p.workflow_digest = Some(format!("{:x}", Sha256::digest(bytes)));
             Some(heads)
         } else {
             None
@@ -795,6 +821,7 @@ impl Runs {
             .collect();
         let mut rows = records.into_iter().skip(index).filter_map(|run| {
             Some(RunView {
+                workflow: self.workflow_label(&run),
                 slots_used: slots.len(),
                 slot_limit: self.limit,
                 id: run.id,

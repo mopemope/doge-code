@@ -1,0 +1,611 @@
+//! Only explicit advancement may submit work. Prompt bytes remain in the run
+//! ledger, whose deterministic request keys also recover a lost workflow reply.
+use super::{integration, ledger::unavailable, runs::Runs};
+use dgc_protocol::{
+    event::TurnOutcome,
+    ids::{AttemptId, ProjectId, RunId, WorkspaceId},
+    methods::AgentIdParams,
+    model::{AgentState, ProviderKind},
+    review::{Verdict, Verify},
+    rpc::{INVALID_STATE, RpcError},
+    run::{AttemptStatus, Run, RunAction, StartRun},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+#[derive(Serialize, Deserialize, PartialEq)]
+pub(super) struct Step {
+    name: String,
+    depends_on: Vec<String>,
+    script: Option<String>,
+    profile: Option<String>,
+    provider: Option<ProviderKind>,
+    require_user: bool,
+    require_review: bool,
+    require_integration: bool,
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Flow {
+    pub(crate) id: String,
+    project: ProjectId,
+    base: String,
+    digest: String,
+    steps: Vec<Step>,
+    phase: String,
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(super) enum Action {
+    List,
+    Show {
+        id: String,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    Retry {
+        id: String,
+        step: String,
+        attempt: AttemptId,
+        confirm: Vec<String>,
+    },
+    Advance {
+        id: String,
+        project: ProjectId,
+        digest: String,
+        base: String,
+        steps: Vec<Step>,
+        prompts: Vec<Option<String>>,
+        confirm: Vec<String>,
+        start_checks: bool,
+    },
+}
+fn invalid(s: &str) -> RpcError {
+    RpcError::new(INVALID_STATE, s)
+}
+fn valid(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+fn valid_id(id: &str) -> bool {
+    id.split_once('.')
+        .is_some_and(|(a, b)| valid(a) && valid(b))
+}
+struct Input {
+    prompts: Vec<Option<String>>,
+    confirm: Vec<String>,
+    start_checks: bool,
+}
+impl Flow {
+    fn key(&self, index: usize) -> String {
+        format!("workflow.{}.{index}", self.id)
+    }
+    fn validate(&self, input: &Input) -> Result<(), RpcError> {
+        if !(1..=32).contains(&self.steps.len())
+            || input.prompts.len() != self.steps.len()
+            || self.digest.len() != 64
+        {
+            return Err(invalid("invalid workflow"));
+        }
+        for (i, s) in self.steps.iter().enumerate() {
+            let prior = &self.steps[..i];
+            if !valid(&s.name)
+                || prior.iter().any(|p| p.name == s.name)
+                || s.depends_on
+                    .iter()
+                    .any(|d| !prior.iter().any(|p| p.name == *d))
+                || [
+                    s.script.is_some(),
+                    s.require_user,
+                    s.require_review,
+                    s.require_integration,
+                    s.profile.is_some(),
+                ]
+                .into_iter()
+                .filter(|v| *v)
+                .count()
+                    != 1
+                || (s.profile.is_some()
+                    && (s.provider.is_none()
+                        || input.prompts[i]
+                            .as_ref()
+                            .is_none_or(|p| p.trim().is_empty())))
+                || (s.require_user && s.depends_on.is_empty())
+                || (s.profile.is_none()
+                    && !s.require_user
+                    && (s.depends_on.len() != 1
+                        || !prior
+                            .iter()
+                            .any(|p| p.name == s.depends_on[0] && p.profile.is_some())))
+            {
+                return Err(invalid("invalid workflow step"));
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) enum Gate {
+    Integration(RunId, WorkspaceId),
+    Snapshot(RunId, dgc_protocol::ids::AgentId, String, Option<String>),
+}
+impl Runs {
+    pub(super) async fn recheck_gates(
+        &self,
+        gates: &[Gate],
+        p: &StartRun,
+        heads: &[(AttemptId, String)],
+    ) -> Result<(), RpcError> {
+        let mut checked = false;
+        for gate in gates {
+            let ok = match gate {
+                Gate::Integration(run, ws) if p.depends_on.contains(run) => {
+                    self.integration_gate(run, &p.project_id).await?.as_ref() == Some(ws)
+                }
+                Gate::Snapshot(run, agent, snapshot, script) if p.depends_on.contains(run) => {
+                    let report = self
+                        .review_status(AgentIdParams { id: agent.clone() })
+                        .await?;
+                    report.snapshot.as_ref() == Some(snapshot)
+                        && match script {
+                            Some(script) => report.checks.iter().any(|c| {
+                                &c.script == script
+                                    && &c.snapshot == snapshot
+                                    && c.verdict == Verdict::Passed
+                            }),
+                            None => {
+                                report.open_findings == 0
+                                    && !report.reviews_incomplete
+                                    && report.reviews.iter().any(|r| {
+                                        r.matches_snapshot
+                                            && r.outcome == Some(TurnOutcome::Succeeded)
+                                            && r.state == AgentState::Stopped
+                                    })
+                            }
+                        }
+                }
+                _ => continue,
+            };
+            if !ok {
+                return Err(invalid("workflow evidence changed"));
+            }
+            checked = true;
+        }
+        if checked && self.prerequisites(&p.project_id, &p.depends_on).await? != heads {
+            return Err(invalid("workflow prerequisite changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn workflow_label(&self, run: &Run) -> Option<String> {
+        run.origin.as_ref()?.workflow_digest.as_ref()?;
+        let (id, index) = run.request_id.strip_prefix("workflow.")?.rsplit_once('.')?;
+        if !valid_id(id) {
+            return None;
+        }
+        let f = self.agents.shared.store.workflow(id).ok()??;
+        let i: usize = index.parse().ok()?;
+        Some(format!(
+            "{id}  {}/{} {}  {}",
+            i + 1,
+            f.steps.len(),
+            f.steps.get(i)?.name,
+            f.phase
+        ))
+    }
+    pub(super) async fn workflow(&self, action: Action) -> Result<Value, RpcError> {
+        let store = &self.agents.shared.store;
+        let id = match &action {
+            Action::List => {
+                return Ok(
+                    json!({"workflows":store.workflows().map_err(unavailable)?.iter().map(|f|json!({"id":f.id,"project":f.project,"phase":f.phase,"steps":f.steps.len()})).collect::<Vec<_>>()}),
+                );
+            }
+            Action::Show { id }
+            | Action::Advance { id, .. }
+            | Action::Retry { id, .. }
+            | Action::Pause { id }
+            | Action::Resume { id }
+            | Action::Cancel { id } => id,
+        };
+        if !valid_id(id) {
+            return Err(invalid("expected workflow ID NAME.REQUEST"));
+        }
+        let _control = self.flows.lock().await;
+        let saved = store.workflow(id).map_err(unavailable)?;
+        if saved.as_ref().is_some_and(|r| r.id != *id) {
+            return Err(invalid("workflow ID mismatch"));
+        }
+        if let Action::Advance {
+            id,
+            project,
+            base,
+            steps,
+            digest,
+            prompts,
+            confirm,
+            start_checks,
+        } = action
+        {
+            let input = Input {
+                prompts,
+                confirm,
+                start_checks,
+            };
+            let f = Flow {
+                id,
+                project,
+                base,
+                steps,
+                digest,
+                phase: "active".into(),
+            };
+            f.validate(&input)?;
+            if let Some(old) = saved {
+                if old.phase != "active"
+                    || old.digest != f.digest
+                    || old.steps != f.steps
+                    || old.project != f.project
+                    || old.base != f.base
+                {
+                    return Err(invalid("workflow paused, cancelled or changed"));
+                }
+            } else {
+                // On upgrade, a mismatched plan must not take ownership of an
+                // older run merely by spelling its deterministic key.
+                for r in self.records()?.iter().filter(|r| r.request_id == f.key(0)) {
+                    if !r.origin.as_ref().is_some_and(|o| {
+                        o.project_id == f.project
+                            && o.workflow_digest.as_ref() == Some(&f.digest)
+                            && o.base == f.base
+                    }) {
+                        return Err(invalid("workflow definition changed"));
+                    }
+                }
+                store.save_workflow(&f).map_err(unavailable)?;
+            }
+            return self.evaluate(&f, Some(input), &[]).await;
+        }
+        let mut f = saved.ok_or_else(|| invalid("workflow missing"))?;
+        match action {
+            Action::Show { .. } => return self.evaluate(&f, None, &[]).await,
+            Action::Pause { .. } if f.phase == "active" => f.phase = "paused".into(),
+            Action::Resume { .. } if f.phase == "paused" => f.phase = "active".into(),
+            Action::Cancel { .. } => f.phase = "cancelled".into(),
+            Action::Retry {
+                step,
+                attempt,
+                confirm,
+                ..
+            } if f.phase == "active" => {
+                let report = self.evaluate(&f, None, &confirm).await?;
+                let row = report["steps"]
+                    .as_array()
+                    .and_then(|rows| {
+                        rows.iter().find(|s| {
+                            s["name"] == step
+                                && s["eligible"] != false
+                                && s["status"] == "failed"
+                                && s["attempt_id"] == json!(attempt)
+                        })
+                    })
+                    .ok_or_else(|| invalid("expected current failed workflow attempt"))?;
+                let id = serde_json::from_value(row["run_id"].clone())
+                    .map_err(|_| invalid("workflow run missing"))?;
+                self.retry(RunAction { id, attempt }).await?;
+                return self.evaluate(&f, None, &[]).await;
+            }
+            _ => return Err(invalid("workflow transition refused")),
+        }
+        store.save_workflow(&f).map_err(unavailable)?;
+        Ok(self.evaluate(&f,None,&[]).await.unwrap_or_else(|_|json!({"id":f.id,"phase":f.phase,"reason":"observation_unavailable","complete":false})))
+    }
+
+    async fn integration_gate(
+        &self,
+        run: &RunId,
+        project: &ProjectId,
+    ) -> Result<Option<WorkspaceId>, RpcError> {
+        let heads = match self.prerequisites(project, std::slice::from_ref(run)).await {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let mut after = None;
+        loop {
+            let result = self
+                .integrations(integration::Query {
+                    run: run.clone(),
+                    workspace: None,
+                    after,
+                })
+                .await?;
+            let row = &result["integrations"][0];
+            if row["passed"] == true && row["heads"] == json!(heads) {
+                return Ok(serde_json::from_value(row["workspace_id"].clone()).ok());
+            }
+            after = serde_json::from_value(result["next"].clone())
+                .map_err(|_| invalid("integration cursor unavailable"))?;
+            if after.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    async fn evaluate(
+        &self,
+        f: &Flow,
+        input: Option<Input>,
+        confirm: &[String],
+    ) -> Result<Value, RpcError> {
+        let records = self.records()?;
+        let mut ready = HashMap::<String, Vec<RunId>>::new();
+        let mut rows = vec![];
+        let mut pinned = f.base.clone();
+        let mut gates = Vec::new();
+        for (i, s) in f.steps.iter().enumerate() {
+            let mut row = json!({"name":s.name,"status":"blocked","depends_on":s.depends_on});
+            if !s.depends_on.iter().all(|d| ready.contains_key(d)) {
+                // Never hide an already submitted step when a manual or
+                // evidence gate has since closed. Observation grants no retry.
+                if let Some(record) = records.iter().find(|r| {
+                    r.request_id == f.key(i)
+                        && r.origin.as_ref().is_some_and(|o| {
+                            o.workflow_digest.is_some() && o.project_id == f.project
+                        })
+                }) && let Some(view) = self.page(Some(record.id.clone()), false)?.run
+                    && let Some(a) = view.tasks.first().and_then(|t| t.attempts.last())
+                {
+                    row["eligible"] = json!(false);
+                    row["run_id"] = json!(record.id);
+                    row["attempt_id"] = json!(a.attempt.id);
+                    row["agent_id"] = json!(a.attempt.agent_id);
+                    row["status"] = json!(a.status);
+                }
+                rows.push(row);
+                continue;
+            }
+            let mut deps = vec![];
+            for d in &s.depends_on {
+                for r in &ready[d] {
+                    if !deps.contains(r) {
+                        deps.push(r.clone())
+                    }
+                }
+            }
+            let key = f.key(i);
+            if let Some(provider) = s.provider.filter(|_| s.profile.is_some()) {
+                let id = if let Some(input) = &input {
+                    self.reserve(
+                        StartRun {
+                            project_id: f.project.clone(),
+                            request_id: key,
+                            base: pinned.clone(),
+                            workflow_digest: Some(f.digest.clone()),
+                            provider,
+                            profile: s.profile.clone(),
+                            depends_on: deps,
+                            tasks: vec![
+                                input.prompts[i]
+                                    .clone()
+                                    .ok_or_else(|| invalid("prompt missing"))?,
+                            ],
+                        },
+                        &gates,
+                    )
+                    .await?
+                } else if let Some(r) = records.iter().find(|r| {
+                    r.request_id == key
+                        && r.origin.as_ref().is_some_and(|o| {
+                            o.workflow_digest.is_some() && o.project_id == f.project
+                        })
+                }) {
+                    if deps.is_empty()
+                        && r.origin.as_ref().and_then(|o| o.workflow_digest.as_ref())
+                            != Some(&f.digest)
+                    {
+                        return Err(invalid("workflow digest mismatch"));
+                    }
+                    if !deps.is_empty() {
+                        use sha2::{Digest, Sha256};
+                        let expected =
+                            if let Ok(heads) = self.prerequisites(&f.project, &deps).await {
+                                let data = serde_json::to_vec(&(&f.digest, &heads))
+                                    .map_err(|_| invalid("cannot identify prerequisites"))?;
+                                Some(format!("{:x}", Sha256::digest(data)))
+                            } else {
+                                None
+                            };
+                        if expected.is_none()
+                            || r.origin.as_ref().and_then(|o| o.workflow_digest.as_ref())
+                                != expected.as_ref()
+                        {
+                            row["stale_dependencies"] = json!(true);
+                            row["eligible"] = json!(false);
+                            if let Some(view) = self.page(Some(r.id.clone()), false)?.run
+                                && let Some(a) = view.tasks.first().and_then(|t| t.attempts.last())
+                            {
+                                row["run_id"] = json!(r.id);
+                                row["attempt_id"] = json!(a.attempt.id);
+                                row["agent_id"] = json!(a.attempt.agent_id);
+                                row["status"] = json!(a.status);
+                            }
+                            rows.push(row);
+                            continue;
+                        }
+                    }
+                    r.id.clone()
+                } else {
+                    row["status"] = json!("ready");
+                    rows.push(row);
+                    continue;
+                };
+                let run = self
+                    .page(Some(id.clone()), false)?
+                    .run
+                    .ok_or_else(|| invalid("workflow run missing"))?;
+                if i == 0 {
+                    pinned = run.origin.base_commit;
+                }
+                let t = run
+                    .tasks
+                    .first()
+                    .ok_or_else(|| invalid("workflow task missing"))?;
+                let a = t
+                    .attempts
+                    .last()
+                    .ok_or_else(|| invalid("attempt missing"))?;
+                row["run_id"] = json!(id);
+                row["attempt_id"] = json!(a.attempt.id);
+                row["agent_id"] = json!(a.attempt.agent_id);
+                row["status"] = json!(a.status);
+                if a.status == AttemptStatus::Succeeded {
+                    if a.attempt.stop_confirmed && !a.attempt.stop_requested && t.slot.is_none() {
+                        ready.insert(s.name.clone(), vec![id]);
+                    } else {
+                        row["status"] = json!("awaiting_stop");
+                    }
+                }
+            } else if s.require_user {
+                if confirm.contains(&s.name)
+                    || input.as_ref().is_some_and(|p| p.confirm.contains(&s.name))
+                {
+                    row["status"] = json!("confirmed");
+                    ready.insert(s.name.clone(), deps);
+                } else {
+                    row["status"] = json!("needs_confirmation");
+                }
+            } else {
+                let run = deps
+                    .first()
+                    .ok_or_else(|| invalid("missing prerequisite"))?;
+                let a = self
+                    .agents
+                    .run_record(run)?
+                    .tasks
+                    .into_iter()
+                    .next()
+                    .and_then(|t| t.attempts.last().cloned())
+                    .ok_or_else(|| invalid("missing prerequisite attempt"))?;
+                let agent = a.agent_id;
+                row["agent_id"] = json!(agent);
+                if s.require_integration {
+                    if let Some(ws) = self.integration_gate(run, &f.project).await? {
+                        gates.push(Gate::Integration(run.clone(), ws.clone()));
+                        row["workspace_id"] = json!(ws);
+                        row["status"] = json!("passed");
+                        ready.insert(s.name.clone(), deps);
+                    } else {
+                        row["status"] = json!("needs_integration");
+                    }
+                } else {
+                    let report = self
+                        .review_status(AgentIdParams { id: agent.clone() })
+                        .await?;
+                    row["snapshot"] = json!(report.snapshot);
+                    if s.require_review {
+                        row["open_findings"] = json!(report.open_findings);
+                        if report.open_findings == 0
+                            && !report.reviews_incomplete
+                            && report.reviews.iter().any(|r| {
+                                r.matches_snapshot
+                                    && r.outcome == Some(TurnOutcome::Succeeded)
+                                    && r.state == AgentState::Stopped
+                            })
+                        {
+                            gates.push(Gate::Snapshot(
+                                run.clone(),
+                                agent.clone(),
+                                report
+                                    .snapshot
+                                    .clone()
+                                    .ok_or_else(|| invalid("missing gate snapshot"))?,
+                                s.script.clone(),
+                            ));
+                            row["status"] = json!("passed");
+                            ready.insert(s.name.clone(), deps);
+                        } else {
+                            row["status"] = json!("needs_review");
+                        }
+                    } else if let Some(script) = &s.script {
+                        let check = report.checks.iter().find(|c| {
+                            c.script == *script && report.snapshot.as_ref() == Some(&c.snapshot)
+                        });
+                        if check.is_some_and(|c| c.verdict == Verdict::Passed) {
+                            gates.push(Gate::Snapshot(
+                                run.clone(),
+                                agent.clone(),
+                                report
+                                    .snapshot
+                                    .clone()
+                                    .ok_or_else(|| invalid("missing gate snapshot"))?,
+                                s.script.clone(),
+                            ));
+                            row["status"] = json!("passed");
+                            ready.insert(s.name.clone(), deps);
+                        } else if input.as_ref().is_some_and(|p| p.start_checks) && check.is_none()
+                        {
+                            self.verify(Verify {
+                                agent_id: agent,
+                                script: script.clone(),
+                                snapshot: report
+                                    .snapshot
+                                    .ok_or_else(|| invalid("verification snapshot unavailable"))?,
+                            })
+                            .await?;
+                            row["status"] = json!("verification_started");
+                        } else if check.is_some_and(|c| c.verdict == Verdict::Failed) {
+                            row["status"] = json!("failed");
+                        } else if self
+                            .scripts
+                            .has_running(&self.agents.get(&agent)?.workspace_id)
+                        {
+                            row["status"] = json!("verification_started");
+                        } else {
+                            row["status"] = json!("needs_verification");
+                        }
+                    }
+                }
+            }
+            rows.push(row);
+        }
+        let complete = ready.len() == rows.len() && f.phase == "active";
+        let has = |status: &str| rows.iter().any(|r| r["status"] == status);
+        let reason = if f.phase != "active" {
+            &f.phase
+        } else if complete {
+            "complete"
+        } else if has("waiting_permission") {
+            "waiting_permission"
+        } else if has("failed") {
+            "failed"
+        } else if has("interrupted") {
+            "interrupted"
+        } else if has("needs_review") || rows.iter().any(|r| r["stale_dependencies"] == true) {
+            "needs_review"
+        } else if [
+            "queued",
+            "starting",
+            "running",
+            "stopping",
+            "awaiting_stop",
+            "verification_started",
+        ]
+        .into_iter()
+        .any(has)
+        {
+            "running"
+        } else {
+            "action_required"
+        };
+        Ok(
+            json!({"id":f.id,"phase":f.phase,"base":pinned,"steps":rows,"complete":complete,"reason":reason}),
+        )
+    }
+}

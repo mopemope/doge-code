@@ -101,6 +101,8 @@ pub struct RunPage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
     #[serde(default)]
     pub slots_used: usize,
     #[serde(default)]

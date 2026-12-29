@@ -105,6 +105,7 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         RECEIPT_SHOW,
         INTEGRATIONS,
         INTEGRATION_CHECK,
+        WORKFLOW,
         RUN_INTEGRATE,
         REVIEW_DIFF,
         REVIEW_REQUEST,

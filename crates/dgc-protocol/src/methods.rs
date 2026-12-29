@@ -75,6 +75,7 @@ rpc_methods! {
     ReceiptShow => RECEIPT_SHOW = "receipt.show",
     Integrations => INTEGRATIONS = "run.integrations",
     IntegrationCheck => INTEGRATION_CHECK = "run.integrationCheck",
+    Workflow => WORKFLOW = "workflow.control",
     RunIntegrate => RUN_INTEGRATE = "run.integrate",
     ReviewDiff => REVIEW_DIFF = "review.diff",
     ReviewRequest => REVIEW_REQUEST = "review.request",
