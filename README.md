@@ -1385,7 +1385,7 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc to socket protocol 10. Every command
+- Restart the daemon after upgrading dgc to socket protocol 11. Every command
   that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment
