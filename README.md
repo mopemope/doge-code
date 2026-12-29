@@ -337,6 +337,20 @@ or auto-approval are rejected. Omit the profile for the defaults above.
   `dgc script start check --workspace WS`. Check the exit status with
   `script ls` and output with `script logs check --workspace WS`.
   A successful launch alone does not establish a passing test.
+- Use `dgc runs integrate RUN --branch trial --script build --script test --wait`
+  for sequential, recorded checks (up to 32 distinct names). Without
+  `--wait` one script starts asynchronously. Use `runs integrations RUN`
+  to find each workspace even if launch failed, then `runs verify WS
+  --script test --wait` to run another check. The workspace ID identifies
+  the integration. Use `dgc diff WS --base BASE_SHA` for the original diff.
+- Waiting returns zero only for the exact requested checks passing on the
+  unchanged checkout. `--timeout 30s` stops waiting (124), leaving a started
+  script running. Disconnecting does not start remaining checks. Run history
+  preserves source attempts, commits, linked finding numbers, and each
+  launch and exit (up to 128 launches per workspace, then create a new integration). JSON `passed` requires every configured check's latest
+  result, matching trusted configuration, and current Git snapshot. An
+  incomplete or changed snapshot, missing exit or signal cannot pass.
+  Changes outside Git's snapshot (including ignored files) are not tracked.
 - `dgc child PARENT --workspace WS --profile NAME "task"` lets the user
   assign a child to another registered dgc worktree of the same project.
   Create the worktree first. The profile must disable auto-approval.

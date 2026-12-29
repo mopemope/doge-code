@@ -110,7 +110,7 @@ fn invalid(reason: &'static str) -> ScriptFileError {
     ScriptFileError::Invalid { reason }
 }
 
-pub(super) fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
         && name
             .bytes()

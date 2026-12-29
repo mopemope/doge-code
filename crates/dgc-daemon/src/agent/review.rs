@@ -1,5 +1,6 @@
 //! User-only review actions. Never attribute a follow-up to the original turn.
 mod diff;
+pub(super) use diff::capture;
 mod quality;
 pub(super) use quality::turn_snapshot;
 
@@ -52,7 +53,7 @@ fn usage(value: &Value) -> Usage {
     }
 }
 
-fn verdict(record: Option<&Evidence>, diff: &Diff) -> Verdict {
+pub(super) fn verdict(record: Option<&Evidence>, diff: &Diff) -> Verdict {
     let Some(e) = record else {
         return Verdict::NotRun;
     };
@@ -187,7 +188,7 @@ impl Runs {
                 .agents
                 .shared
                 .store
-                .get_checks(&id)
+                .get_checks(&crate::store::CheckKey::Agent(id.clone()))
                 .map_err(|_| invalid("verification evidence unavailable"))?;
             checks.retain(|e| e.turn_id == attempt.turn_id);
             result.checks = checks
@@ -370,7 +371,11 @@ impl Runs {
             .start_with_check(
                 &ws.id,
                 &p.script,
-                Some((p.agent_id, attempt.turn_id, p.snapshot)),
+                Some((
+                    crate::store::CheckKey::Agent(p.agent_id),
+                    attempt.turn_id,
+                    p.snapshot,
+                )),
             )
             .await?;
         Ok(json!({"started":true}))

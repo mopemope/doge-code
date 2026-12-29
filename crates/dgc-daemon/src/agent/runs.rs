@@ -302,33 +302,45 @@ impl Runs {
                     json!({"slots_used":slots.len(),"slot_limit":self.limit,"agents":live.len(),"agent_limit":limits.max_running_agents,"project_limit":limits.max_running_per_project,"projects":counts,"blocked":blocked}),
                 )
             }
+            RpcMethod::Integrations => self.integrations(parse(params)?).await,
+            RpcMethod::IntegrationCheck => self.integration_check(parse(params)?).await,
             RpcMethod::RunIntegrate => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Query {
                     id: RunId,
                     branch: String,
+                    #[serde(default)]
+                    scripts: Vec<String>,
                 }
-                let Query { id, branch } = parse(params)?;
+                let Query {
+                    id,
+                    branch,
+                    scripts,
+                } = parse(params)?;
                 let _guard = self.admission.lock().await;
+                super::integration::validate(&scripts)?;
                 let run = self.agents.run_record(&id)?;
                 let origin = run.origin.ok_or_else(|| invalid("not a parallel run"))?;
-                let heads = self.prerequisites(&origin.project_id, &[id]).await?;
-                let base = self
-                    .combine(&origin.project_id, origin.base_commit, &heads)
+                let heads = self
+                    .prerequisites(&origin.project_id, std::slice::from_ref(&id))
                     .await?;
-                encode(
-                    &self
-                        .workspaces
-                        .create_workspace(WorkspaceCreateParams {
-                            project_id: origin.project_id,
-                            isolation: Isolation::Worktree,
-                            base_ref: Some(base),
-                            branch: Some(branch),
-                            slug: None,
-                        })
-                        .await?,
-                )
+                let base = self
+                    .combine(&origin.project_id, origin.base_commit.clone(), &heads)
+                    .await?;
+                let ws = self
+                    .workspaces
+                    .create_workspace(WorkspaceCreateParams {
+                        project_id: origin.project_id,
+                        isolation: Isolation::Worktree,
+                        base_ref: Some(base.clone()),
+                        branch: Some(branch),
+                        slug: None,
+                    })
+                    .await?;
+                self.record_integration(id, origin.base_commit, heads, &ws, base, scripts)
+                    .await?;
+                encode(&ws)
             }
             RpcMethod::RunCompare => {
                 #[derive(serde::Deserialize)]
