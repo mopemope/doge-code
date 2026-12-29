@@ -27,6 +27,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Propose, inspect and approve a development plan.
+    Plan {
+        #[command(subcommand)]
+        command: commands::workflow::plan::Command,
+    },
     /// Start one development task in a managed worktree.
     Dev(commands::dev::Dev),
     /// Inspect and continue a development task.
@@ -147,6 +152,7 @@ async fn main() -> ExitCode {
                     | Command::Doctor(_)
                     | Command::Storage(_)
                     | Command::Status { storage: true }
+                    | Command::Plan { .. }
                     | Command::Dev(_)
                     | Command::Task { .. }
                     | Command::Project { .. }
@@ -163,6 +169,7 @@ async fn main() -> ExitCode {
         }
     }
     let result = match cli.command {
+        Some(Command::Plan { command }) => commands::workflow::plan::run(command, cli.json).await,
         Some(Command::Dev(args)) => commands::dev::start(args, None, cli.json).await,
         Some(Command::Task { command }) => commands::dev::task(command, cli.json).await,
         None | Some(Command::Tui) => run_tui(cli.json).await,

@@ -1,6 +1,6 @@
 use super::*;
 
-fn config(a: &AgentEnv, extra: &str) {
+pub(super) fn config(a: &AgentEnv, extra: &str) {
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(&a.env.paths.config_file)

@@ -1,4 +1,5 @@
 //! Explicit, restartable workflow advancement. No background replay.
+pub mod plan;
 use super::{CliResult, connect, stdout::write_line};
 use crate::output::escape_json_line;
 use dgc_protocol::{

@@ -80,7 +80,7 @@ pub enum Task {
     },
 }
 
-fn display(value: &Value, json: bool) -> CliResult<()> {
+pub(super) fn display(value: &Value, json: bool) -> CliResult<()> {
     if json {
         write_line!("{}", escape_json_line(&value.to_string()))?;
     } else {
@@ -92,6 +92,23 @@ fn display(value: &Value, json: bool) -> CliResult<()> {
     Ok(())
 }
 
+impl Dev {
+    pub(super) fn planning(&mut self, roles: &[&str]) -> CliResult<()> {
+        if self.prompt.trim().is_empty() || roles.is_empty() {
+            return Err("need a goal and at least one non-auto, non-MCP profile".into());
+        }
+        self.plan = true;
+        self.prompt = format!(
+            r#"Break down this request. Reply only with one JSON object under 16 KiB.
+Schema example {{"tasks":[{{"name":"code","role":"profile","files":["src"],"prompt":"Implement and commit","depends_on":[]}}]}}
+Use 1-32 tasks, unique ASCII identifiers, roles from {}, literal relative files or directories, disjoint between concurrent tasks. Specify dependencies by name. Goal follows.
+{}"#,
+            serde_json::to_string(roles)?,
+            self.prompt
+        );
+        Ok(())
+    }
+}
 pub async fn start(mut args: Dev, source: Option<AgentId>, json: bool) -> CliResult<ExitCode> {
     if args.prompt.trim().is_empty() {
         return Err("empty prompt".into());

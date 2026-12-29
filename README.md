@@ -154,6 +154,36 @@ Configure a non-auto, non-MCP developer profile for the workflow, then
 supply a task with `workflow run feature --file workflow.toml --prompt TEXT`
 and the project, base and request ID as described below.
 
+### Generated development plans
+
+```sh
+dgc plan propose --provider claude "Implement the parser and its tests"
+dgc plan show RUN
+dgc plan apply RUN --approve DIGEST
+dgc plan status RUN
+```
+
+Use the planning Run ID from the receipt. Configure at least one launch
+profile first. The planner uses the same flags as `dev` and always uses
+planning mode. It must return a single JSON object (up to 16 KiB), for example
+
+```json
+{"tasks":[{"name":"parser","role":"dev","files":["src/parser"],"prompt":"Implement the parser","depends_on":[]}]}
+```
+
+Inspect all prompts, roles (profile names), project and pinned base before
+approving. Only non-MCP profiles without auto-approval are eligible. Each
+of the 1–32 tasks gets a managed checkout. Parallel tasks must declare
+disjoint literal relative paths. File assignments are instructions, not a
+sandbox. Status reports observed out-of-scope paths when `scope_checked` is
+true, along with workspace IDs and model reports. Review actual changes
+before integrating. A workflow finishing does not imply verified code.
+
+Repeat apply with the same digest to admit newly ready tasks. Dependency
+commits must be clean and mergeable. A conflict blocks the dependent task.
+Use `workflow show plan.RUN` to inspect execution independently of the planner.
+Keep the planning agent's history for show, apply and status.
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
