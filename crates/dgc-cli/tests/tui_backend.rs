@@ -10,6 +10,9 @@
 #[path = "../src/attention.rs"]
 mod attention;
 mod common;
+#[allow(dead_code)]
+#[path = "../src/endpoint.rs"]
+mod endpoint;
 
 #[allow(dead_code)]
 #[path = "../src/output.rs"]

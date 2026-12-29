@@ -17,7 +17,7 @@ commands, credentials. dgc exists so that layer is small enough to audit and
 closed by default:
 
 - **Local only.** The daemon listens on a Unix socket that only your UID can
-  connect to. It opens no TCP or UDP port and has no remote access.
+  connect to. It opens no TCP or UDP port. See [SSH access](#ssh-access) for remote use.
 - **No credential handling.** dgc never reads, stores or forwards API keys or
   login tokens. Claude Code and Codex keep their own logins; they inherit the
   daemon's environment, including any keys in it (see
@@ -307,7 +307,112 @@ Use `x` to stop or `r` to retry, then Enter to confirm or Esc to cancel.
 Esc closes the browser. Review pending requests from the tree with `p`.
 See the [recorded run and restart](docs/orchestrator/parallel-runs-screen.txt).
 
+### Roles, dependencies and integration
+
+Use `runs start --provider claude --profile NAME` to pin the model and mode
+of a matching launch profile at reservation time. Profiles that enable MCP
+or auto-approval are rejected. Omit the profile for the defaults above.
+
+- Repeat `--depends-on RUN` to include earlier results. Each prerequisite
+  must belong to the project. The latest attempt of every task must have
+  succeeded and stopped. Commit all changes first. A busy checkout, pending
+  shutdown, missing registration, dirty tree or conflict blocks admission.
+- `dgc runs integrate RUN --branch verification-42 [--script check]` creates a
+  separate managed worktree and prints its workspace ID and path. Git combines
+  the task commits using [merge-tree](https://git-scm.com/docs/git-merge-tree)
+  and [commit-tree](https://git-scm.com/docs/git-commit-tree) on the run's
+  pinned base. This requires Git with `merge-tree --write-tree`. Original
+  branches, indexes and checkouts stay in place. No push or merge to the
+  target branch is performed.
+- The optional script must already be trusted. A failed script launch leaves
+  the printed workspace available. Inspect `dgc script ls --workspace WS`,
+  review `dgc script trust --workspace WS` if needed, then use
+  `dgc script start check --workspace WS`. Check the exit status with
+  `script ls` and output with `script logs check --workspace WS`.
+  A successful launch alone does not establish a passing test.
+- `dgc child PARENT --workspace WS --profile NAME "task"` lets the user
+  assign a child to another registered dgc worktree of the same project.
+  Create the worktree first. The profile must disable auto-approval.
+  The parent retains its normal MCP authority over descendants. Choose a
+  parent you trust with this task. MCP creation itself stays in the caller's
+  workspace. Worktrees separate checkouts and share the Git repository.
+
+Optional daemon limits in `config.toml` apply to new launches and resumes
+including schedules. Each unset limit is unbounded. Live sessions include
+idle agents and agents waiting for approval. A full limit rejects admission.
+Lowering a limit does not kill sessions or discard existing messages.
+The separate `run_concurrency` cap still applies.
+
+```toml
+[limits]
+max_running_agents = 6
+max_running_per_project = 3
+max_children_per_agent = 4
+max_queued_messages = 30 # per agent, for new queued messages
+```
+
+## Workflows
+
+Keep the definition in an explicit TOML file. In this example, define
+`developer` and `reviewer` in the daemon's [launch profiles](#launch-profiles)
+with MCP and auto-approval disabled. Give the reviewer a read-only role.
+
+```toml
+[[workflows.feature.steps]]
+name = "implement"
+profile = "developer"
+prompt = "Implement the agreed change and commit it in this worktree"
+
+[[workflows.feature.steps]]
+name = "review"
+profile = "reviewer"
+prompt = "Review the preceding commits"
+depends_on = ["implement"]
+
+[[workflows.feature.steps]]
+name = "test"
+script = "check"
+depends_on = ["implement"]
+
+[[workflows.feature.steps]]
+name = "confirm"
+require_user = true
+depends_on = ["review", "test"]
+```
+
+```sh
+dgc workflow run feature --file workflow.toml --project "$PROJECT" \
+  --base main --request-id feature-42 --dry-run
+```
+
+Remove `--dry-run` to advance all ready steps once. Repeat the same command
+and request ID after a prerequisite finishes or the daemon restarts. A run
+receipt is reused across invocations. The first step pins the base commit.
+Changing the plan, input, project or resolved profile settings requires a
+new request ID. `--prompt` supplies a fallback for steps with no prompt.
+Use 1–32 steps with distinct names. Names and request keys accept 1–64
+ASCII letters, digits, underscores and hyphens. Unknown dependencies and
+cycles fail before launch. Dry runs only check the local plan and its order.
+
+Each profile step has its own worktree. Commit changes before dependent
+agents start. A script step must depend directly on one profile step.
+It checks verification evidence for that step's current snapshot. Add
+`--start-checks` to launch missing checks from a previously trusted
+`dgc.json`. Inspect failures and use `review verify` for an explicit retry.
+Use `--confirm confirm` to acknowledge the named checkpoint for one invocation.
+This has no effect on provider permission requests. `--json` reports step
+states and a `complete` flag. Exit 0 means the advancement request succeeded.
+No scheduler runs the remaining steps in the background.
+
 ## Reviewing a run
+
+Compare implementation reports, independent reviews, open findings and actual
+checks with `dgc runs compare RUN`. Matching paths across tasks indicate possible
+overlap. Missing evidence is marked incomplete. Use `dgc turns AGENT` for
+the last 24 turn observations and `dgc review status AGENT` for a single
+attempt. Add a private finding with `review note AGENT --snapshot HASH --text TEXT`.
+Use `review resolve AGENT NUMBER [--reopen]` to update it. These annotations
+send nothing to the provider. See the [quality guide](docs/orchestrator/quality.md).
 
 Press `D` on an attempt in `B`, or on an agent or workspace in the tree.
 Use Up/Down, Page Up/Down, Home/End and Left/Right to read the patch.
@@ -399,6 +504,15 @@ old drafts, reload and review again. If the connection breaks, inspect
 
 ## Monitoring and waiting
 
+- `dgc doctor [--project PROJECT]` checks the current daemon, providers,
+  directory permissions, missing workspaces and recovery status.
+- `dgc usage [--today] [--project PROJECT | --agent AGENT | --run RUN]`
+  summarizes retained samples and elapsed time. Use `--include-children`
+  with an agent. Missing usage stays unknown.
+- `dgc storage [--warn-bytes N] [--archived-days N]` reports retained bytes
+  and previews cleanup eligibility. Doctor and storage never start a daemon.
+  See [diagnostics, usage and cleanup](docs/orchestrator/health.md).
+
 ```sh
 dgc status
 dgc attention --json
@@ -428,7 +542,10 @@ dgc runs wait "$RUN" --timeout 30m --json
   that agent outside a dialog. This does not acknowledge a permission.
   [Terminal recording](docs/orchestrator/supervision-screen.txt).
 - `dgc attention --watch [--bell] [--timeout 30m]` polls every five seconds.
-  It reports current issues, then newly visible items and successful turns.
+  Add `--schedule-threshold 3` to notify after three consecutive failed,
+  skipped or missed dispatches (range 1–20, default 1). The count resets
+  after a successful launch or send. The watcher reports current issues,
+  then newly visible items and successful turns.
   It suppresses unchanged rows and old completions on startup. Short-lived
   events between polls can be missed. Output contains IDs and status metadata,
   never prompts or permission bodies. `--json` emits one row per line and
@@ -562,7 +679,10 @@ only that ID and records a discard. An ID already sent or cancelled fails.
 These commands require a user connection and support `--json`.
 
 `dgc resume AGENT --dry-run` reports the current state, session, auto-approval
-and queue count without starting the agent. This does not guarantee admission.
+and queue count without starting the agent. Both single and bulk previews
+include the provider, workspace, latest observed status, pending permissions,
+held input and a changed-file count when available. An unknown count may
+indicate an incomplete Git snapshot. This does not guarantee admission.
 Use `dgc resume AGENT --hold-queue` to keep pending messages paused, even
 across another daemon restart. With a held queue the agent refuses new
 messages. Inspect and cancel individual entries or use `dgc queue release AGENT`
@@ -685,7 +805,7 @@ errors include only `kind`.
 A tool task that panics returns JSON-RPC error `-32603` with the request ID
 and the message `Internal error`.
 
-The daemon requires a child to share the workspace of an existing, unarchived
+The MCP create tool requires a child to share the workspace of an existing, unarchived
 parent. A root has depth 0, and its children are one level deeper than their
 parent. The top-level `max_agent_depth` in daemon `config.toml` defaults to 3
 and accepts 1–8. A child at the depth limit cannot enable MCP. If no mode is
@@ -896,6 +1016,12 @@ was tested with Claude Haiku and Codex GPT-6 Luna. Real usage-limit exhaustion
 remains unobserved.
 
 ## Schedules and heartbeats
+
+Use `schedule update ID` or `heartbeat update ID` with one or more of
+`--cron EXPR`, `--name NAME`, `--prompt TEXT`, `--expires-in DURATION` and
+`--max-runs N`. Inspect retained attempts with `history ID` and preview future
+times with `next ID [--count N]` under either command. The list includes a
+consecutive issue count and timestamp. See [schedule editing](docs/orchestrator/schedules.md).
 
 A schedule launches a new agent in a workspace on each run. A heartbeat sends
 the same prompt to an existing agent when it is idle. At startup dgc skips
@@ -1253,6 +1379,44 @@ gets no answer in time counts as a disconnect: 15 s for reads, 90 s for
 requests that change something (send, create, interrupt, resume, archive,
 permission answers), which the daemon may spend waiting on the provider or git.
 
+## SSH access
+
+For a remote terminal, verify the SSH host key, connect with
+`ssh -t HOST 'tmux new-session -A -s dgc dgc'` and detach with Ctrl-b then d.
+Reconnect with the same command. Press `z` in tree focus to expand the selected
+stream, then `z` again to return. The normal dialog geometry and permission
+checks apply even while zoomed. Use `!` for current issues, the unread dot
+for agent updates and `attention --watch --bell` in another terminal.
+
+To run a local client, start dgc on the trusted remote host first and
+verify its absolute socket path. Use the same dgc build at both ends.
+Create a fresh local directory and leave the forwarding command running.
+
+```sh
+forward=$(mktemp -d)
+printf '%s\n' "$forward/daemon.sock"
+ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes \
+  -L "$forward/daemon.sock:/run/user/1000/dgc/daemon.sock" HOST
+```
+
+Replace the example remote path. In a second terminal pass the **printed
+local path** to `dgc --remote-socket /absolute/path/daemon.sock tui` or
+`dgc --remote-socket /absolute/path/daemon.sock status`. The socket and
+parent directory must be private and owned by you. This option never
+starts a daemon or falls back to the local endpoint. It rejects supervised
+clients, daemon management, MCP, project management, workflow files and
+local storage or diagnostic operations. Stop SSH to close the tunnel.
+
+The SSH connection authenticates the host. The daemon sees the remote SSH
+process and applies its usual peer checks. Forward only to a trusted account
+and keep the local socket away from other users and supervised processes.
+Anyone able to use the forward may have the remote user's authority. The TUI
+marks this mode `REMOTE`, reconnects to the same path and reloads outstanding
+requests after a disconnect. Inspect uncertain results before retrying.
+See [OpenSSH forwarding](https://man.openbsd.org/ssh.1),
+[tmux sessions](https://man.openbsd.org/tmux.1) and a
+[52-column terminal recording](docs/orchestrator/remote-screen.txt).
+
 ## Storage and environment
 
 Locations follow XDG. `DGC_STATE_ROOT=<dir>` replaces all of them with
@@ -1266,7 +1430,7 @@ experiments).
 | Schedule and heartbeat records | `$XDG_STATE_HOME/dgc/schedules/` |
 | Workspace script output | `$XDG_STATE_HOME/dgc/scripts/` |
 | Trusted `dgc.json` snapshots | `$XDG_STATE_HOME/dgc/script-trust/` |
-| Config (`claude_path`, `codex_path`, `events_max_bytes`, `run_concurrency`, `max_agent_depth`, `archived_retention_days`, `profiles`) | `$XDG_CONFIG_HOME/dgc/config.toml` |
+| Config (`claude_path`, `codex_path`, `events_max_bytes`, `run_concurrency`, `limits`, `max_agent_depth`, `archived_retention_days`, `profiles`) | `$XDG_CONFIG_HOME/dgc/config.toml` |
 | Managed worktrees | `$XDG_DATA_HOME/dgc/worktrees` (`~/.local/share/dgc/worktrees`) |
 
 The daemon's run ledger stores request IDs, task inputs (including prompts)
@@ -1497,8 +1661,11 @@ can probe an unconfigured provider with `--version`.
   follow-ups to an agent), and supervised workspace scripts.
 - **M6:** an MCP server for agents, so an agent can start and drive sub-agents
   through dgc.
-- **Phase B:** remote use (another machine or a phone) over the same socket
-  protocol, under a separate design. Until then dgc stays local only.
+- **M7** covers [recovery and diagnostics](#monitoring-and-waiting).
+- **M8** covers [review evidence and findings](#reviewing-a-run).
+- **M9** covers [roles, dependencies and integration](#roles-dependencies-and-integration).
+- **M10** covers [workflows](#workflows), schedule changes, storage reports and
+  [SSH access](#ssh-access).
 
 ## License
 

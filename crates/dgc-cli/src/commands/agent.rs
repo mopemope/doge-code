@@ -213,6 +213,65 @@ pub enum QueueCommand {
     },
 }
 
+#[derive(clap::Args)]
+pub struct Child {
+    parent: AgentId,
+    #[arg(long)]
+    workspace: WorkspaceId,
+    #[arg(long)]
+    profile: String,
+    prompt: String,
+}
+
+pub async fn child(p: Child, json: bool) -> CliResult<ExitCode> {
+    let agent: Agent = super::connect().await?.call(dgc_protocol::methods::AGENT_CHILD,
+        &serde_json::json!({"parent_id":p.parent,"workspace_id":p.workspace,"profile":p.profile,
+        "title":dgc_protocol::truncate_title(p.prompt.lines().next().unwrap_or_default()),"initial_prompt":p.prompt})).await?;
+    print_agent(&agent, json)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn preview(client: &mut Client, agent: &Agent) -> CliResult<Value> {
+    let id = &agent.id;
+    let mut result: Value = client
+        .call(
+            dgc_protocol::methods::AGENT_QUEUE,
+            &serde_json::json!({"id":id,"action":"preview"}),
+        )
+        .await?;
+
+    result["last"] = crate::attention::observe(client, agent)
+        .await
+        .map_err(|e| e.to_string())?;
+    result["permissions"] = serde_json::json!(
+        dgc_client::list_permissions(client, Some(id.clone()))
+            .await?
+            .len()
+    );
+    let review: Result<dgc_protocol::review::Review, _> = client
+        .call(
+            dgc_protocol::methods::REVIEW_DIFF,
+            &serde_json::json!({"target":id,"files":true}),
+        )
+        .await;
+    result["changed_files"] = match review {
+        Ok(r) if !r.diff.truncated && r.diff.pages == 1 && r.diff.snapshot.is_some() => {
+            let d = r.diff;
+            let files = d
+                .committed
+                .lines()
+                .chain(d.staged.lines())
+                .chain(d.unstaged.lines())
+                .chain(d.untracked.iter().map(String::as_str))
+                .collect::<std::collections::BTreeSet<_>>();
+            serde_json::json!(files.len())
+        }
+        _ => Value::Null,
+    };
+
+    Ok(result)
+}
+
 async fn queue(client: &mut Client, command: QueueCommand, json: bool) -> CliResult<()> {
     use serde_json::json;
     let params = match command {
@@ -402,15 +461,23 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             dry_run: true,
             ..
         } => {
-            let result: Value = client
-                .call(
-                    dgc_protocol::methods::AGENT_QUEUE,
-                    &serde_json::json!({"id":id,"action":"preview"}),
-                )
+            let agent: Agent = client
+                .call(AGENT_GET, &AgentIdParams { id: id.clone() })
                 .await?;
+            let result = preview(&mut client, &agent).await?;
             if json {
                 write_line!("{result}")?;
             } else {
+                write_line!(
+                    "provider={} workspace={} last={} permissions={} changed_files={}",
+                    result["provider"],
+                    result["workspace_id"],
+                    result["last"]["status"],
+                    result["permissions"],
+                    result["changed_files"]
+                        .as_u64()
+                        .map_or_else(|| "unknown".to_owned(), |n| n.to_string())
+                )?;
                 write_line!(
                     "{}  {}  queued={} held={} session={} auto-approve={}",
                     id,
@@ -434,22 +501,25 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             let mut candidates = list_agents(&mut client, AgentListParams::default()).await?;
             candidates.retain(|a| matches!(a.state, AgentState::Stopped | AgentState::Failed));
             if json {
-                let rows = candidates
-                    .iter()
-                    .map(|agent| {
-                        serde_json::json!({
-                            "agent_id":agent.id,
-                            "workspace_id":agent.workspace_id,
-                            "state":agent.state,
-                            "has_session":agent.provider_session_id.is_some(),
-                            "auto_approve":agent.auto_approve
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                let mut rows = Vec::new();
+                for agent in &candidates {
+                    rows.push(preview(&mut client, agent).await?);
+                }
                 write_line!("{}", serde_json::json!({"candidates":rows,"dry_run":true}))?;
             } else {
                 write_line!("Review candidates only. Resume can send queued input.")?;
                 for a in candidates {
+                    let row = preview(&mut client, &a).await?;
+                    write_line!(
+                        "last={} queued={} held={} changed_files={} permissions={}",
+                        row["last"]["status"],
+                        row["queued"],
+                        row["held"],
+                        row["changed_files"]
+                            .as_u64()
+                            .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+                        row["permissions"]
+                    )?;
                     write_line!(
                         "{}  {}  {}  {}{}",
                         a.id,

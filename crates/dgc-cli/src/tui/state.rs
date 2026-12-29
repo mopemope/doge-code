@@ -1016,6 +1016,7 @@ pub struct AppState {
     pub size: (u16, u16),
     pub(super) focus_before_dialog: Focus,
     /// Permissions the user closed the dialog on; not reopened automatically.
+    pub(super) zoom: bool,
     pub(super) unread: HashSet<AgentId>,
     pub(super) dismissed: HashSet<PermissionId>,
     /// A snapshot has been requested and has yet to arrive.
@@ -1062,6 +1063,7 @@ impl Default for AppState {
             permission_details: HashMap::new(),
             size: (80, 24),
             focus_before_dialog: Focus::Tree,
+            zoom: false,
             unread: HashSet::new(),
             dismissed: HashSet::new(),
             snapshot_pending: false,

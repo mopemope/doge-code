@@ -1,0 +1,17 @@
+┌ agt_…1287ae claude idle Review demo ─────────────┐
+│[1] state: starting                               │
+│[2] user (queue): Review demo                     │
+│[3] turn started                                  │
+│[4] state: running                                │
+│[5] error: provider turn failed                   │
+│(error_during_execution, unknown)                 │
+│[6] turn failed                                   │
+│[7] state: idle                                   │
+│                                                  │
+│                                                  │
+│                                                  │
+└──────────────────────────────────────────────────┘
+┌ send: queue│steer│interrupt → agt_…1287ae Review ┐
+│> press i to type to the selected agent           │
+└──────────────────────────────────────────────────┘
+REMOTE zoom [z] daemon ok · 1 agents · pending: appr

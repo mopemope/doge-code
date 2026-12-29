@@ -247,7 +247,7 @@ pub async fn overview(attention: bool, storage: bool, json: bool) -> CliResult<E
 
 // Count logical sizes only, never opening the logs or inspecting worktrees.
 // Stop at known state depths. A rotation or purge can remove a listed file.
-fn storage_report(root: &std::path::Path) -> std::io::Result<Value> {
+pub(super) fn storage_report(root: &std::path::Path) -> std::io::Result<Value> {
     fn size(path: &std::path::Path, depth: u8) -> std::io::Result<u64> {
         let meta = match path.symlink_metadata() {
             Ok(m) => m,
@@ -266,10 +266,16 @@ fn storage_report(root: &std::path::Path) -> std::io::Result<Value> {
         }
         Ok(bytes)
     }
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(std::io::Error::other("expected a state directory"));
+    }
     let mut report = json!({});
     for (name, depth) in [
         ("agents", 2),
         ("runs", 1),
+        ("checks", 1),
+        ("projects", 1),
+        ("script-trust", 1),
         ("workspaces", 1),
         ("schedules", 1),
         ("scripts", 2),
@@ -295,7 +301,11 @@ fn format_item(row: &Value) -> String {
     .filter_map(|k| row[k].as_str())
     .map(escape_line)
     .collect::<Vec<_>>();
-    fields.join("  ")
+    let mut line = fields.join("  ");
+    if let Some(n) = row["consecutive"].as_u64() {
+        line.push_str(&format!("  consecutive={n}"));
+    }
+    line
 }
 
 #[derive(clap::Args)]
@@ -303,6 +313,9 @@ pub struct Attention {
     /// Poll for new items and successful completions.
     #[arg(long)]
     watch: bool,
+    /// Only notify about schedules after this many consecutive issues.
+    #[arg(long,requires="watch",value_parser=clap::value_parser!(u32).range(1..=20))]
+    schedule_threshold: Option<u32>,
     /// Ring the terminal bell with new notices.
     #[arg(long, requires = "watch", conflicts_with = "json")]
     bell: bool,
@@ -347,6 +360,7 @@ pub async fn attention(args: Attention, json: bool) -> CliResult<ExitCode> {
     async fn stream(
         mut client: Client,
         mut changes: Changes,
+        threshold: u32,
         bell: bool,
         json: bool,
     ) -> CliResult<()> {
@@ -354,7 +368,17 @@ pub async fn attention(args: Attention, json: bool) -> CliResult<ExitCode> {
             let report = collect(&mut client, true, true)
                 .await
                 .map_err(|e| e.to_string())?;
-            let rows = changes.update(report.items);
+            let rows = changes.update(
+                report
+                    .items
+                    .into_iter()
+                    .filter(|row| {
+                        row["kind"] != "schedule_issue"
+                            || row["consecutive"].as_u64().unwrap_or_default()
+                                >= u64::from(threshold)
+                    })
+                    .collect(),
+            );
             if !rows.is_empty() && bell {
                 eprint!("\x07");
             }
@@ -368,7 +392,13 @@ pub async fn attention(args: Attention, json: bool) -> CliResult<ExitCode> {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
-    let watch = stream(client, Changes::default(), args.bell, json);
+    let watch = stream(
+        client,
+        Changes::default(),
+        args.schedule_threshold.unwrap_or(1),
+        args.bell,
+        json,
+    );
     if let Some(limit) = args.timeout {
         if let Ok(result) = tokio::time::timeout(limit, watch).await {
             result?;
@@ -381,6 +411,9 @@ pub async fn attention(args: Attention, json: bool) -> CliResult<ExitCode> {
 
 #[test]
 fn monitor_changes_deduplicate_and_notice_new_turns() {
+    assert!(
+        format_item(&json!({"kind":"schedule_issue","consecutive":3})).contains("consecutive=3")
+    );
     let mut changes = Changes::default();
     let rows = vec![
         json!({"kind":"completed","turn_id":"a"}),

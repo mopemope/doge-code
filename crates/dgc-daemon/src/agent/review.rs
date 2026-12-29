@@ -1,5 +1,7 @@
 //! User-only review actions. Never attribute a follow-up to the original turn.
 mod diff;
+mod quality;
+pub(super) use quality::turn_snapshot;
 
 use super::{CreateOptions, runs::Runs};
 use crate::store::ReviewLink;
@@ -320,8 +322,18 @@ impl Runs {
             .attempt(&link.target_id, &ws, false)?
             .is_some_and(|(_, a)| a.turn_id == link.target_turn_id)
             && unchanged(&ws, &link.snapshot).await;
+        crate::handlers::encode(&self.independent(&reviewer, &link, matches_snapshot, 4096)?)
+    }
+
+    fn independent(
+        &self,
+        reviewer: &dgc_protocol::model::Agent,
+        link: &ReviewLink,
+        matches_snapshot: bool,
+        limit: usize,
+    ) -> Result<IndependentReview, RpcError> {
         let events = self.agents.events_page(&AgentEventsParams {
-            agent_id: p.id.clone(),
+            agent_id: reviewer.id.clone(),
             since_seq: 0,
             limit: MAX_EVENTS_LIMIT,
             tail: Some(MAX_EVENTS_LIMIT),
@@ -330,15 +342,21 @@ impl Runs {
         let outcome = crate::answer::latest_turn(&events)
             .filter(|(id, _)| id == &link.reviewer_turn_id)
             .and_then(|(_, o)| o);
-        let answer = crate::answer::completed_with_id(&events, 4096)
+        let answer = crate::answer::completed_with_id(&events, limit)
             .filter(|(id, _)| id == &link.reviewer_turn_id)
             .map(|(_, text)| text);
-        Ok(
-            json!({"agent_id":p.id,"target_id":link.target_id,"target_turn_id":link.target_turn_id,
-            "reviewer_turn_id":link.reviewer_turn_id,"snapshot":link.snapshot,
-            "provider":reviewer.provider,"state":reviewer.state,"matches_snapshot":matches_snapshot,
-            "outcome":outcome,"answer":answer}),
-        )
+        Ok(IndependentReview {
+            agent_id: reviewer.id.clone(),
+            target_id: link.target_id.clone(),
+            target_turn_id: link.target_turn_id.clone(),
+            reviewer_turn_id: link.reviewer_turn_id.clone(),
+            snapshot: link.snapshot.clone(),
+            provider: reviewer.provider,
+            state: reviewer.state,
+            matches_snapshot,
+            outcome,
+            answer,
+        })
     }
 
     pub(super) async fn verify(&self, p: Verify) -> Result<Value, RpcError> {

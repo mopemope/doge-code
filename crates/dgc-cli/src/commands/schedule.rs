@@ -5,11 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{ArgGroup, Args, Subcommand};
 use dgc_client::{Client, ClientError};
+use dgc_daemon::schedule::localtime::format_local;
 use dgc_protocol::ids::{AgentId, ScheduleId, WorkspaceId};
 use dgc_protocol::methods::{
-    AGENT_GET, AgentIdParams, SCHEDULE_CREATE, SCHEDULE_GET, SCHEDULE_LIST, SCHEDULE_PAUSE,
-    SCHEDULE_REMOVE, SCHEDULE_RESUME, SCHEDULE_RUN, ScheduleCreateParams, ScheduleIdParams,
-    ScheduleKind, ScheduleListParams, ScheduleListResult, ScheduleTargetParams,
+    AGENT_GET, AgentIdParams, SCHEDULE_CREATE, SCHEDULE_GET, SCHEDULE_LIST, SCHEDULE_NEXT,
+    SCHEDULE_PAUSE, SCHEDULE_REMOVE, SCHEDULE_RESUME, SCHEDULE_RUN, SCHEDULE_UPDATE,
+    ScheduleCreateParams, ScheduleIdParams, ScheduleKind, ScheduleListParams, ScheduleListResult,
+    ScheduleNextParams, ScheduleNextResult, ScheduleTargetParams, ScheduleUpdateParams,
 };
 use dgc_protocol::model::{Agent, Schedule, ScheduleRun, ScheduleTarget};
 use dgc_protocol::rpc::NOT_FOUND;
@@ -35,6 +37,36 @@ pub struct CreateOptions {
     expires_in: Option<i64>,
     /// Prompt to send on each run.
     prompt: String,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("changes").required(true).multiple(true)
+    .args(["cron", "name", "prompt", "max_runs", "expires_in"])))]
+pub struct UpdateOptions {
+    id: ScheduleId,
+    /// New five-field cron expression or macro.
+    #[arg(long, value_name = "EXPR")]
+    cron: Option<String>,
+    /// New display name.
+    #[arg(long)]
+    name: Option<String>,
+    /// Prompt for subsequent runs.
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Total successful runs, including previous ones.
+    #[arg(long, value_name = "N")]
+    max_runs: Option<u32>,
+    /// Set a new expiry relative to now.
+    #[arg(long, value_name = "DUR", value_parser = parse_expiry)]
+    expires_in: Option<i64>,
+}
+
+#[derive(Args)]
+pub struct NextOptions {
+    id: ScheduleId,
+    /// Number of future times to show, from 1 to 100.
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=100))]
+    count: u32,
 }
 
 #[derive(Subcommand)]
@@ -67,6 +99,12 @@ pub enum ScheduleCommand {
     Ls,
     /// Show a schedule's settings and recent runs.
     Show { id: ScheduleId },
+    /// Edit a schedule without changing its target or permission mode.
+    Update(UpdateOptions),
+    /// List recent run outcomes, oldest first.
+    History { id: ScheduleId },
+    /// Preview future automatic runs.
+    Next(NextOptions),
     /// Pause automatic runs.
     Pause { id: ScheduleId },
     /// Resume automatic runs.
@@ -90,6 +128,12 @@ pub enum HeartbeatCommand {
     Ls,
     /// Show a heartbeat's settings and recent runs.
     Show { id: ScheduleId },
+    /// Edit a heartbeat without changing its target.
+    Update(UpdateOptions),
+    /// List recent run outcomes, oldest first.
+    History { id: ScheduleId },
+    /// Preview future automatic sends.
+    Next(NextOptions),
     /// Remove a heartbeat.
     Rm { id: ScheduleId },
 }
@@ -117,6 +161,11 @@ pub async fn run(command: ScheduleCommand, json: bool) -> CliResult<ExitCode> {
         }
         ScheduleCommand::Ls => list(&mut client, ScheduleKind::NewAgent, json).await?,
         ScheduleCommand::Show { id } => show(&mut client, id, json).await?,
+        ScheduleCommand::Update(options) => {
+            update(&mut client, ScheduleKind::NewAgent, options, json).await?
+        }
+        ScheduleCommand::History { id } => history(&mut client, id, json).await?,
+        ScheduleCommand::Next(options) => next(&mut client, options, json).await?,
         ScheduleCommand::Pause { id } => set_state(&mut client, SCHEDULE_PAUSE, id, json).await?,
         ScheduleCommand::Resume { id } => set_state(&mut client, SCHEDULE_RESUME, id, json).await?,
         ScheduleCommand::Run { id } => {
@@ -144,6 +193,11 @@ pub async fn heartbeat(command: HeartbeatCommand, json: bool) -> CliResult<ExitC
         }
         HeartbeatCommand::Ls => list(&mut client, ScheduleKind::Agent, json).await?,
         HeartbeatCommand::Show { id } => show(&mut client, id, json).await?,
+        HeartbeatCommand::Update(options) => {
+            update(&mut client, ScheduleKind::Agent, options, json).await?
+        }
+        HeartbeatCommand::History { id } => history(&mut client, id, json).await?,
+        HeartbeatCommand::Next(options) => next(&mut client, options, json).await?,
         HeartbeatCommand::Rm { id } => remove(&mut client, id, json).await?,
     }
     Ok(ExitCode::SUCCESS)
@@ -182,13 +236,58 @@ async fn create(
         expires_at: options.expires_in,
     };
     let schedule: Schedule = client.call(SCHEDULE_CREATE, &params).await?;
+    write_registration(&schedule, heartbeat_mode.as_deref(), json)
+}
+
+async fn update(
+    client: &mut Client,
+    kind: ScheduleKind,
+    options: UpdateOptions,
+    json: bool,
+) -> CliResult<()> {
+    // The target never changes in place. Finish the warning lookup before
+    // mutating so a failed lookup cannot make a committed update look failed.
+    let heartbeat_mode = if kind == ScheduleKind::Agent {
+        let schedule: Schedule = client
+            .call(
+                SCHEDULE_GET,
+                &ScheduleIdParams {
+                    id: options.id.clone(),
+                },
+            )
+            .await?;
+        match &schedule.target {
+            ScheduleTarget::Agent { agent_id } => agent_auto_approve_mode(client, agent_id).await?,
+            ScheduleTarget::NewAgent { .. } => None,
+        }
+    } else {
+        None
+    };
+    let params = ScheduleUpdateParams {
+        id: options.id,
+        kind,
+        name: options.name,
+        prompt: options.prompt,
+        cron: options.cron,
+        max_runs: options.max_runs,
+        expires_at: options.expires_in,
+    };
+    let schedule: Schedule = client.call(SCHEDULE_UPDATE, &params).await?;
+    write_registration(&schedule, heartbeat_mode.as_deref(), json)
+}
+
+fn write_registration(
+    schedule: &Schedule,
+    heartbeat_mode: Option<&str>,
+    json: bool,
+) -> CliResult<()> {
     let auto_approve_mode = match &schedule.target {
         ScheduleTarget::NewAgent {
             auto_approve: true,
             mode,
             ..
         } => Some(mode.as_deref().unwrap_or("-")),
-        _ => heartbeat_mode.as_deref(),
+        _ => heartbeat_mode,
     };
     if let Some(mode) = auto_approve_mode {
         eprintln!(
@@ -201,10 +300,49 @@ async fn create(
     if json {
         write_line!(
             "{}",
-            output::escape_json_line(&serde_json::to_string(&schedule)?)
+            output::escape_json_line(&serde_json::to_string(schedule)?)
         )?;
     } else {
         write_line!("{}", schedule.id)?;
+    }
+    Ok(())
+}
+
+async fn history(client: &mut Client, id: ScheduleId, json: bool) -> CliResult<()> {
+    let schedule: Schedule = client.call(SCHEDULE_GET, &ScheduleIdParams { id }).await?;
+    if json {
+        write_line!(
+            "{}",
+            output::escape_json_line(&serde_json::to_string(&schedule.recent_runs)?)
+        )?;
+    } else {
+        for run in &schedule.recent_runs {
+            write_line!(
+                "scheduled {}  actual {}",
+                format_local(run.scheduled_for),
+                output::schedule_run_line(run)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn next(client: &mut Client, options: NextOptions, json: bool) -> CliResult<()> {
+    let result: ScheduleNextResult = client
+        .call(
+            SCHEDULE_NEXT,
+            &ScheduleNextParams {
+                id: options.id,
+                count: options.count,
+            },
+        )
+        .await?;
+    if json {
+        write_line!("{}", serde_json::to_string(&result)?)?;
+    } else {
+        for time in result.times {
+            write_line!("{}", format_local(time))?;
+        }
     }
     Ok(())
 }
@@ -220,7 +358,15 @@ async fn list(client: &mut Client, kind: ScheduleKind, json: bool) -> CliResult<
     } else {
         for entry in &result.schedules {
             let auto_approve = target_auto_approve(client, &entry.target).await?;
-            write_line!("{}", output::schedule_line(entry, auto_approve))?;
+            let mut line = output::schedule_line(entry, auto_approve);
+            if let Some(at) = entry.last_issue_at {
+                line.push_str(&format!(
+                    "  consecutive issues: {}  last: {}",
+                    entry.consecutive_issues,
+                    format_local(at)
+                ));
+            }
+            write_line!("{line}")?;
         }
     }
     Ok(())

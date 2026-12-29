@@ -180,3 +180,92 @@ pub struct ReviewRequest {
     pub provider: crate::model::ProviderKind,
     pub snapshot: String,
 }
+
+/// A bounded, observational record. Paths describe the checkout at a boundary,
+/// not authorship. Missing data must never be interpreted as a clean tree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnSnapshot {
+    pub base: String,
+    pub head: String,
+    pub snapshot: Option<String>,
+    pub files: Vec<String>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnChange {
+    pub turn_id: TurnId,
+    pub started_at: String,
+    pub before: Option<TurnSnapshot>,
+    pub after: Option<TurnSnapshot>,
+    pub outcome: Option<TurnOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReviewNote {
+    Add {
+        agent_id: AgentId,
+        snapshot: String,
+        text: String,
+    },
+    Resolve {
+        agent_id: AgentId,
+        number: usize,
+        resolved: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub number: usize,
+    pub turn_id: TurnId,
+    pub snapshot: String,
+    pub text: String,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndependentReview {
+    pub agent_id: AgentId,
+    pub target_id: AgentId,
+    pub target_turn_id: TurnId,
+    pub reviewer_turn_id: TurnId,
+    pub provider: crate::model::ProviderKind,
+    pub state: crate::model::AgentState,
+    pub snapshot: String,
+    pub matches_snapshot: bool,
+    pub outcome: Option<TurnOutcome>,
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewStatus {
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub snapshot: Option<String>,
+    pub outcome: Option<TurnOutcome>,
+    pub model_report: Option<String>,
+    pub reviews: Vec<IndependentReview>,
+    pub reviews_incomplete: bool,
+    pub findings: Option<Vec<Finding>>,
+    pub open_findings: usize,
+    pub checks: Vec<CheckSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComparisonRow {
+    pub task_id: crate::ids::TaskId,
+    pub agent_id: AgentId,
+    pub status: crate::run::AttemptStatus,
+    pub report: Option<ReviewStatus>,
+    pub files_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunComparison {
+    pub id: crate::ids::RunId,
+    pub tasks: Vec<ComparisonRow>,
+    pub overlaps: std::collections::BTreeMap<String, Vec<crate::ids::TaskId>>,
+    pub incomplete: bool,
+}

@@ -63,6 +63,14 @@ rpc_methods! {
     AgentQueue => AGENT_QUEUE = "agent.queue",
     AgentResume => AGENT_RESUME = "agent.resume",
     AgentEvents => AGENT_EVENTS = "agent.events",
+    ReviewStatus => REVIEW_STATUS = "review.status",
+    ReviewNote => REVIEW_NOTE = "review.note",
+    TurnList => TURN_LIST = "turn.list",
+    RunCompare => RUN_COMPARE = "run.compare",
+    ScheduleUpdate => SCHEDULE_UPDATE = "schedule.update",
+    ScheduleNext => SCHEDULE_NEXT = "schedule.next",
+    AgentChild => AGENT_CHILD = "agent.child",
+    RunIntegrate => RUN_INTEGRATE = "run.integrate",
     ReviewDiff => REVIEW_DIFF = "review.diff",
     ReviewRequest => REVIEW_REQUEST = "review.request",
     ReviewShow => REVIEW_SHOW = "review.show",
@@ -649,6 +657,28 @@ pub struct ScriptLogsResult {
     /// character. A caller using a small byte limit can retry with a larger one.
     pub next_offset: u64,
     pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleUpdateParams {
+    pub id: ScheduleId,
+    pub kind: ScheduleKind,
+    pub cron: Option<String>,
+    pub prompt: Option<String>,
+    pub name: Option<String>,
+    pub max_runs: Option<u32>,
+    pub expires_at: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleNextParams {
+    pub id: ScheduleId,
+    pub count: u32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleNextResult {
+    pub times: Vec<i64>,
 }
 
 #[cfg(test)]

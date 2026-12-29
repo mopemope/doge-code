@@ -432,6 +432,7 @@ pub(crate) struct HeartbeatTarget {
 
 /// State shared by the manager and every actor.
 struct Shared {
+    max_queued_messages: Option<usize>,
     ledger: Mutex<()>,
     slot_changed: tokio::sync::Notify,
     store: Arc<Store>,
@@ -940,6 +941,11 @@ enum PurgeStage {
 #[cfg(test)]
 type PurgeStageHook = Box<dyn FnMut(PurgeStage) + Send>;
 
+enum LaunchSource<'a> {
+    Handoff(&'a AgentId),
+    IsolatedChild,
+}
+
 /// Supervises agents. Cheap to share behind an `Arc`.
 pub struct AgentManager {
     shared: Arc<Shared>,
@@ -962,6 +968,7 @@ pub struct AgentManager {
     timeouts: ProviderTimeouts,
     profiles: BTreeMap<String, ProfileConfig>,
     max_agent_depth: u32,
+    limits: crate::config::AgentLimits,
     mcp_program: Option<PathBuf>,
     mcp_env: Result<Vec<(String, String)>, McpLaunchError>,
 }
@@ -1012,6 +1019,7 @@ impl AgentManager {
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         Self {
             shared: Arc::new(Shared {
+                max_queued_messages: config.limits.max_queued_messages,
                 ledger: Mutex::new(()),
                 slot_changed: tokio::sync::Notify::new(),
                 store,
@@ -1044,6 +1052,7 @@ impl AgentManager {
             timeouts: ProviderTimeouts::default(),
             profiles: config.profiles,
             max_agent_depth: config.max_agent_depth,
+            limits: config.limits,
             mcp_program: std::env::current_exe()
                 .ok()
                 .filter(|path| path.to_str().is_some()),
@@ -1157,10 +1166,79 @@ impl AgentManager {
         Ok(profile.provider)
     }
 
+    pub(crate) async fn create_isolated_child(
+        &self,
+        params: AgentCreateParams,
+    ) -> Result<Agent, AgentError> {
+        if params.parent_id.is_none()
+            || params.profile.is_none()
+            || params.initial_prompt.trim().is_empty()
+        {
+            return Err(AgentError::InvalidParams(
+                "parent, profile and prompt required".into(),
+            ));
+        }
+        let gate = self.workspace_start_gate(&params.workspace_id);
+        let _starts = gate.lock.read().await;
+        let ws = self.active_workspace(&params.workspace_id)?;
+        self.create_in_workspace(
+            params,
+            CreateOptions::default(),
+            ws,
+            Some(LaunchSource::IsolatedChild),
+            None,
+            None,
+        )
+        .await
+    }
+
+    // Called with the live registry locked, before writing any new prompt or queue.
+    fn check_capacity(
+        &self,
+        live: &HashMap<AgentId, LiveAgent>,
+        ws: &Workspace,
+        parent: Option<&AgentId>,
+    ) -> Result<(), AgentError> {
+        let full = || AgentError::InvalidState {
+            state: "agent_limit_reached".into(),
+        };
+        let limits = &self.limits;
+        if limits
+            .max_running_agents
+            .is_some_and(|max| live.len() >= max)
+        {
+            return Err(full());
+        }
+        if let Some(max) = limits.max_running_per_project {
+            let mut count = 0;
+            for current in live.values() {
+                if self.active_workspace(&current.workspace_id)?.project_id == ws.project_id {
+                    count += 1;
+                }
+            }
+            if count >= max {
+                return Err(full());
+            }
+        }
+        if let (Some(parent), Some(max)) = (parent, limits.max_children_per_agent) {
+            let mut count = 0;
+            for id in live.keys() {
+                if self.load(id)?.parent_id.as_ref() == Some(parent) {
+                    count += 1;
+                }
+            }
+            if count >= max {
+                return Err(full());
+            }
+        }
+        Ok(())
+    }
+
     fn child_depth(
         &self,
         params: &AgentCreateParams,
         auto_approve: bool,
+        isolated: bool,
     ) -> Result<u32, AgentError> {
         let Some(parent_id) = &params.parent_id else {
             return Ok(0);
@@ -1176,7 +1254,21 @@ impl AgentManager {
                 "parent agent is archived".to_owned(),
             ));
         }
-        if parent.workspace_id != params.workspace_id {
+        if isolated {
+            let source = self.active_workspace(&parent.workspace_id)?;
+            let target = self.active_workspace(&params.workspace_id)?;
+            if auto_approve
+                || source.id == target.id
+                || source.path == target.path
+                || !target.owned
+                || target.isolation != dgc_protocol::model::Isolation::Worktree
+                || source.project_id != target.project_id
+            {
+                return Err(AgentError::InvalidParams(
+                    "need a separate managed project worktree and non-auto profile".into(),
+                ));
+            }
+        } else if parent.workspace_id != params.workspace_id {
             return Err(AgentError::InvalidParams(
                 "parent agent is in a different workspace".to_owned(),
             ));
@@ -1242,7 +1334,7 @@ impl AgentManager {
         mut params: AgentCreateParams,
         options: CreateOptions,
         workspace: Workspace,
-        handoff_source: Option<&AgentId>,
+        source: Option<LaunchSource<'_>>,
         binding: Option<ledger::Binding>,
         reviewer: Option<review::ReviewerStart>,
     ) -> Result<Agent, AgentError> {
@@ -1288,7 +1380,8 @@ impl AgentManager {
                     state: "attempt_agent_exists".into(),
                 });
             }
-            if let Some(source) = handoff_source {
+            self.check_capacity(&live, &workspace, params.parent_id.as_ref())?;
+            if let Some(LaunchSource::Handoff(source)) = source {
                 let (current, _) = self.handoff_source(source)?;
                 if current.workspace_id != params.workspace_id
                     || live
@@ -1298,7 +1391,11 @@ impl AgentManager {
                     return Err(AgentError::HandoffChanged);
                 }
             }
-            let depth = self.child_depth(&params, auto_approve)?;
+            let depth = self.child_depth(
+                &params,
+                auto_approve,
+                matches!(source, Some(LaunchSource::IsolatedChild)),
+            )?;
             let mcp = self.mcp_launch(&id, params.mcp)?;
             let mut agent = Agent {
                 id,
@@ -1479,7 +1576,7 @@ impl AgentManager {
                     create,
                     CreateOptions::default(),
                     workspace,
-                    Some(&source.id),
+                    Some(LaunchSource::Handoff(&source.id)),
                     None,
                     None,
                 )
@@ -1550,6 +1647,7 @@ impl AgentManager {
         {
             return Err(AgentError::PreviousProvider(survivor.pid));
         }
+        self.check_capacity(&live, &workspace, agent.parent_id.as_ref())?;
         let adapter = self.adapter(agent.provider)?;
         let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
         let mut queue = load_queue(&self.shared.queue_path(id))?;

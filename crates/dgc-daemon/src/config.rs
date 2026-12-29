@@ -81,11 +81,21 @@ pub struct DaemonConfig {
     /// Maximum nesting depth of a child agent.
     pub max_agent_depth: u32,
     pub run_concurrency: usize,
+    pub limits: AgentLimits,
     /// Automatically purge archived records older than this many days.
     pub archived_retention_days: Option<u32>,
     /// Named launch settings, ordered by name.
     #[serde(deserialize_with = "deserialize_profiles")]
     pub profiles: BTreeMap<String, ProfileConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentLimits {
+    pub max_queued_messages: Option<usize>,
+    pub max_running_agents: Option<usize>,
+    pub max_running_per_project: Option<usize>,
+    pub max_children_per_agent: Option<usize>,
 }
 
 impl Default for DaemonConfig {
@@ -96,6 +106,7 @@ impl Default for DaemonConfig {
             events_max_bytes: DEFAULT_EVENTS_MAX_BYTES,
             max_agent_depth: 3,
             run_concurrency: 2,
+            limits: AgentLimits::default(),
             archived_retention_days: None,
             profiles: BTreeMap::new(),
         }

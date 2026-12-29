@@ -46,7 +46,13 @@ pub fn render(state: &AppState, frame: &mut Frame) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let (tree, right, status) = panes(area);
+    let (tree, mut right, status) = panes(area);
+    // All dialogs retain their normal layout, including permission controls.
+    let zoom = state.zoom && state.dialog.is_none();
+    if zoom {
+        right = area;
+        right.height = area.height.saturating_sub(1);
+    }
     let input_height = if state.permission_hint().is_some() {
         4
     } else {
@@ -55,7 +61,9 @@ pub fn render(state: &AppState, frame: &mut Frame) {
     let [stream, input] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(input_height)]).areas(right);
 
-    render_tree(state, frame, tree);
+    if !zoom {
+        render_tree(state, frame, tree);
+    }
     render_stream(state, frame, stream);
     let input_cursor = render_input(state, frame, input);
     render_status(state, frame, status);
@@ -432,6 +440,12 @@ fn render_input(state: &AppState, frame: &mut Frame, area: Rect) -> Option<(u16,
 
 fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     let mut spans = Vec::new();
+    if crate::endpoint::remote() {
+        spans.push(Span::styled("REMOTE ", Style::default().fg(WARN)));
+    }
+    if state.zoom && state.dialog.is_none() {
+        spans.push(Span::raw("zoom [z] "));
+    }
     match &state.status.connection {
         ConnectionState::Connected => spans.push(Span::raw("daemon ok")),
         ConnectionState::Disconnected { reason } => spans.push(Span::styled(
@@ -1534,6 +1548,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn milestone_zoom_preserves_stream_in_narrow_terminal() {
+        let mut f = Fx::new();
+        let a1 = f.a1.clone();
+        f.select(&a1, &["agent output"]);
+        f.state.zoom = true;
+        let text = screen(&draw(&f.state, 42, 15));
+        assert!(
+            text.contains("zoom [z]")
+                && text.contains("agent output")
+                && !text.contains("doge-code"),
+            "{text}"
+        );
     }
 
     #[test]

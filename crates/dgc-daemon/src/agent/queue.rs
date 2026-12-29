@@ -86,7 +86,7 @@ pub(super) fn apply(
     match action {
         Action::Preview => Ok(
             json!({"dry_run":true,"agent_id":agent.id,"workspace_id":agent.workspace_id,
-            "state":agent.state,"has_session":agent.provider_session_id.is_some(),"auto_approve":agent.auto_approve,
+            "provider":agent.provider,"state":agent.state,"has_session":agent.provider_session_id.is_some(),"auto_approve":agent.auto_approve,
             "queued":count,"held":held}),
         ),
         Action::List { offset } => {
