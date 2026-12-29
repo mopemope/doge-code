@@ -46,6 +46,12 @@ pub enum Action {
         #[arg(long)]
         text: String,
     },
+    /// Register structured findings as local notes, without sending them.
+    Import {
+        reviewer: AgentId,
+        #[arg(long)]
+        snapshot: String,
+    },
     /// Mark one local finding resolved, or reopen it.
     Resolve {
         agent_id: AgentId,
@@ -85,6 +91,51 @@ pub enum Action {
 pub async fn action(command: Action, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let (method, params, label) = match command {
+        Action::Import { reviewer, snapshot } => {
+            let review: IndependentReview = client
+                .call(REVIEW_SHOW, &AgentIdParams { id: reviewer })
+                .await?;
+            if review.snapshot != snapshot
+                || !review.matches_snapshot
+                || review.verdict != "changes_requested"
+                || review.issues.is_empty()
+            {
+                return Err("expected current structured findings".into());
+            }
+            let mut added = vec![];
+            for issue in review.issues {
+                let text = issue.note();
+                let report: ReviewStatus = client
+                    .call(
+                        REVIEW_STATUS,
+                        &AgentIdParams {
+                            id: review.target_id.clone(),
+                        },
+                    )
+                    .await?;
+                if report
+                    .findings
+                    .iter()
+                    .flatten()
+                    .any(|f| f.snapshot == snapshot && f.text == text)
+                {
+                    continue;
+                }
+                let note: Finding = client
+                    .call(
+                        REVIEW_NOTE,
+                        &ReviewNote::Add {
+                            agent_id: review.target_id.clone(),
+                            snapshot: snapshot.clone(),
+                            text,
+                        },
+                    )
+                    .await?;
+                added.push(note.number);
+            }
+            write_line!("{}", serde_json::json!({"added":added}))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Action::Status { agent_id } => {
             let report: ReviewStatus = client
                 .call(REVIEW_STATUS, &AgentIdParams { id: agent_id })
@@ -227,7 +278,7 @@ pub async fn action(command: Action, json: bool) -> CliResult<ExitCode> {
                 "outdated or unavailable"
             }
         )?;
-        write_line!("Model review (unverified)  {}", field("outcome"))?;
+        write_line!("Model review (unverified)  {}", field("verdict"))?;
         if let Some(answer) = value["answer"].as_str() {
             for line in answer.lines() {
                 write_line!("{}", escape_line(line))?;
@@ -360,7 +411,7 @@ fn print_report(report: &ReviewStatus) -> CliResult<()> {
             "  Independent review {}  {:?}  {}  {}",
             review.agent_id,
             review.provider,
-            outcome(review.outcome),
+            escape_line(&review.verdict),
             if review.matches_snapshot {
                 "matches checkout"
             } else {

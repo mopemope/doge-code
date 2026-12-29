@@ -229,6 +229,8 @@ pub struct Finding {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndependentReview {
+    pub verdict: String,
+    pub issues: Vec<ReviewIssue>,
     pub agent_id: AgentId,
     pub target_id: AgentId,
     pub target_turn_id: TurnId,
@@ -243,6 +245,8 @@ pub struct IndependentReview {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewStatus {
+    pub latest_turn: Option<TurnId>,
+    pub latest_outcome: Option<TurnOutcome>,
     pub agent_id: AgentId,
     pub turn_id: TurnId,
     pub snapshot: Option<String>,
@@ -270,4 +274,36 @@ pub struct RunComparison {
     pub tasks: Vec<ComparisonRow>,
     pub overlaps: std::collections::BTreeMap<String, Vec<crate::ids::TaskId>>,
     pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewIssue {
+    pub severity: String,
+    pub file: String,
+    pub line: u32,
+    pub description: String,
+    pub reproduction: String,
+}
+impl ReviewIssue {
+    pub fn note(&self) -> String {
+        format!(
+            "[{}] {}:{} {} ({})",
+            self.severity, self.file, self.line, self.description, self.reproduction
+        )
+    }
+}
+impl ReviewStatus {
+    pub fn approved(&self) -> bool {
+        self.latest_outcome == Some(TurnOutcome::Succeeded)
+            && self.snapshot.is_some()
+            && self.open_findings == 0
+            && !self.reviews_incomplete
+            && self.reviews.first().is_some_and(|r| {
+                r.matches_snapshot
+                    && r.verdict == "approved"
+                    && r.outcome == Some(TurnOutcome::Succeeded)
+                    && r.state == crate::model::AgentState::Stopped
+            })
+    }
 }

@@ -42,6 +42,8 @@ struct CheckHistory {
 
 #[derive(serde::Deserialize, Serialize)]
 pub(crate) struct ReviewLink {
+    #[serde(default)]
+    pub reviewed_turn: Option<dgc_protocol::ids::TurnId>,
     pub target_id: AgentId,
     pub target_turn_id: dgc_protocol::ids::TurnId,
     pub reviewer_turn_id: dgc_protocol::ids::TurnId,

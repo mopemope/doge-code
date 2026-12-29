@@ -560,6 +560,10 @@ impl Runs {
                     }
                 ) || !a.stop_confirmed
                     || a.stop_requested
+                    || !matches!(
+                        self.latest_result(&a.agent_id),
+                        Some((_, Some(TurnOutcome::Succeeded)))
+                    )
                 {
                     return Err(invalid("prerequisite must succeed and stop"));
                 }

@@ -336,11 +336,10 @@ impl Totals {
         self.turns += 1;
         self.duration.record(elapsed)?;
         let v = usage.unwrap_or_default();
-        // Codex "total" is cumulative for a thread. Only the final "last"
-        // sample survives in dgc; it may exclude earlier work in the turn.
+        // Only the adapter can establish the thread baseline.
         let (input, output) = match provider {
             ProviderKind::Claude => (&v["input_tokens"], &v["output_tokens"]),
-            ProviderKind::Codex => (&v["last"]["inputTokens"], &v["last"]["outputTokens"]),
+            ProviderKind::Codex => (&v["turn"]["inputTokens"], &v["turn"]["outputTokens"]),
         };
         self.input.record(input.as_u64())?;
         self.output.record(output.as_u64())
@@ -580,14 +579,14 @@ pub async fn usage(args: Usage, json: bool) -> CliResult<ExitCode> {
             &json!({"agents":agents.len(),"active":active,"completed_turns":completed,
             "unavailable_attempt_agents":missing,"local_day":today,
             "project":args.project,"agent":args.agent,"run":args.run,"include_children":args.include_children,
-            "claude":claude.summary("turn"),"codex":codex.summary("last_sample")}),
+            "claude":claude.summary("turn"),"codex":codex.summary("turn")}),
         )?;
     } else {
         write_line!(
             "Retained history  {} agents  {active} active  {completed} completed turns  {missing} unavailable attempt agents",
             agents.len()
         )?;
-        for (name, t) in [("Claude (turn)", claude), ("Codex (last sample)", codex)] {
+        for (name, t) in [("Claude (turn)", claude), ("Codex (turn)", codex)] {
             write_line!(
                 "{name}  {} turns  {} agents with incomplete history",
                 t.turns,
@@ -623,7 +622,7 @@ mod tests {
                     ProviderKind::Codex,
                     Some(json!({
                         "total":{"inputTokens":cumulative,"outputTokens":50},
-                        "last":{"inputTokens":last,"outputTokens":0},
+                        "last":{"inputTokens":1}, "turn":{"inputTokens":last,"outputTokens":0},
                         "secret":"DO-NOT-DISPLAY"
                     })),
                     Some(400),
@@ -631,7 +630,7 @@ mod tests {
                 .unwrap();
         }
         totals.record(ProviderKind::Codex, None, None).unwrap();
-        let v = totals.summary("last_sample");
+        let v = totals.summary("turn");
         assert_eq!(v["input_tokens"], json!({"observed":56,"unknown_turns":1}));
         assert_eq!(v["output_tokens"], json!({"observed":0,"unknown_turns":1}));
         assert_eq!(v["duration_ms"]["observed"], 800);

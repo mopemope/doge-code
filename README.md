@@ -58,7 +58,7 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 11.
+or a purge in progress can take longer. This release uses socket protocol 12. Upgrade both ends and restart before using the stricter workflow and delivery checks.
 Protocol 11 adds paged review data, independent review sessions and
 queue controls. Protocol 10 added session approval availability.
 Every command that connects to the daemon requires the restart when upgrading
@@ -456,9 +456,20 @@ permission, 5 for review, 6 for interruption or cancellation and 124 for
 timeout. Manual confirmation remains invocation-only. Add a separate step
 with `require_review = true` or `require_integration = true` depending on
 one profile step. The former requires a successful independent review of
-the current snapshot and no open findings. It makes no judgment about the
-reviewer's prose. The latter requires a passing integration of the same
+the current snapshot and no open findings. Only the newest independent review can pass. Its complete answer must be a JSON object such as `{"verdict":"approved","findings":[]}` (4096 bytes maximum). Free text and malformed answers are inconclusive. The latter requires a passing integration of the same
 attempts and committed heads. Neither submits work automatically.
+Add `required_checks = ["lint", "test"]` to the integration step to require
+both scripts on the newest integration for these heads. An unsuccessful or
+missing latest follow-up blocks progression even when the original Run passed.
+`runs wait` still reports the original attempts.
+
+`review show` reports the model verdict separately from execution. For
+`changes_requested`, use `dgc review import REVIEWER --snapshot HASH` to
+copy up to 16 structured findings into private notes. Each needs severity
+(low, medium, high or critical), file, positive line number, description and
+reproduction. Identical notes on this snapshot are skipped. Resolve the notes
+and request a new review after fixing. No model verdict grants permission.
+Missing history, an incomplete review list or changed target requires inspection.
 
 ## Following GitHub delivery
 
@@ -471,7 +482,7 @@ dgc delivery show "$RUN"
 dgc delivery watch --repo owner/repo --pr 42 --base develop --through-merge --draft
 ```
 
-- The optional Run link is immutable. Only repository, number and base are
+- The optional Run link is immutable. A linked PR head must match the clean, stopped single task HEAD or a passing integration for the current attempts and commits. A mismatch returns 1 without creating a link. Only repository, number and base are
   recorded under `deliveries/`. Only local user clients can watch. The
   daemon receives no login data or comment bodies. GitHub operations are
   read-only. Review draft text as untrusted external input. Nothing is
@@ -1787,6 +1798,8 @@ can probe an unconfigured provider with `--version`.
 - **M13** covers [integration history and verification](#roles-dependencies-and-integration).
 - **M14** covers [persistent workflow control and evidence gates](#workflows).
 - **M15** covers [read-only GitHub tracking](#following-github-delivery).
+
+- **M16** checks review verdicts, required tests and PR identity.
 
 ## License
 

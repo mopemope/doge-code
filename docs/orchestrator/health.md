@@ -56,9 +56,9 @@ The two providers expose different token measurements.
 
 - Claude reports `input_tokens` and `output_tokens` from each result.
   Cache creation and cache reads are separate fields and are excluded.
-- Codex records only the final `last` sample for each completed turn. The
-  sample may omit earlier model calls in the turn. Adding the cumulative
-  thread totals would repeatedly count earlier turns.
+- Codex uses the adapter's per-turn delta. A missing baseline, including
+  older records without a delta, is unknown. The final model call and
+  cumulative thread totals are excluded.
 
 Duration is elapsed wall time between matching start and completion events,
 including waits. Concurrent durations can overlap. Missing start records,

@@ -519,3 +519,188 @@ fn m14_manual_gate_does_not_hide_submitted_work_or_adopt_mismatched_plans() {
     assert_eq!(show["steps"][2]["run_id"], second["steps"][2]["run_id"]);
     assert_eq!(show["steps"][2]["eligible"], false);
 }
+
+#[test]
+fn m16_review_and_latest_fix_control_completion() {
+    let a = AgentEnv::new("claude_turn", None);
+    config(&a, "");
+    let project = parallel_project(&a);
+    let file = a.env.dir.path().join("feature.toml");
+    fs::write(&file,"[[workflows.f.steps]]\nname='build'\nprofile='dev'\nprompt='build'\n[[workflows.f.steps]]\nname='gate'\nrequire_review=true\ndepends_on=['build']").unwrap();
+    let result = json(&a.run(&[
+        "workflow",
+        "run",
+        "f",
+        "--file",
+        file.to_str().unwrap(),
+        "--project",
+        &project,
+        "--base",
+        "main",
+        "--request-id",
+        "case",
+        "--json",
+    ]));
+    let id = result["steps"][0]["agent_id"].as_str().unwrap();
+    parallel_wait(
+        &a,
+        result["steps"][0]["run_id"].as_str().unwrap(),
+        &["succeeded"],
+    );
+    a.wait_state(id, "stopped");
+    let ws = PathBuf::from(
+        json(&a.run(&["--json", "show", id]))["path"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::write(ws.join("file"), "one").unwrap();
+    let diff = review_diff(&a, id);
+    let snap = diff["diff"]["snapshot"].as_str().unwrap();
+    let review = |text: &str| {
+        let path = a.env.dir.path().join("review.jsonl");
+        fs::write(
+            &path,
+            fs::read_to_string(scenario("claude_turn"))
+                .unwrap()
+                .replace("\"pong\"", &serde_json::to_string(text).unwrap()),
+        )
+        .unwrap();
+        write_wrapper(
+            &a.env.dir.path().join("bin"),
+            "claude",
+            CLAUDE_VERSION,
+            &path,
+        );
+        let r = json(&a.run(&[
+            "--json",
+            "review",
+            "request",
+            id,
+            "--snapshot",
+            snap,
+            "--provider",
+            "claude",
+        ]));
+        let reviewer = r["agent_id"].as_str().unwrap();
+        a.wait_state(reviewer, "stopped");
+        json(&a.run(&["--json", "review", "show", reviewer]))
+    };
+    let status = || json(&a.run(&["--json", "workflow", "show", "f.case"]));
+    review("P1: changes required");
+    assert_eq!(status()["complete"], false);
+    let r = review(
+        r#"{"verdict":"changes_requested","findings":[{"severity":"high","file":"file","line":1,"description":"bad","reproduction":"read it"}]}"#,
+    );
+    assert_eq!(r["verdict"], "changes_requested");
+    assert_eq!(status()["complete"], false);
+    let import = || {
+        a.run(&[
+            "review",
+            "import",
+            r["agent_id"].as_str().unwrap(),
+            "--snapshot",
+            snap,
+        ])
+    };
+    assert_success(&import());
+    assert_success(&import());
+    assert_eq!(status()["steps"][1]["open_findings"], 1);
+    assert_success(&a.run(&["review", "resolve", id, "1"]));
+    assert_eq!(status()["complete"], false);
+    review(r#"{"verdict":"approved","findings":[]}"#);
+    assert_eq!(status()["complete"], true);
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &scenario("claude_run_failed"),
+    );
+    let notes = a.env.dir.path().join("notes");
+    fs::write(&notes, r#"[{"section":"untracked","row":1,"text":"fix"}]"#).unwrap();
+    assert_success(&a.run(&[
+        "review",
+        "send",
+        id,
+        "--snapshot",
+        snap,
+        "--notes",
+        notes.to_str().unwrap(),
+    ]));
+    a.wait_state(id, "stopped");
+    assert_eq!(status()["complete"], false);
+    assert_eq!(status()["reason"], "failed");
+}
+
+#[test]
+fn m16_integration_needs_current_required_checks() {
+    let a = AgentEnv::new("claude_turn", None);
+    config(&a, "");
+    let project = parallel_project(&a);
+    let repo = a.env.dir.path().join("parallel");
+    fs::write(repo.join("dgc.json"),r#"{"version":1,"scripts":{"lint":{"command":"exit 0"},"test":{"command":"exit 0"},"bad":{"command":"exit 7"}}}"#).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "scripts"]);
+    let file = a.env.dir.path().join("feature.toml");
+    fs::write(&file,"[[workflows.f.steps]]\nname='build'\nprofile='dev'\nprompt='build'\n[[workflows.f.steps]]\nname='gate'\nrequire_integration=true\nrequired_checks=['lint','test']\ndepends_on=['build']").unwrap();
+    let result = json(&a.run(&[
+        "workflow",
+        "run",
+        "f",
+        "--file",
+        file.to_str().unwrap(),
+        "--project",
+        &project,
+        "--base",
+        "main",
+        "--request-id",
+        "case",
+        "--json",
+    ]));
+    let run = result["steps"][0]["run_id"].as_str().unwrap();
+    let page = parallel_wait(&a, run, &["succeeded"]);
+    a.wait_state(result["steps"][0]["agent_id"].as_str().unwrap(), "stopped");
+    assert_success(&a.run(&[
+        "script",
+        "trust",
+        "--workspace",
+        page["tasks"][0]["workspace_id"].as_str().unwrap(),
+        "--yes",
+    ]));
+    let status = || json(&a.run(&["--json", "workflow", "show", "f.case"]))["complete"].clone();
+    let r = json(&a.run(&[
+        "--json",
+        "runs",
+        "integrate",
+        run,
+        "--branch",
+        "lint",
+        "--script",
+        "lint",
+        "--wait",
+    ]));
+    assert_eq!(status(), false);
+    assert_success(&a.run(&[
+        "runs",
+        "verify",
+        r["integrations"][0]["workspace_id"].as_str().unwrap(),
+        "--script",
+        "test",
+        "--wait",
+    ]));
+    assert_eq!(status(), true);
+    assert!(
+        !a.run(&[
+            "runs",
+            "integrate",
+            run,
+            "--branch",
+            "again",
+            "--script",
+            "bad",
+            "--wait"
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(status(), false);
+}
