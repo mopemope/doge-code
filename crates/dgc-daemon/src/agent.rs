@@ -57,6 +57,7 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{info, warn};
 
 mod actor;
+pub(crate) mod delivery;
 pub(crate) mod integration;
 mod ledger;
 mod queue;

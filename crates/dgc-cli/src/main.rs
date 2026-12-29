@@ -27,6 +27,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Observe GitHub PRs, checks and post-merge builds.
+    Delivery {
+        #[command(subcommand)]
+        command: commands::delivery::Command,
+    },
     /// Run a named workflow from an explicit TOML file.
     Workflow {
         #[command(subcommand)]
@@ -136,6 +141,7 @@ async fn main() -> ExitCode {
                     | Command::Storage(_)
                     | Command::Status { storage: true }
                     | Command::Project { .. }
+                    | Command::Delivery { .. }
                     | Command::Workflow { .. }
             )
         ) {
@@ -166,6 +172,7 @@ async fn main() -> ExitCode {
         Some(Command::Usage(args)) => commands::health::usage(args, cli.json).await,
         Some(Command::Turns(args)) => commands::review::turns(args, cli.json).await,
         Some(Command::Child(args)) => commands::agent::child(args, cli.json).await,
+        Some(Command::Delivery { command }) => commands::delivery::run(command, cli.json).await,
         Some(Command::Workflow { command }) => commands::workflow::run(command, cli.json).await,
         Some(Command::Review { command }) => commands::review::action(command, cli.json).await,
         Some(Command::Capacity { project }) => {

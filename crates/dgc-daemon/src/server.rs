@@ -359,6 +359,7 @@ impl DaemonDispatcher {
             | RpcMethod::Integrations
             | RpcMethod::IntegrationCheck
             | RpcMethod::Workflow
+            | RpcMethod::Delivery
             | RpcMethod::RunCompare
             | RpcMethod::RunIntegrate
             | RpcMethod::ReviewDiff
