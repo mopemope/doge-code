@@ -63,6 +63,7 @@ mod queue;
 mod receipt;
 pub(crate) mod review;
 pub(crate) mod runs;
+pub(crate) mod workflow;
 
 use self::actor::{Command, Launch, Start, run_actor};
 use crate::config::{DaemonConfig, ProfileConfig};

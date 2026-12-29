@@ -27,9 +27,9 @@ pub(crate) struct Integration {
 }
 #[derive(Deserialize)]
 pub(super) struct Query {
-    run: RunId,
-    workspace: Option<WorkspaceId>,
-    after: Option<WorkspaceId>,
+    pub(super) run: RunId,
+    pub(super) workspace: Option<WorkspaceId>,
+    pub(super) after: Option<WorkspaceId>,
 }
 #[derive(Deserialize)]
 pub(super) struct Start {

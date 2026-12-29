@@ -228,6 +228,9 @@ depends_on=["review"]
     git(&dir, &["add", "changed"]);
     git(&dir, &["commit", "-qm", "later changes"]);
     assert_success(&a.run(&["daemon", "stop"]));
+    let view = json(&a.run(&["workflow", "show", "demo.demo", "--json"]));
+    assert_eq!(view["steps"][1]["run_id"], review["run_id"]);
+    assert_eq!(view["steps"][1]["stale_dependencies"], true);
     let stale = invoke(&["--confirm", "final"]);
     assert!(
         !stale.status.success(),
@@ -361,4 +364,158 @@ depends_on=["dev"]
     }
     fs::write(path.join("later"), "changed").unwrap();
     assert_eq!(json(&invoke(false))["complete"], false);
+}
+
+#[test]
+fn m14_workflow_pause_resume_review_gates_survive_restart() {
+    let a = AgentEnv::new("claude_turn", None);
+    config(&a, "");
+    let project = parallel_project(&a);
+    let file = a.env.dir.path().join("plan.toml");
+    fs::write(
+        &file,
+        r#"
+[[workflows.demo.steps]]
+name="build"
+profile="dev"
+prompt="work"
+[[workflows.demo.steps]]
+name="review"
+require_review=true
+depends_on=["build"]
+[[workflows.demo.steps]]
+name="gate"
+require_integration=true
+depends_on=["build"]
+"#,
+    )
+    .unwrap();
+    let advance = || {
+        a.run(&[
+            "--json",
+            "workflow",
+            "run",
+            "demo",
+            "--request-id",
+            "one",
+            "--file",
+            file.to_str().unwrap(),
+            "--project",
+            &project,
+            "--base",
+            "main",
+        ])
+    };
+    let result = json(&advance());
+    let id = result["id"].as_str().unwrap();
+    let run = result["steps"][0]["run_id"].as_str().unwrap();
+    parallel_wait(&a, run, &["succeeded"]);
+    a.wait_state(result["steps"][0]["agent_id"].as_str().unwrap(), "stopped");
+    let change = |action| a.run(&["--json", "workflow", action, id]);
+    assert_eq!(json(&change("pause"))["phase"], "paused");
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert!(!advance().status.success());
+    assert_eq!(
+        json(&a.run(&["--json", "workflow", "ls"]))["workflows"][0]["id"],
+        id
+    );
+    let resumed = json(&change("resume"));
+    assert_eq!(resumed["steps"][0]["run_id"], run);
+    assert_eq!(resumed["steps"][1]["status"], "needs_review");
+    assert_eq!(resumed["steps"][2]["status"], "needs_integration");
+    assert_eq!(change("wait").status.code(), Some(5));
+    assert_eq!(json(&change("cancel"))["phase"], "cancelled");
+    assert!(!advance().status.success());
+    assert!(!change("resume").status.success());
+}
+#[test]
+fn m14_failed_step_retry_is_attempt_scoped() {
+    let a = AgentEnv::new("claude_run_failed", None);
+    config(&a, "");
+    let project = parallel_project(&a);
+    let file = a.env.dir.path().join("plan.toml");
+    fs::write(
+        &file,
+        "[[workflows.test.steps]]\nname='job'\nprofile='dev'\nprompt='fail'\n",
+    )
+    .unwrap();
+    let result = json(&a.run(&[
+        "--json",
+        "workflow",
+        "run",
+        "test",
+        "--request-id",
+        "one",
+        "--file",
+        file.to_str().unwrap(),
+        "--project",
+        &project,
+        "--base",
+        "main",
+    ]));
+    let id = result["id"].as_str().unwrap();
+    let attempt = result["steps"][0]["attempt_id"].as_str().unwrap();
+    assert_eq!(
+        a.run(&["workflow", "wait", id, "--timeout", "10s"])
+            .status
+            .code(),
+        Some(3)
+    );
+    let retry = || a.run(&["workflow", "retry", id, "job", attempt]);
+    assert_success(&retry());
+    assert!(!retry().status.success());
+    let show = json(&a.run(&["workflow", "show", id, "--json"]));
+    assert_ne!(show["steps"][0]["attempt_id"], attempt);
+}
+
+#[test]
+fn m14_manual_gate_does_not_hide_submitted_work_or_adopt_mismatched_plans() {
+    let a = AgentEnv::new("claude_turn", None);
+    config(&a, "");
+    let project = parallel_project(&a);
+    let file = a.env.dir.path().join("steps.toml");
+    let plan="[[workflows.test.steps]]\nname='first'\nprofile='dev'\nprompt='initial'\n[[workflows.test.steps]]\nname='allow'\nrequire_user=true\ndepends_on=['first']\n[[workflows.test.steps]]\nname='last'\nprofile='dev'\nprompt='finish'\ndepends_on=['allow']\n".to_string();
+    fs::write(&file, &plan).unwrap();
+    let go = || {
+        a.run(&[
+            "--json",
+            "workflow",
+            "run",
+            "test",
+            "--request-id",
+            "one",
+            "--file",
+            file.to_str().unwrap(),
+            "--project",
+            &project,
+            "--base",
+            "main",
+            "--confirm",
+            "allow",
+        ])
+    };
+    let initial = json(&go());
+    parallel_wait(
+        &a,
+        initial["steps"][0]["run_id"].as_str().unwrap(),
+        &["succeeded"],
+    );
+    a.wait_state(initial["steps"][0]["agent_id"].as_str().unwrap(), "stopped");
+    assert_success(&a.run(&["daemon", "stop"]));
+    fs::remove_file(a.env.paths.state_dir.join("workflows/test.one.json")).unwrap();
+    fs::write(&file, plan.replace("initial", "wrong")).unwrap();
+    assert!(!go().status.success());
+    assert!(
+        !a.env
+            .paths
+            .state_dir
+            .join("workflows/test.one.json")
+            .exists()
+    );
+    fs::write(&file, &plan).unwrap();
+    let second = json(&go());
+    let show = json(&a.run(&["workflow", "show", "test.one", "--json"]));
+    assert!(show["steps"][2]["run_id"].is_string());
+    assert_eq!(show["steps"][2]["run_id"], second["steps"][2]["run_id"]);
+    assert_eq!(show["steps"][2]["eligible"], false);
 }

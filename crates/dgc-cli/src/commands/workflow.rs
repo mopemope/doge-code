@@ -2,10 +2,8 @@
 use super::{CliResult, connect, stdout::write_line};
 use crate::output::escape_json_line;
 use dgc_protocol::{
-    ids::{AgentId, ProjectId, RunId},
-    methods::{PROFILE_LIST, ProfileListResult, REVIEW_DIFF, RUN_LIST, RUN_START},
-    review::{Review, Verdict},
-    run::{AttemptStatus, RunPage, StartRun},
+    ids::{AttemptId, ProjectId},
+    methods::{PROFILE_LIST, ProfileListResult, WORKFLOW},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +16,31 @@ use std::{
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    Ls,
+    Show {
+        id: String,
+    },
+    Wait {
+        id: String,
+        #[arg(long,value_parser=super::monitor::duration)]
+        timeout: Option<std::time::Duration>,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    Retry {
+        id: String,
+        step: String,
+        attempt: AttemptId,
+        #[arg(long)]
+        confirm: Vec<String>,
+    },
     /// Launch ready steps once. Repeat with the same request ID to advance.
     Run {
         name: String,
@@ -64,6 +87,10 @@ struct Step {
     script: Option<String>,
     #[serde(default)]
     require_user: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_review: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_integration: bool,
     #[serde(default)]
     depends_on: Vec<String>,
 }
@@ -82,10 +109,16 @@ fn order<'a>(plan: &'a Definition, prompt: Option<&str>) -> CliResult<Vec<&'a St
     for s in &plan.steps {
         if !valid(&s.name)
             || !names.insert(&s.name)
-            || [s.profile.is_some(), s.script.is_some(), s.require_user]
-                .into_iter()
-                .filter(|v| *v)
-                .count()
+            || [
+                s.profile.is_some(),
+                s.script.is_some(),
+                s.require_user,
+                s.require_review,
+                s.require_integration,
+            ]
+            .into_iter()
+            .filter(|v| *v)
+            .count()
                 != 1
             || (s.profile.is_some()
                 && s.prompt
@@ -95,7 +128,7 @@ fn order<'a>(plan: &'a Definition, prompt: Option<&str>) -> CliResult<Vec<&'a St
             || (s.profile.is_none() && (s.prompt.is_some() || s.depends_on.is_empty()))
             || s.depends_on.len() > 32
             || s.depends_on.iter().collect::<HashSet<_>>().len() != s.depends_on.len()
-            || (s.script.is_some()
+            || ((s.script.is_some() || s.require_review || s.require_integration)
                 && (s.depends_on.len() != 1
                     || !plan
                         .steps
@@ -119,11 +152,89 @@ fn order<'a>(plan: &'a Definition, prompt: Option<&str>) -> CliResult<Vec<&'a St
     Ok(result)
 }
 
-struct Finished {
-    runs: Vec<RunId>,
-    agent: Option<AgentId>,
+async fn control(command: Command, json: bool) -> CliResult<ExitCode> {
+    let (query, wait, timeout) = match command {
+        Command::Ls => (json!({"action":"list"}), false, None),
+        Command::Show { id } => (json!({"action":"show","id":id}), false, None),
+        Command::Wait { id, timeout } => (json!({"action":"show","id":id}), true, timeout),
+        Command::Pause { id } => (json!({"action":"pause","id":id}), false, None),
+        Command::Resume { id } => (json!({"action":"resume","id":id}), false, None),
+        Command::Cancel { id } => (json!({"action":"cancel","id":id}), false, None),
+        Command::Retry {
+            id,
+            step,
+            attempt,
+            confirm,
+        } => (
+            json!({"action":"retry","id":id,"step":step,"attempt":attempt,"confirm":confirm}),
+            false,
+            None,
+        ),
+        Command::Run { .. } => return Err("invalid workflow action".into()),
+    };
+    let poll = async {
+        let mut client = connect().await?;
+        loop {
+            let r: Value = client.call(WORKFLOW, &query).await?;
+            let code = match r["reason"].as_str() {
+                Some("running") if wait => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+                Some("complete") => 0,
+                Some("failed") => 3,
+                Some("waiting_permission") => 4,
+                Some("needs_review") => 5,
+                Some("interrupted" | "cancelled") => 6,
+                _ => 1,
+            };
+            display(&r, json)?;
+            return Ok(ExitCode::from(if wait { code } else { 0 }));
+        }
+    };
+    match timeout {
+        Some(d) => tokio::time::timeout(d, poll)
+            .await
+            .unwrap_or(Ok(ExitCode::from(124))),
+        None => poll.await,
+    }
 }
-
+fn display(r: &Value, json: bool) -> CliResult<()> {
+    if json {
+        write_line!("{}", escape_json_line(&r.to_string()))?;
+    } else {
+        let field =
+            |row: &Value, key: &str| crate::output::escape_line(row[key].as_str().unwrap_or("-"));
+        if let Some(list) = r["workflows"].as_array() {
+            for item in list {
+                write_line!(
+                    "{}  {}  {}",
+                    field(item, "id"),
+                    field(item, "phase"),
+                    field(item, "project")
+                )?;
+            }
+        } else {
+            write_line!(
+                "{}  {}  {}",
+                field(r, "id"),
+                field(r, "phase"),
+                field(r, "reason")
+            )?;
+            for s in r["steps"].as_array().into_iter().flatten() {
+                write_line!(
+                    "{}  {}  {}  {}  {}",
+                    field(s, "name"),
+                    field(s, "status"),
+                    field(s, "run_id"),
+                    field(s, "agent_id"),
+                    field(s, "attempt_id")
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
 pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     let Command::Run {
         name,
@@ -135,7 +246,10 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         confirm,
         start_checks,
         dry_run,
-    } = command;
+    } = command
+    else {
+        return control(command, json).await;
+    };
     if !valid(&name) || !valid(&request_id) {
         return Err("use 1..64 letters, digits, _ or - for workflow and request names".into());
     }
@@ -175,131 +289,12 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         }
     }
     let digest = format!("{:x}", hash.finalize());
-    let mut ready = HashMap::<&String, Finished>::new();
-    let mut rows = Vec::new();
-    let mut pinned = base;
-    for (index, s) in steps.into_iter().enumerate() {
-        let mut row = json!({"name":s.name,"status":"blocked"});
-        if s.depends_on.iter().all(|dep| ready.contains_key(dep)) {
-            let mut dependencies = Vec::new();
-            for dep in &s.depends_on {
-                for run in &ready[dep].runs {
-                    if !dependencies.contains(run) {
-                        dependencies.push(run.clone());
-                    }
-                }
-            }
-            if s.require_user {
-                if confirm.contains(&s.name) {
-                    ready.insert(
-                        &s.name,
-                        Finished {
-                            runs: dependencies,
-                            agent: None,
-                        },
-                    );
-                    row["status"] = json!("confirmed");
-                } else {
-                    row["status"] = json!("needs_confirmation");
-                }
-            } else if let Some(script) = &s.script {
-                let agent = ready[&s.depends_on[0]]
-                    .agent
-                    .as_ref()
-                    .ok_or("missing verification agent")?;
-                let report: Review = client.call(REVIEW_DIFF, &json!({"target":agent})).await?;
-                row["agent_id"] = json!(agent);
-                row["snapshot"] = json!(report.diff.snapshot);
-                let check = report.checks.iter().find(|c| {
-                    c.script == *script && Some(&c.snapshot) == report.diff.snapshot.as_ref()
-                });
-                if check.is_some_and(|c| matches!(c.verdict, Verdict::Passed)) {
-                    ready.insert(
-                        &s.name,
-                        Finished {
-                            runs: dependencies,
-                            agent: None,
-                        },
-                    );
-                    row["status"] = json!("passed");
-                } else if start_checks && check.is_none() {
-                    let snapshot = report
-                        .diff
-                        .snapshot
-                        .ok_or("incomplete verification snapshot")?;
-                    let _: Value = client
-                        .call(
-                            dgc_protocol::methods::REVIEW_VERIFY,
-                            &json!({"agent_id":agent,"script":script,"snapshot":snapshot}),
-                        )
-                        .await?;
-                    row["status"] = json!("verification_started");
-                } else {
-                    row["status"] = json!("needs_verification");
-                }
-            } else {
-                let params = StartRun {
-                    request_id: format!("workflow.{name}.{request_id}.{index}"),
-                    workflow_digest: Some(digest.clone()),
-                    project_id: project.clone(),
-                    base: pinned.clone(),
-                    provider: providers[&s.name],
-                    profile: s.profile.clone(),
-                    depends_on: dependencies,
-                    tasks: vec![
-                        s.prompt
-                            .as_ref()
-                            .or(prompt.as_ref())
-                            .ok_or("prompt required")?
-                            .clone(),
-                    ],
-                };
-                let result: Value = client.call(RUN_START, &params).await?;
-                let id: RunId = serde_json::from_value(result["id"].clone())?;
-                let page: RunPage = client.call(RUN_LIST, &json!({"id":id})).await?;
-                let run = page.run.ok_or("workflow run missing")?;
-                if index == 0 {
-                    pinned = run.origin.base_commit;
-                }
-                let task = run.tasks.first().ok_or("workflow task missing")?;
-                let a = task.attempts.last().ok_or("workflow attempt missing")?;
-                row["run_id"] = json!(id);
-                row["agent_id"] = json!(a.attempt.agent_id);
-                row["status"] = json!(a.status);
-                if a.status == AttemptStatus::Succeeded
-                    && a.attempt.stop_confirmed
-                    && !a.attempt.stop_requested
-                    && task.slot.is_none()
-                {
-                    ready.insert(
-                        &s.name,
-                        Finished {
-                            runs: vec![id],
-                            agent: Some(a.attempt.agent_id.clone()),
-                        },
-                    );
-                } else if a.status == AttemptStatus::Succeeded {
-                    row["status"] = json!("awaiting_stop");
-                }
-            }
-        }
-        if !json {
-            write_line!(
-                "{}  {}  {}  {}",
-                s.name,
-                row["status"].as_str().unwrap_or("-"),
-                row["run_id"].as_str().unwrap_or("-"),
-                row["agent_id"].as_str().unwrap_or("-")
-            )?;
-        }
-        rows.push(row);
-    }
-    let complete = ready.len() == rows.len();
-    if json {
-        write_line!(
-            "{}",
-            escape_json_line(&json!({"steps":rows,"complete":complete}).to_string())
-        )?;
-    }
+    let spec:Vec<_>=steps.iter().map(|s|json!({"name":s.name,"depends_on":s.depends_on,"script":s.script,"require_user":s.require_user,"require_review":s.require_review,"require_integration":s.require_integration,"profile":s.profile,"provider":providers.get(&s.name)})).collect();
+    let prompts: Vec<_> = steps
+        .iter()
+        .map(|s| s.prompt.as_ref().or(prompt.as_ref()))
+        .collect();
+    let result:Value=client.call(WORKFLOW,&json!({"action":"advance","id":format!("{name}.{request_id}"),"digest":digest,"project":project,"base":base,"steps":spec,"prompts":prompts,"confirm":confirm,"start_checks":start_checks})).await?;
+    display(&result, json)?;
     Ok(ExitCode::SUCCESS)
 }

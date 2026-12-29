@@ -181,6 +181,7 @@ impl Store {
             WORKSPACES_DIR,
             AGENTS_DIR,
             RUNS_DIR,
+            "workflows",
             "integrations",
             "receipts",
             "checks",
@@ -552,6 +553,23 @@ impl Store {
 
     pub(crate) fn run_process(&self, id: &AgentId) -> Result<Option<RunProcess>, StoreError> {
         self.get(&self.process_dir(id)?, "run-process")
+    }
+
+    pub(crate) fn workflow(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::agent::workflow::Flow>, StoreError> {
+        let dir = self.state_dir.join("workflows");
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        self.get("workflows", id)
+    }
+    pub(crate) fn workflows(&self) -> Result<Vec<crate::agent::workflow::Flow>, StoreError> {
+        let dir = self.state_dir.join("workflows");
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        self.list("workflows", |r: &crate::agent::workflow::Flow| &r.id)
+    }
+    pub(crate) fn save_workflow(&self, r: &crate::agent::workflow::Flow) -> Result<(), StoreError> {
+        self.put("workflows", &r.id, r)
     }
 
     pub(crate) fn integrations(

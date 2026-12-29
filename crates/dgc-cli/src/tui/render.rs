@@ -1119,6 +1119,9 @@ fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> Dia
                         run.slot_limit,
                         escape_line(&run.origin.base_commit)
                     )));
+                    if let Some(label) = &run.workflow {
+                        lines.push(Line::from(format!("Workflow {}", escape_line(label))));
+                    }
                     let rows: Vec<_> = run
                         .tasks
                         .iter()

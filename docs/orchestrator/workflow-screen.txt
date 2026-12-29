@@ -1,0 +1,22 @@
+┌ dgc ──────────────────────┐┌ stream ───────────────────────────────────────────────────────────┐
+│▾ demo                     ││select an agent (↑↓, Enter) to see its stream                      │
+│  ▾ ws dgc/task_01a2c0a8f2…││                                                                   │
+│    ■ claude Build demo    ││                                                                   │
+│                           ││                                                                   │
+│                           │┌ Runs ─────────────────────────────────────────────────────────────┐
+│                           ││←→ run  ↑↓ attempt  D diff  n new  x stop  r retry  Esc close      │
+│                           ││run_01a2c0a8f2a877d2b53048e9027ed454  HEAD                         │
+│                           ││Slots 0/2   Base c76819a0a6f462b8079a464ed9924ca4dfa477e5          │
+│                           ││Workflow demo.one  1/1 build  active                               │
+│                           ││› T1 #1  succeeded             agt_…481ee5  Build demo             │
+│                           ││Task     task_01a2c0a8f2a877d2b53048e58c54e100  no slot held       │
+│                           ││Attempt  attempt_01a2c0a8f2a877d2b53048e6629875ee                  │
+│                           ││Workspace ws_01a2c0a8f2a77302a3ab0947e79fefd5                      │
+│                           │└───────────────────────────────────────────────────────────────────┘
+│                           ││                                                                   │
+│                           ││                                                                   │
+│                           │└───────────────────────────────────────────────────────────────────┘
+│                           │┌ send: queue│steer│interrupt ──────────────────────────────────────┐
+│                           ││> press i to type to the selected agent                            │
+└───────────────────────────┘└───────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
