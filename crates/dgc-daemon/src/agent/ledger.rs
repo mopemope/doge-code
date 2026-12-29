@@ -389,10 +389,7 @@ impl AgentManager {
     ) -> Result<AgentId, AgentError> {
         let (attempt, claimed) = self.shared.change_attempt(run_id, id, |a| {
             let claimed = match a.state {
-                AttemptState::Reserved if !a.stop_requested => {
-                    a.state = AttemptState::Starting;
-                    true
-                }
+                AttemptState::Reserved if !a.stop_requested => true,
                 AttemptState::Running | AttemptState::Finished { .. } if !a.stop_requested => false,
                 _ => return Err(invalid("attempt_requires_review")),
             };
@@ -407,6 +404,7 @@ impl AgentManager {
             attempt,
             worktree_run,
         };
+        let mut started = false;
         let launch = async {
             let workspace = self.active_workspace(&input.workspace_id)?;
             self.create_in_workspace(
@@ -417,14 +415,16 @@ impl AgentManager {
                 },
                 workspace,
                 None,
-                Some(binding.clone()),
+                Some((binding.clone(), &mut started)),
                 None,
             )
             .await
         }
         .await;
         if let Err(err) = launch {
-            binding.lost(&self.shared);
+            if started {
+                binding.lost(&self.shared);
+            }
             return Err(err);
         }
         Ok(agent_id)

@@ -22,7 +22,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, watch};
 
 type StartReply = tokio::sync::oneshot::Sender<Result<(), AgentError>>;
-type Ticket = (RunId, AttemptId);
+type Ticket = (RunId, AttemptId, bool);
 pub(crate) struct Runs {
     pub(super) agents: Arc<AgentManager>,
     pub(super) workspaces: Arc<WorkspaceManager>,
@@ -57,31 +57,39 @@ impl Runs {
         });
         let worker = runs.clone();
         let handle = tokio::spawn(async move {
+            let mut waiting = std::collections::VecDeque::<Ticket>::new();
             loop {
-                let ticket = tokio::select! {
-                    biased;
-                    _=shutdown.wait_for(|stopped| *stopped)=>return,
-                    Some(ticket)=rx.recv()=>ticket,
-                };
-                let _admission = loop {
-                    let guard = worker.admission.lock().await;
-                    if worker.has_capacity().unwrap_or(false) {
-                        break guard;
-                    }
-                    drop(guard);
-                    tokio::select! {
-                        _=shutdown.wait_for(|stopped| *stopped)=>return,
-                        _=worker.agents.shared.slot_changed.notified()=>{},
-                        // Retry a temporary storage failure without busy-polling.
-                        _=tokio::time::sleep(Duration::from_secs(10))=>{}
-                    }
-                };
                 if *shutdown.borrow() {
                     return;
                 }
-                let (id, attempt) = ticket;
+                while let Ok(t) = rx.try_recv() {
+                    waiting.push_back(t);
+                }
+                let guard = worker.admission.lock().await;
+                let ready = worker.next_ready(&waiting).unwrap_or(None);
+                if *shutdown.borrow() {
+                    return;
+                }
+                let Some((id, attempt, mut prepared)) = ready.and_then(|i| waiting.remove(i))
+                else {
+                    drop(guard);
+                    tokio::select! {
+                        _=shutdown.wait_for(|stopped| *stopped)=>return,
+                        Some(t)=rx.recv()=>waiting.push_back(t),
+                        _=worker.agents.shared.slot_changed.notified()=>{},
+                        _=tokio::time::sleep(Duration::from_secs(5)), if !waiting.is_empty()=>{}
+                    }
+                    continue;
+                };
                 let mut stage = FailureStage::Checkout;
-                if let Err(error) = worker.dispatch(&id, &attempt, &mut stage).await {
+                let result = worker
+                    .dispatch(&id, &attempt, &mut stage, &mut prepared)
+                    .await;
+                if matches!(result, Ok(false)) {
+                    waiting.push_front((id, attempt, prepared));
+                    continue;
+                }
+                if let Err(error) = result {
                     tracing::warn!(run_id=%id,attempt_id=%attempt,error_kind=error.code,"run dispatch blocked");
                     // A failed preflight never spawned anything. A failed launch
                     // after the durable Starting claim stays uncertain.
@@ -158,13 +166,62 @@ impl Runs {
             .collect()
     }
 
+    fn next_ready(
+        &self,
+        waiting: &std::collections::VecDeque<Ticket>,
+    ) -> Result<Option<usize>, AgentError> {
+        if waiting.is_empty() {
+            return Ok(None);
+        }
+        let records = self.records()?;
+        let full = self.slots(&records).len() >= self.limit;
+        let mut projects = std::collections::HashMap::new();
+        for run in &records {
+            if let Some(o) = &run.origin {
+                for a in run
+                    .tasks
+                    .iter()
+                    .filter_map(|t| t.attempts.last())
+                    .filter(|a| a.state == AttemptState::Reserved)
+                {
+                    projects.insert(&a.id, &o.project_id);
+                }
+            }
+        }
+        let live = lock(&self.agents.shared.live);
+        let mut blocked = std::collections::HashSet::new();
+        for (i, (_, attempt, _)) in waiting.iter().enumerate() {
+            let Some(&project) = projects.get(attempt) else {
+                return Ok(Some(i));
+            };
+            if full || !blocked.insert(project) {
+                continue;
+            }
+            match self.agents.check_capacity(&live, project, None) {
+                Ok(()) => return Ok(Some(i)),
+                Err(AgentError::Capacity) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    fn enabled(&self) -> Result<(), RpcError> {
+        if self.agents.limits.max_running_agents == Some(0)
+            || self.agents.limits.max_running_per_project == Some(0)
+        {
+            return Err(invalid("agent capacity disabled"));
+        }
+        Ok(())
+    }
+
     fn has_capacity(&self) -> Result<bool, AgentError> {
         Ok(self.slots(&self.records()?).len() < self.limit)
     }
 
     fn enqueue(&self, id: &RunId, attempt: &AttemptId) -> Result<(), RpcError> {
         self.queue
-            .send((id.clone(), attempt.clone()))
+            .send((id.clone(), attempt.clone(), false))
             .map_err(|_| invalid("run dispatcher unavailable"))
     }
 
@@ -190,6 +247,57 @@ impl Runs {
             RpcMethod::ReviewStatus => encode(&self.review_status(parse(params)?).await?),
             RpcMethod::ReviewNote => encode(&self.review_note(parse(params)?).await?),
             RpcMethod::TurnList => encode(&self.turn_list(parse(params)?)?),
+            RpcMethod::RunCapacity => {
+                #[derive(serde::Deserialize)]
+                struct Query {
+                    project: Option<dgc_protocol::ids::ProjectId>,
+                }
+                let Query { project } = parse(params)?;
+                let runs = self.records()?;
+                let slots = self.slots(&runs);
+                let limits = &self.agents.limits;
+                let live = lock(&self.agents.shared.live);
+                let mut counts = std::collections::HashMap::new();
+                for a in live.values() {
+                    *counts
+                        .entry(self.agents.active_workspace(&a.workspace_id)?.project_id)
+                        .or_insert(0usize) += 1;
+                }
+                let mut blocked = vec![];
+                for run in &runs {
+                    let Some(o) = &run.origin else { continue };
+                    if project.as_ref().is_some_and(|p| p != &o.project_id) {
+                        continue;
+                    }
+                    for t in &run.tasks {
+                        let Some(a) = t.attempts.last() else { continue };
+                        let reason = if slots.contains(&(t.id.clone(), Slot::StopUnconfirmed)) {
+                            "stop_unconfirmed"
+                        } else if a.state != AttemptState::Reserved {
+                            continue;
+                        } else if slots.len() >= self.limit {
+                            "run_limit"
+                        } else if limits.max_running_agents.is_some_and(|n| live.len() >= n) {
+                            "agent_limit"
+                        } else if limits
+                            .max_running_per_project
+                            .is_some_and(|n| counts.get(&o.project_id).copied().unwrap_or(0) >= n)
+                        {
+                            "project_limit"
+                        } else {
+                            "queued"
+                        };
+                        blocked.push(json!({"run":run.id,"task":t.id,"attempt":a.id,"agent":a.agent_id,"project":o.project_id,"reason":reason}));
+                    }
+                }
+                if let Some(p) = project {
+                    counts.retain(|id, _| id == &p);
+                    counts.entry(p).or_default();
+                }
+                Ok(
+                    json!({"slots_used":slots.len(),"slot_limit":self.limit,"agents":live.len(),"agent_limit":limits.max_running_agents,"project_limit":limits.max_running_per_project,"projects":counts,"blocked":blocked}),
+                )
+            }
             RpcMethod::RunIntegrate => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -262,6 +370,7 @@ impl Runs {
                 Ok(json!({"id":id}))
             }
             RpcMethod::RunRetry => {
+                self.enabled()?;
                 let RunAction { id, attempt } = parse(params)?;
                 let _admission = self.admission.lock().await;
                 let run = self
@@ -489,6 +598,7 @@ impl Runs {
         {
             return replay(run, &p);
         }
+        self.enabled()?;
         let adapter = self.agents.adapter(p.provider)?;
         let mut template = AgentCreateParams {
             workspace_id: WorkspaceId::generate(),
@@ -595,23 +705,25 @@ impl Runs {
         id: &RunId,
         attempt: &AttemptId,
         stage: &mut FailureStage,
-    ) -> Result<(), RpcError> {
+        prepared: &mut bool,
+    ) -> Result<bool, RpcError> {
         let run = self.agents.run_record(id)?;
         let (origin, task, a) = target(&run, attempt)?;
         if a.state != AttemptState::Reserved {
-            return Ok(());
+            return Ok(true);
         }
         let ws = &task.input.workspace_id;
         let gate = self.agents.workspace_start_gate(ws);
         let _starts = gate.write().await;
         // Only repeat setup if every earlier attempt failed before a
         // workspace existed. Never replace a checkout from a launched agent.
-        if task
-            .attempts
-            .iter()
-            .rev()
-            .skip(1)
-            .all(|a| a.failure_stage == Some(FailureStage::WorktreeCreation))
+        if !*prepared
+            && task
+                .attempts
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|a| a.failure_stage == Some(FailureStage::WorktreeCreation))
         {
             *stage = FailureStage::WorktreeCreation;
             self.workspaces
@@ -628,14 +740,20 @@ impl Runs {
                 .await?;
             *stage = FailureStage::Checkout;
         }
+        *prepared = true;
         // Same lock order as archive. Recheck at dispatch even if the retry
         // was accepted before another task consumed the last slot.
         let _scripts = self.scripts.exclude_starts().await;
         self.check_checkout(origin, task).await?;
-        self.agents
+        match self
+            .agents
             .launch_under_gate(id, attempt, task.input.clone(), true)
-            .await?;
-        Ok(())
+            .await
+        {
+            Err(AgentError::Capacity) => Ok(false),
+            Err(err) => Err(err.into()),
+            Ok(_) => Ok(true),
+        }
     }
 
     pub(super) fn page(&self, id: Option<RunId>, batch: bool) -> Result<RunPage, AgentError> {

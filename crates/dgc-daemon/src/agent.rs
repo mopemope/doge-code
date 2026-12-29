@@ -137,6 +137,8 @@ pub enum AgentError {
     /// `workspace_archived`.
     #[error("operation not allowed in state {state}")]
     InvalidState { state: String },
+    #[error("operation not allowed in state agent_limit_reached")]
+    Capacity,
     #[error("a process started by the previous daemon for this agent is still running (pid {0})")]
     PreviousProvider(libc::pid_t),
     #[error(transparent)]
@@ -156,7 +158,8 @@ impl AgentError {
     pub fn code(&self) -> i32 {
         match self {
             Self::NotFound(_) => NOT_FOUND,
-            Self::InvalidState { .. }
+            Self::Capacity
+            | Self::InvalidState { .. }
             | Self::PreviousProvider(_)
             | Self::McpLaunch(_)
             | Self::HandoffChanged => INVALID_STATE,
@@ -168,7 +171,9 @@ impl AgentError {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "not_found",
-            Self::InvalidState { .. } | Self::PreviousProvider(_) => "invalid_state",
+            Self::Capacity | Self::InvalidState { .. } | Self::PreviousProvider(_) => {
+                "invalid_state"
+            }
             Self::McpLaunch(_) => "mcp_launch",
             Self::HandoffChanged => "handoff_changed",
             Self::InvalidParams(_) => "invalid_params",
@@ -1196,28 +1201,25 @@ impl AgentManager {
     fn check_capacity(
         &self,
         live: &HashMap<AgentId, LiveAgent>,
-        ws: &Workspace,
+        project: &dgc_protocol::ids::ProjectId,
         parent: Option<&AgentId>,
     ) -> Result<(), AgentError> {
-        let full = || AgentError::InvalidState {
-            state: "agent_limit_reached".into(),
-        };
         let limits = &self.limits;
         if limits
             .max_running_agents
             .is_some_and(|max| live.len() >= max)
         {
-            return Err(full());
+            return Err(AgentError::Capacity);
         }
         if let Some(max) = limits.max_running_per_project {
             let mut count = 0;
             for current in live.values() {
-                if self.active_workspace(&current.workspace_id)?.project_id == ws.project_id {
+                if self.active_workspace(&current.workspace_id)?.project_id == *project {
                     count += 1;
                 }
             }
             if count >= max {
-                return Err(full());
+                return Err(AgentError::Capacity);
             }
         }
         if let (Some(parent), Some(max)) = (parent, limits.max_children_per_agent) {
@@ -1228,7 +1230,7 @@ impl AgentManager {
                 }
             }
             if count >= max {
-                return Err(full());
+                return Err(AgentError::Capacity);
             }
         }
         Ok(())
@@ -1335,7 +1337,7 @@ impl AgentManager {
         options: CreateOptions,
         workspace: Workspace,
         source: Option<LaunchSource<'_>>,
-        binding: Option<ledger::Binding>,
+        pending: Option<(ledger::Binding, &mut bool)>,
         reviewer: Option<review::ReviewerStart>,
     ) -> Result<Agent, AgentError> {
         if workspace.id != params.workspace_id {
@@ -1359,8 +1361,8 @@ impl AgentManager {
         let auto_approve = adapter
             .validate_mode(params.mode.as_deref())
             .map_err(AgentError::InvalidParams)?;
-        let (id, turn_id) = match &binding {
-            Some(b) => (b.attempt.agent_id.clone(), b.attempt.turn_id.clone()),
+        let (id, turn_id) = match &pending {
+            Some((b, _)) => (b.attempt.agent_id.clone(), b.attempt.turn_id.clone()),
             None => (
                 AgentId::generate(),
                 reviewer
@@ -1372,7 +1374,7 @@ impl AgentManager {
             // Keep the source/parent check, initial writes and actor registration
             // in the same critical section as archive and purge.
             let mut live = lock(&self.shared.live);
-            if binding.is_some()
+            if pending.is_some()
                 && (live.contains_key(&id)
                     || self.shared.store.get_agent(&id).map_err(storage)?.is_some())
             {
@@ -1380,7 +1382,26 @@ impl AgentManager {
                     state: "attempt_agent_exists".into(),
                 });
             }
-            self.check_capacity(&live, &workspace, params.parent_id.as_ref())?;
+            self.check_capacity(&live, &workspace.project_id, params.parent_id.as_ref())?;
+            // Capacity, durable claim and live registration share one critical section.
+            let binding = if let Some((mut b, claimed)) = pending {
+                self.shared
+                    .change_attempt(&b.run_id, &b.attempt.id.clone(), |a| {
+                        if a.state != dgc_protocol::run::AttemptState::Reserved || a.stop_requested
+                        {
+                            return Err(AgentError::InvalidState {
+                                state: "attempt_not_reserved".into(),
+                            });
+                        }
+                        a.state = dgc_protocol::run::AttemptState::Starting;
+                        b.attempt = a.clone();
+                        Ok(())
+                    })?;
+                *claimed = true;
+                Some(b)
+            } else {
+                None
+            };
             if let Some(LaunchSource::Handoff(source)) = source {
                 let (current, _) = self.handoff_source(source)?;
                 if current.workspace_id != params.workspace_id
@@ -1647,7 +1668,7 @@ impl AgentManager {
         {
             return Err(AgentError::PreviousProvider(survivor.pid));
         }
-        self.check_capacity(&live, &workspace, agent.parent_id.as_ref())?;
+        self.check_capacity(&live, &workspace.project_id, agent.parent_id.as_ref())?;
         let adapter = self.adapter(agent.provider)?;
         let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
         let mut queue = load_queue(&self.shared.queue_path(id))?;

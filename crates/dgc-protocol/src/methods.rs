@@ -70,6 +70,7 @@ rpc_methods! {
     ScheduleUpdate => SCHEDULE_UPDATE = "schedule.update",
     ScheduleNext => SCHEDULE_NEXT = "schedule.next",
     AgentChild => AGENT_CHILD = "agent.child",
+    RunCapacity => RUN_CAPACITY = "run.capacity",
     RunIntegrate => RUN_INTEGRATE = "run.integrate",
     ReviewDiff => REVIEW_DIFF = "review.diff",
     ReviewRequest => REVIEW_REQUEST = "review.request",

@@ -29,6 +29,7 @@ impl From<RpcMethod> for Access {
             | RunCompare
             | ScheduleUpdate
             | AgentChild
+            | RunCapacity
             | RunIntegrate
             | ReviewDiff
             | ReviewRequest

@@ -100,6 +100,7 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         RUN_COMPARE,
         SCHEDULE_UPDATE,
         AGENT_CHILD,
+        RUN_CAPACITY,
         RUN_INTEGRATE,
         REVIEW_DIFF,
         REVIEW_REQUEST,

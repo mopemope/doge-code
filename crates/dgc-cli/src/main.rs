@@ -85,6 +85,11 @@ enum Command {
         #[command(subcommand)]
         command: commands::review::Action,
     },
+    /// Inspect execution limits, queued tasks and uncertain shutdowns.
+    Capacity {
+        #[arg(long)]
+        project: Option<dgc_protocol::ids::ProjectId>,
+    },
     /// Start and inspect independent tasks in separate worktrees.
     Runs {
         #[command(subcommand)]
@@ -163,6 +168,9 @@ async fn main() -> ExitCode {
         Some(Command::Child(args)) => commands::agent::child(args, cli.json).await,
         Some(Command::Workflow { command }) => commands::workflow::run(command, cli.json).await,
         Some(Command::Review { command }) => commands::review::action(command, cli.json).await,
+        Some(Command::Capacity { project }) => {
+            commands::runs::capacity(project, cli.json, false).await
+        }
         Some(Command::Runs { command }) => commands::runs::run(command, cli.json).await,
         Some(Command::Schedule { command }) => commands::schedule::run(command, cli.json).await,
         Some(Command::Heartbeat { command }) => {

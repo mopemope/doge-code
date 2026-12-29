@@ -236,6 +236,8 @@ the original checkout are excluded.
 ```sh
 dgc runs start --project "$PROJECT" --base refs/heads/main --provider claude \
   --request-id review-42 --task 'Check the CLI help' --task 'Review the parser'
+dgc capacity [--project PROJECT]
+dgc runs blocked [--project PROJECT]
 dgc runs ls
 dgc runs ls --project "$PROJECT"
 dgc runs show "$RUN"
@@ -254,6 +256,11 @@ dgc runs retry "$RUN" "$FAILED_ATTEMPT"
   `run_concurrency = 1` in `config.toml` to lower the limit. Restart with
   `dgc daemon stop` after upgrading or changing the setting. Waiting for
   approval or for process shutdown still occupies a slot.
+- At an agent limit, an unstarted attempt stays queued without using a run
+  slot. The oldest eligible ticket goes first, including another project when
+  the first is full. Use `capacity` for global and per-project usage and
+  `runs blocked` for reasons and IDs. Inspect `stop_unconfirmed` manually.
+  A zero agent limit disables new runs.
 - `ls` lists runs newest first. `show` includes the pinned commit, each task's
   workspace, and every attempt with its agent, turn and status. IDs are
   reserved before a workspace or process exists. Use `dgc logs AGENT` for
