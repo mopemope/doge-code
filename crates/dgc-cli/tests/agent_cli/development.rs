@@ -458,3 +458,171 @@ os.execv("/usr/bin/git",["git"]+args)
     assert!(!stage(&snap(status()), "one/unrequested").status.success());
     assert_eq!(status()["staged"], "");
 }
+
+#[test]
+fn m22_project_goals_template_usage_and_retention() {
+    let (a, s, path) = drive_setup("exit 0");
+    let task = s["task_id"].as_str().unwrap();
+    let run = s["run_id"].as_str().unwrap();
+    let page = json(&a.run(&["--json", "runs", "show", run]));
+    let project = page["project_id"].as_str().unwrap();
+    let base = page["base_commit"].as_str().unwrap();
+    let file = a.env.dir.path().join("ops.toml");
+    let cfg = file.to_str().unwrap();
+    let config = |days: u32, goal: bool| {
+        let g = if goal {
+            format!("[goals]\nrelease=['{task}']\n")
+        } else {
+            String::new()
+        };
+        fs::write(&file,format!("project='{project}'\noutput_budget=1\nretention_days={days}\n{g}[templates.docs]\nprovider='claude'\nprompt='Document feature'\nchecks=['check']\n")).unwrap();
+    };
+    config(30, true);
+    let board = json(&a.run(&["--json", "ops", "board", cfg]));
+    assert_eq!(board["goals"][0]["succeeded"], 1);
+    assert_eq!(board["budget"], "exhausted");
+    assert_eq!(a.run(&["ops", "notify", cfg]).status.code(), Some(5));
+    let search = || json(&a.run(&["--json", "ops", "search", cfg, "DEVEL"]));
+    assert_eq!(search()["tasks"][0]["task"], task);
+    let template = |extra: &[&str]| {
+        a.env
+            .command(&[
+                "--json",
+                "ops",
+                "start",
+                cfg,
+                "docs",
+                "--base",
+                base,
+                "--request-id",
+                "template",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let preview = json(&template(&[]));
+    assert!(!template(&["--approve", "wrong"]).status.success());
+    let id = json(&template(&[
+        "--approve",
+        preview["digest"].as_str().unwrap(),
+    ]));
+    parallel_wait(&a, id["id"].as_str().unwrap(), &["succeeded"]);
+    assert_success(&a.run(&["task", "verify", task, "check"]));
+    let start = Instant::now();
+    while json(&a.run(&["--json", "task", "status", task]))["state"] != "needs_review" {
+        assert!(start.elapsed() < WAIT);
+        sleep(Duration::from_millis(80));
+    }
+    let retain = |extra: &[&str]| {
+        a.env
+            .command(&["--json", "ops", "retain", cfg])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let empty = || {
+        assert_eq!(
+            json(&retain(&[]))["run_check_counts"],
+            serde_json::json!({})
+        )
+    };
+    config(0, false);
+    empty();
+    assert_success(&a.run(&["workspace", "archive", s["workspace_id"].as_str().unwrap()]));
+    assert!(!path.exists());
+    config(30, false);
+    empty();
+    config(0, true);
+    empty();
+    config(0, false);
+    let preview = json(&retain(&[]));
+    assert_eq!(preview["run_check_counts"][run], 1);
+    assert!(!retain(&["--approve", "other"]).status.success());
+    let approved = ["--approve", preview["digest"].as_str().unwrap()];
+    assert_success(&retain(&approved));
+    assert!(!retain(&approved).status.success());
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_eq!(search()["tasks"], serde_json::json!([]));
+    let history = json(&a.run(&["--json", "ops", "search", cfg, "devel", "--history"]));
+    assert_eq!(history["tasks"][0]["archived_checks"], 1);
+    assert_eq!(json(&a.run(&["--json", "runs", "show", run]))["id"], run);
+    let other = a.env.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    let p = json(&a.run(&["--json", "project", "add", other.to_str().unwrap()]));
+    fs::write(&file, format!("project='{}'\n", p["id"].as_str().unwrap())).unwrap();
+    assert_eq!(
+        json(&a.run(&["--json", "ops", "search", cfg, "", "--history"]))["tasks"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn m22_large_repository() {
+    let a = AgentEnv::new("claude_turn", None);
+    parallel_project(&a);
+    let repo = a.env.dir.path().join("parallel");
+    for i in 0..3000 {
+        fs::write(repo.join(format!("source_{i}.rs")), "// fixture\n").unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "large"]);
+    let started = Instant::now();
+    let receipt = json(
+        &a.env
+            .command(&["--json", "dev", "--provider", "claude", "scale"])
+            .current_dir(&repo)
+            .output()
+            .unwrap(),
+    );
+    parallel_wait(&a, receipt["run_id"].as_str().unwrap(), &["succeeded"]);
+    let materialize = started.elapsed();
+    let cfg = a.env.dir.path().join("scale.toml");
+    fs::write(
+        &cfg,
+        format!("project='{}'", receipt["project_id"].as_str().unwrap()),
+    )
+    .unwrap();
+    let began = Instant::now();
+    let page = json(&a.run(&["--json", "ops", "search", cfg.to_str().unwrap(), "scale"]));
+    let search = began.elapsed();
+    assert_eq!(page["tasks"][0]["task"], receipt["task_id"]);
+    let began = Instant::now();
+    let board = json(&a.run(&["--json", "ops", "board", cfg.to_str().unwrap()]));
+    assert_eq!(board["runs"], 1);
+    eprintln!(
+        "3000 files, checkout and fake turn {materialize:?}, search {search:?}, board {:?}",
+        began.elapsed()
+    );
+}
+
+#[test]
+fn m22_archive_index_larger_than_socket_frame() {
+    let a = AgentEnv::new("claude_turn", None);
+    let project = parallel_project(&a);
+    let cfg = a.env.dir.path().join("policy.toml");
+    fs::write(&cfg, format!("project='{project}'")).unwrap();
+    let entries: std::collections::BTreeMap<_, _> = (0..30000)
+        .map(|i| (format!("run_{i:032x}"), 1usize))
+        .collect();
+    let index = a
+        .env
+        .paths
+        .state_dir
+        .join("retention")
+        .join(format!("{project}.json"));
+    let synthetic = serde_json::to_vec(
+        &serde_json::json!({"version":dgc_daemon::store::STORE_VERSION,"data":entries}),
+    )
+    .unwrap();
+    assert!(synthetic.len() > dgc_protocol::MAX_MESSAGE_BYTES);
+    dgc_daemon::store::write_atomic(&index, &synthetic).unwrap();
+    let began = Instant::now();
+    let board = json(&a.run(&["--json", "ops", "board", cfg.to_str().unwrap()]));
+    assert_eq!(board["archived"], 30000);
+    eprintln!(
+        "30000 synthetic archive entries over RPC {:?}",
+        began.elapsed()
+    );
+}

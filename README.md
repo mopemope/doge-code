@@ -247,6 +247,50 @@ push workflow and lists candidates. Repeat with `--archive MERGE_SHA` only
 for an allowed candidate. The recorded archive base still governs deletion.
 Changes beyond that base keep the worktree even if GitHub reports a merge.
 
+### Project operations
+
+Pass an explicit TOML file. dgc does not discover these settings in a checkout.
+Replace the IDs with those from `project ls` and your task receipts.
+
+```toml
+project = "PROJECT_ID"
+output_budget = 500000
+retention_days = 90
+
+[goals]
+release = ["TASK_ID"]
+
+[templates.docs]
+provider = "claude"
+prompt = "Update documentation for the public API"
+checks = ["check"]
+```
+
+```sh
+dgc ops search ops.toml parser
+dgc ops board ops.toml
+dgc --json ops notify ops.toml
+dgc ops start ops.toml docs --base COMMIT_SHA --request-id docs-42
+dgc ops retain ops.toml
+```
+
+Search matches titles, task and run IDs and workflow names. Search shows
+attempt status. The board also reads agent histories to report goal progress,
+permissions and observed usage across project task workspaces, including
+follow-ups, reviews and archived agents. Success counts finished turns,
+independent of verification. The output budget is advisory. Incomplete
+measurements are reported separately. Notify prints attention items and
+exits 5 when action is needed. It makes no external notification calls.
+
+Start and retain preview first. Repeat with `--approve DIGEST` to start a
+template or archive up to 100 eligible runs. Retention counts days after
+workspace agents are archived and checks have ended. Zero allows immediate
+archival. Active, goal-linked, workflow, integration, prerequisite, source
+and PR-linked runs are excluded. Archiving compacts the JSON of the run and
+its task checks and records the IDs in a private project index. Include
+`--history` in search to see these rows. Original receipts and verification
+evidence remain readable. No worktree or history is deleted.
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
@@ -1993,6 +2037,11 @@ can probe an unconfigured provider with `--version`.
 - **M17** adds [development tasks](#development-tasks).
 
 - **M18** adds Codex questions, progress and [interactive review](docs/orchestrator/development-screen.txt).
+
+- **M19** adds [generated development plans](#generated-development-plans).
+- **M20** adds a [bounded development loop](#foreground-development-loop).
+- **M21** adds [explicit Git and GitHub operations](#publishing-a-task).
+- **M22** adds [project operations](#project-operations).
 
 ## License
 

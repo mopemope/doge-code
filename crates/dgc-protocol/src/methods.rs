@@ -85,6 +85,7 @@ rpc_methods! {
     ReviewSend => REVIEW_SEND = "review.send",
     RunStart => RUN_START = "run.start",
     RunList => RUN_LIST = "run.list",
+    RunRetention => RUN_RETENTION = "run.retention",
     RunStop => RUN_STOP = "run.stop",
     RunRetry => RUN_RETRY = "run.retry",
     ScheduleCreate => SCHEDULE_CREATE = "schedule.create",

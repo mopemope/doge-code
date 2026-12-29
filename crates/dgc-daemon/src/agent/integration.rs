@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Integration {
     pub(crate) workspace_id: WorkspaceId,
-    run: RunId,
+    pub(super) run: RunId,
     base: String,
     head: String,
     heads: Vec<(AttemptId, String)>,

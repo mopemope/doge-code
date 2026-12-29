@@ -115,6 +115,7 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         REVIEW_SEND,
         RUN_START,
         RUN_LIST,
+        RUN_RETENTION,
         RUN_RETRY,
         RUN_STOP,
         SCHEDULE_CREATE,

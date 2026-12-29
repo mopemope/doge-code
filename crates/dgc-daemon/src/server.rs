@@ -368,6 +368,7 @@ impl DaemonDispatcher {
             | RpcMethod::ReviewVerify
             | RpcMethod::ReviewSend
             | RpcMethod::RunStart
+            | RpcMethod::RunRetention
             | RpcMethod::RunList
             | RpcMethod::RunRetry
             | RpcMethod::RunStop => self.runs.call(registered, params).await,
