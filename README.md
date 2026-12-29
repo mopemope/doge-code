@@ -58,7 +58,9 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 10. Protocol 10 distinguishes requests that support session approval.
+or a purge in progress can take longer. This release uses socket protocol 11.
+Protocol 11 adds paged review data, independent review sessions and
+queue controls. Protocol 10 added session approval availability.
 Every command that connects to the daemon requires the restart when upgrading
 from an earlier protocol. The next command starts the new daemon.
 
@@ -327,8 +329,16 @@ Restart an older daemon after upgrading to pick up the new methods.
   can leave counts unknown. Older events outside the recent event window
   can be unavailable. The model preview is limited to 4 KiB.
 - Use `dgc --json diff AGENT` to obtain `diff.snapshot` or copy the Snapshot
-  from the full text view. Each section is limited to 24 KiB. Stats,
-  truncated patches and uncheckable untracked files (including symlinks,
+  from the full text view. Protocol 11 pages each section at 24 KiB.
+  Use `--files` to list paths, `--file PATH` for a literal path, and
+  `--page N` (starting at 1) or `[` / `]` in the TUI to move between pages.
+  Pass `--snapshot HASH` to pin subsequent reads. The TUI pins complete
+  snapshots automatically. A changed checkout requires a reload.
+  Page boundaries can split very long lines. Use the section's original
+  row numbers (`first_rows` in section order) for notes on a patch.
+  Review the full patch before acting. Each page identifies the same
+  complete checkout. Stats, sections over 8 MiB, truncated path lists
+  (over 4,096 paths) and uncheckable untracked files (including symlinks,
   more than 1,024 files or over 32 MiB total) are preview only. A changed
   worktree branch or a dirty submodule also prevents a complete snapshot.
 
@@ -343,6 +353,33 @@ snapshots passes. A nonzero exit fails. Missing evidence, a stopped check,
 an outdated snapshot and no check are distinct from a pass. A model's
 report never counts as verification.
 
+Use `dgc review checks AGENT` to see up to 32 distinct scripts, newest
+first. Starting a script replaces its own previous result immediately.
+Every row is compared against the current checkout. A passing latest check
+does not clear another script's failure. In `--json diff`, `verification`
+and `evidence` describe the latest launch, and `checks` has one summary
+per retained script. The history covers only the scripts you ran.
+[Example with two checks](docs/orchestrator/supervision-screen.txt).
+
+**Independent review.** Run
+`dgc review request AGENT --provider codex --snapshot HASH`
+or select `--provider claude`. Keep the reviewer ID. Use
+`dgc review show REVIEWER` to check the original turn and snapshot
+against the active checkout and see a recent answer preview (4 KiB).
+Use `dgc logs REVIEWER` for the conversation. A match compares the
+current checkout with the requested one. Changes made and reverted
+between observations may go undetected.
+
+The reviewer is a standalone, one-turn agent in the same worktree, outside
+the run slot count. It starts a fresh conversation without the dgc MCP
+attachment or the original transcript. It uses Codex `read-only` or
+Claude `plan`, with the provider's own settings and permissions. The worktree
+is shared and can change. Review the provider's requests before responding.
+The daemon rechecks the snapshot after provider initialization, before
+sending. During that review it refuses follow-up messages, including steering
+and interrupt-and-send. You can still respond to requests or interrupt the turn.
+No review is forwarded automatically or counted as verification.
+
 **Feedback.** On a patch row press `c`, type a note and press Enter to
 keep it locally. Use `u` to undo the last note, `s` to preview all notes,
 then Enter to send or Esc to go back. Leaving the pane with drafts asks
@@ -352,7 +389,8 @@ array such as `[{"section":"staged","row":7,"text":"Handle empty input"}]`.
 Count rows from 1 within committed, staged, unstaged or untracked, including
 Git headers. Up to 64 notes fit in one 32 KiB feedback prompt.
 
-Both actions require the latest completed attempt with confirmed shutdown
+Verification, independent review and feedback require the latest completed
+attempt with confirmed shutdown
 and a quiet workspace. Send resumes the same provider session for a separate
 turn, preserving the original result. dgc rechecks the patch and untracked
 contents before resuming and again before sending. If they changed, undo
@@ -382,9 +420,19 @@ dgc runs wait "$RUN" --timeout 30m --json
   A failed resume also appears if the provider stopped before the first
   follow-up turn. That failure has no turn ID.
   Timed rows are newest first.
-  In the tree, press `!` to browse pending requests and failed agents,
-  Up/Down to select and Enter to reveal the agent. The list is a snapshot.
-  Reopen it to refresh. Use `B` for Run details.
+  Press `!` in the tree for the same list. The TUI shows local requests
+  and failures while fetching the full snapshot on a separate connection.
+  Up/Down selects a row and Enter reveals its agent when available.
+  Reopen to refresh. Use `B` for Run details. A dot (`•`) in the tree
+  marks a completion or failure received in this TUI until you select
+  that agent outside a dialog. This does not acknowledge a permission.
+  [Terminal recording](docs/orchestrator/supervision-screen.txt).
+- `dgc attention --watch [--bell] [--timeout 30m]` polls every five seconds.
+  It reports current issues, then newly visible items and successful turns.
+  It suppresses unchanged rows and old completions on startup. Short-lived
+  events between polls can be missed. Output contains IDs and status metadata,
+  never prompts or permission bodies. `--json` emits one row per line and
+  excludes `--bell`. A disconnect ends the watcher.
   [Terminal recording](docs/orchestrator/attention-screen.txt).
 - `wait` checks the latest result when each agent settles. It waits for all
   by default (`--all`) or stops on a result with `--any`. Queued messages
@@ -506,6 +554,23 @@ dgc runs wait "$RUN" --timeout 30m --json
   dgc stops the session for review. It does not send the replacement. Inspect
   `dgc logs AGENT` before resuming. A manual resume can send queued input.
 
+**Pending input.** Use `dgc queue ls AGENT [--offset N]` for stable
+message IDs and byte counts (256 at a time). Older queues receive IDs on
+first management or resume. `dgc queue show AGENT MESSAGE` shows up to
+64 KiB of that pending message. `dgc queue cancel AGENT MESSAGE` removes
+only that ID and records a discard. An ID already sent or cancelled fails.
+These commands require a user connection and support `--json`.
+
+`dgc resume AGENT --dry-run` reports the current state, session, auto-approval
+and queue count without starting the agent. This does not guarantee admission.
+Use `dgc resume AGENT --hold-queue` to keep pending messages paused, even
+across another daemon restart. With a held queue the agent refuses new
+messages. Inspect and cancel individual entries or use `dgc queue release AGENT`
+while idle to send the first message and drain the rest on subsequent turns.
+An empty queue needs no release. Run admission still requires an empty queue.
+Held queues use file version 2 so older daemons reject them on resume.
+Release or cancel held input before downgrading. Ordinary queues keep version 1.
+
 Before sending a new turn, dgc records the input and turn ID. This includes
 an immediate send, an interrupt replacement and review feedback. An idle
 agent shows as running while it waits for the provider to acknowledge the
@@ -567,6 +632,7 @@ or `mcpServers.dgc` in Claude can merge with or override the attachment.
 | `send_agent` | `agent_id`, `text`, `behavior?` | Sends text. Behavior is `queue` (default), `steer`, or `interrupt`. |
 | `get_agent` | `agent_id` | Returns `state`, `title`, `provider`, `last_answer`, and `pending_permission`. |
 | `wait_agent` | `agent_id`, `timeout_secs?` | Returns the same fields as `get_agent` plus `timed_out`. |
+| `wait_agents` | `agent_ids`, `mode?`, `timeout_secs?` | Returns `agents` in request order, each with `agent_id` and the get fields, plus a shared `timed_out`. |
 | `list_agents` | `{}` | Lists descendants, including archived agents, with ID, state, title, and provider. |
 | `interrupt_agent` | `agent_id` | Interrupts the descendant's current turn. |
 | `archive_agent` | `agent_id` | Archives the descendant. |
@@ -583,7 +649,16 @@ four event pages, limited to 16 KiB at a UTF-8 character boundary. The
 history must be continuous from turn start through explicit success, with
 no error or rate limit. A failed, interrupted, unfinished or unknown turn
 can leave an earlier answer in this field. If no answer qualifies, the
-field is empty. Use `dgc wait` to check the latest outcome.
+field is empty. Compare the non-null `last_answer_turn_id` and
+`latest_turn_id` and require `latest_outcome` to be `succeeded` before
+using it for the latest turn. An incomplete turn can have a null outcome.
+An unidentifiable turn has a null ID. An explicit unknown outcome stays `unknown`.
+
+`wait_agents` checks 1–8 distinct descendants every 250 ms, with the same
+timeout defaults. Mode `all` (default) waits for everyone to settle, `any`
+for the first settled descendant. Either returns immediately on observing a
+permission request. Any out-of-scope ID fails the entire call. Only the user
+can respond to a permission request.
 
 A tool failure returns `isError: true` and a JSON object in `content[0].text`
 with a `kind` field and, for two kinds, an integer `code` field. For example,
@@ -1314,7 +1389,7 @@ wall clock. A large forward clock jump can purge records earlier than intended.
   older than 6.5, without `SO_PEERPIDFD`, the fallback checks that the peer is
   alive and started by the accept tick. A PID recycled within the accept
   latency can be misidentified as a user connection.
-- Restart the daemon after upgrading dgc to socket protocol 10. Every command
+- Restart the daemon after upgrading dgc to socket protocol 11. Every command
   that connects to the daemon requires matching protocol versions.
 - dgc never reads provider credential files, and the daemon log never contains
   prompt or agent text. Provider children inherit the daemon's environment

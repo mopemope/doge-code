@@ -1,4 +1,4 @@
-//! Translate the seven scoped tools to daemon calls.
+//! Translate the scoped tools to daemon calls.
 
 use std::time::Duration;
 
@@ -34,17 +34,19 @@ enum Tool {
     Send,
     Get,
     Wait,
+    WaitMany,
     List,
     Interrupt,
     Archive,
 }
 
 impl Tool {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Create,
         Self::Send,
         Self::Get,
         Self::Wait,
+        Self::WaitMany,
         Self::List,
         Self::Interrupt,
         Self::Archive,
@@ -56,6 +58,7 @@ impl Tool {
             Self::Send => "send_agent",
             Self::Get => "get_agent",
             Self::Wait => "wait_agent",
+            Self::WaitMany => "wait_agents",
             Self::List => "list_agents",
             Self::Interrupt => "interrupt_agent",
             Self::Archive => "archive_agent",
@@ -69,6 +72,9 @@ impl Tool {
             Self::Get => "Read a descendant agent's state and last completed answer.",
             Self::Wait => {
                 "Wait for a descendant to become idle, stop, fail, be archived, or need permission."
+            }
+            Self::WaitMany => {
+                "Wait for any or all descendants. Pending permission always returns. Compare latest_turn_id with last_answer_turn_id before using an answer."
             }
             Self::List => "List descendant agents.",
             Self::Interrupt => "Interrupt a descendant agent's current turn.",
@@ -107,6 +113,14 @@ impl Tool {
                 }),
                 &["agent_id"],
             ),
+            Self::WaitMany => (
+                json!({
+                    "agent_ids":{"type":"array","items":string,"minItems":1,"maxItems":8,"uniqueItems":true},
+                    "mode":{"type":"string","enum":["any","all"],"default":"all"},
+                    "timeout_secs":{"type":"integer","minimum":0,"maximum":MAX_WAIT_SECS,"default":DEFAULT_WAIT_SECS}
+                }),
+                &["agent_ids"],
+            ),
             Self::List => (json!({}), &[]),
             Self::Get | Self::Interrupt | Self::Archive => {
                 (json!({"agent_id": string}), &["agent_id"])
@@ -134,6 +148,7 @@ impl Tool {
                 Some("string") => value.is_string(),
                 Some("boolean") => value.is_boolean(),
                 Some("integer") => value.is_u64(),
+                Some("array") => value.is_array(),
                 _ => false,
             };
             if !valid {
@@ -237,6 +252,9 @@ fn wait_duration(seconds: Option<u64>) -> Duration {
 async fn invoke(caller: &AgentId, tool: Tool, args: &Value) -> Result<Value, ToolError> {
     tool.validate(args)?;
     let paths = commands::resolve_paths().map_err(ToolError::DaemonPaths)?;
+    if let Tool::WaitMany = tool {
+        return wait_many(&paths, caller, args).await;
+    }
     if let Tool::Wait = tool {
         let id = agent_id(args)?;
         return wait(
@@ -430,6 +448,78 @@ fn settled(state: AgentState) -> bool {
     )
 }
 
+/// A single cancellable future and connection for the whole group. Only
+/// fetch answer bodies after every target has passed the ancestry check.
+async fn wait_many(
+    paths: &DaemonPaths,
+    caller: &AgentId,
+    args: &Value,
+) -> Result<Value, ToolError> {
+    let values = args["agent_ids"]
+        .as_array()
+        .ok_or(ToolError::InvalidArguments)?;
+    if !(1..=8).contains(&values.len()) {
+        return Err(ToolError::InvalidArguments);
+    }
+    let mut ids = Vec::<AgentId>::new();
+    for value in values {
+        let id = serde_json::from_value(value.clone()).map_err(|_| ToolError::InvalidArguments)?;
+        if ids.contains(&id) {
+            return Err(ToolError::InvalidArguments);
+        }
+        ids.push(id);
+    }
+    let any = match args["mode"].as_str().unwrap_or("all") {
+        "any" => true,
+        "all" => false,
+        _ => return Err(ToolError::InvalidArguments),
+    };
+    let duration = wait_duration(args["timeout_secs"].as_u64());
+    let deadline = Instant::now() + duration;
+    timeout_at(deadline + DAEMON_TIMEOUT, async {
+        let mut client = timeout(DAEMON_TIMEOUT, Client::connect(paths))
+            .await
+            .map_err(|_| ToolError::DaemonTimeout)??;
+        loop {
+            let agents = timeout(DAEMON_TIMEOUT, async {
+                let parent = get(&mut client, caller).await?;
+                let mut agents = Vec::new();
+                for id in &ids {
+                    agents.push(require_descendant(&mut client, &parent, id).await?);
+                }
+                Ok::<_, ToolError>(agents)
+            })
+            .await
+            .map_err(|_| ToolError::DaemonTimeout)??;
+            let ready = agents
+                .iter()
+                .any(|a| a.state == AgentState::WaitingPermission)
+                || if any {
+                    agents.iter().any(|a| settled(a.state))
+                } else {
+                    agents.iter().all(|a| settled(a.state))
+                };
+            if ready || Instant::now() >= deadline {
+                return timeout(DAEMON_TIMEOUT, async {
+                    let mut results = Vec::new();
+                    for agent in agents {
+                        let mut row = snapshot(&mut client, &agent).await?;
+                        row["agent_id"] = json!(agent.id);
+                        results.push(row);
+                    }
+                    Ok(json!({"agents":results,"timed_out":!ready}))
+                })
+                .await
+                .map_err(|_| ToolError::DaemonTimeout)?;
+            }
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(250)))
+                .await;
+        }
+    })
+    .await
+    .map_err(|_| ToolError::DaemonTimeout)?
+}
+
 async fn subscribe(
     paths: &DaemonPaths,
     id: &AgentId,
@@ -501,15 +591,21 @@ async fn wait(
 }
 
 async fn snapshot(client: &mut Client, agent: &Agent) -> Result<Value, ToolError> {
-    let last_answer = read_last_answer(client, &agent.id).await?;
+    let events = answer_history(client, &agent.id).await?;
+    let answer = dgc_daemon::answer::completed_with_id(&events, MAX_ANSWER_BYTES);
+    let latest = dgc_daemon::answer::latest_turn(&events);
+    let last_answer = answer.as_ref().map_or("", |(_, text)| text.as_str());
     Ok(json!({
         "state": agent.state, "title": agent.title, "provider": agent.provider,
+        "latest_turn_id": latest.as_ref().map(|(id,_)|id),
+        "latest_outcome": latest.as_ref().and_then(|(_,outcome)|*outcome),
+        "last_answer_turn_id": answer.as_ref().map(|(id,_)|id),
         "last_answer": last_answer,
         "pending_permission": agent.state == AgentState::WaitingPermission
     }))
 }
 
-async fn read_last_answer(client: &mut Client, id: &AgentId) -> Result<String, ToolError> {
+async fn answer_history(client: &mut Client, id: &AgentId) -> Result<Vec<AgentEvent>, ToolError> {
     let mut events: Vec<AgentEvent> = Vec::new();
     let mut before = None;
     for _ in 0..MAX_ANSWER_PAGES {
@@ -536,14 +632,13 @@ async fn read_last_answer(client: &mut Client, id: &AgentId) -> Result<String, T
         before = Some(first.seq);
         page.append(&mut events);
         events = page;
-        if let Some(answer) = dgc_daemon::answer::last_completed(&events, MAX_ANSWER_BYTES) {
-            return Ok(answer);
-        }
-        if before == Some(1) {
+        if before == Some(1)
+            || dgc_daemon::answer::last_completed(&events, MAX_ANSWER_BYTES).is_some()
+        {
             break;
         }
     }
-    Ok(String::new())
+    Ok(events)
 }
 
 #[cfg(test)]

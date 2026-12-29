@@ -289,10 +289,12 @@ impl DaemonDispatcher {
         let _launch = if matches!(
             registered,
             RpcMethod::AgentCreate
+                | RpcMethod::AgentQueue
                 | RpcMethod::AgentResume
                 | RpcMethod::AgentSend
                 | RpcMethod::AgentHandoff
                 | RpcMethod::ReviewSend
+                | RpcMethod::ReviewRequest
                 | RpcMethod::ReviewVerify
                 | RpcMethod::RunStart
                 | RpcMethod::RunRetry
@@ -341,8 +343,11 @@ impl DaemonDispatcher {
             RpcMethod::AgentArchive => handlers::agent_archive(agents, params).await,
             RpcMethod::AgentPurge => handlers::agent_purge(agents, params).await,
             RpcMethod::AgentEvents => handlers::agent_events(agents, params),
-            RpcMethod::AgentResume
+            RpcMethod::AgentQueue
+            | RpcMethod::AgentResume
             | RpcMethod::ReviewDiff
+            | RpcMethod::ReviewRequest
+            | RpcMethod::ReviewShow
             | RpcMethod::ReviewVerify
             | RpcMethod::ReviewSend
             | RpcMethod::RunStart

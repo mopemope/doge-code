@@ -24,6 +24,8 @@ impl From<RpcMethod> for Access {
             | PermissionGet | Subscribe | Unsubscribe => Self::Read,
             AgentCreate | AgentSend | AgentInterrupt | AgentArchive => Self::Descendant,
             ReviewDiff
+            | ReviewRequest
+            | ReviewShow
             | ReviewVerify
             | ReviewSend
             | RunStart
@@ -39,6 +41,7 @@ impl From<RpcMethod> for Access {
             | WorkspaceArchive
             | AgentHandoff
             | AgentPurge
+            | AgentQueue
             | AgentResume
             | ScheduleCreate
             | SchedulePause

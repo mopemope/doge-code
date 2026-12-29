@@ -95,6 +95,10 @@ pub enum RequestTag {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {
+    Attention(
+        dgc_protocol::ids::RunId,
+        Result<Vec<serde_json::Value>, String>,
+    ),
     Key(KeyInput),
     Snapshot {
         projects: Vec<Project>,
@@ -145,6 +149,7 @@ pub enum AppEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    LoadAttention(dgc_protocol::ids::RunId),
     LoadSnapshot,
     /// Fetch the tail or events after `since_seq`. The result comes back as
     /// `AppEvent::History` carrying the same `generation`.

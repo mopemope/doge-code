@@ -1,11 +1,56 @@
 //! Select assistant text from retained agent history for MCP and handoffs.
 
 use dgc_protocol::event::{AgentEvent, EventKind, TurnOutcome};
+use dgc_protocol::ids::TurnId;
+
+/// Answer identity must come from the very same candidate as the text.
+pub fn completed_with_id(events: &[AgentEvent], max_bytes: usize) -> Option<(TurnId, String)> {
+    let turn = select(events, false)?;
+    Some((turn.first()?.turn_id.clone()?, render(turn, max_bytes)))
+}
+
+/// Report the latest attempt independently from the last successful answer.
+/// Never reach back through a missing start, gap or a new input for a result.
+pub fn latest_turn(events: &[AgentEvent]) -> Option<(TurnId, Option<TurnOutcome>)> {
+    let start = events
+        .iter()
+        .rposition(|e| matches!(e.kind, EventKind::TurnStarted))?;
+    let tail = &events[start..];
+    let first = &tail[0];
+    let id = first.turn_id.clone()?;
+    if tail
+        .windows(2)
+        .any(|w| w[0].seq.checked_add(1) != Some(w[1].seq))
+        || tail.iter().any(|e| {
+            e.agent_id != first.agent_id
+                || (e.turn_id.is_some() && e.turn_id != first.turn_id)
+                || matches!(
+                    e.kind,
+                    EventKind::StateChanged {
+                        state: dgc_protocol::model::AgentState::Starting
+                    }
+                )
+                || (matches!(e.kind, EventKind::UserMessage { .. }) && e.turn_id.is_none())
+        })
+    {
+        return None;
+    }
+    let mut result = None;
+    for e in tail {
+        if let EventKind::TurnCompleted { outcome, .. } = e.kind {
+            if result.is_some() || e.turn_id != first.turn_id {
+                return None;
+            }
+            result = Some(outcome);
+        }
+    }
+    Some((id, result))
+}
 
 /// Return the newest clean, successful answer within the supplied pages.
 /// The caller may need to fetch an earlier page to find the turn start.
 pub fn last_completed(events: &[AgentEvent], max_bytes: usize) -> Option<String> {
-    select(events, false).map(|turn| render(turn, max_bytes))
+    completed_with_id(events, max_bytes).map(|(_, text)| text)
 }
 
 /// Handoffs also support old, untagged answer fragments without a completion

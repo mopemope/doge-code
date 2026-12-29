@@ -1979,10 +1979,15 @@ fn run_review_compares_all_layers_and_bounds_large_output() {
     assert!(review_diff(&a, &agent)["diff"]["snapshot"].is_null());
     git(&dir, &["checkout", "-q", "-"]);
     assert!(review_diff(&a, &agent)["diff"]["snapshot"].is_string());
-    fs::write(path, "a".repeat(100000)).unwrap();
+    fs::write(&path, "a".repeat(100000)).unwrap();
     let big = review_diff(&a, &agent);
-    assert_eq!(big["diff"]["truncated"], true);
-    assert!(big["diff"]["snapshot"].is_null());
+    assert_eq!(big["diff"]["truncated"], false);
+    assert!(big["diff"]["snapshot"].is_string());
+    assert!(big["diff"]["pages"].as_u64().unwrap() > 1);
+    fs::write(path, "z".repeat(8 * 1024 * 1024)).unwrap();
+    let oversized = review_diff(&a, &agent);
+    assert_eq!(oversized["diff"]["truncated"], true);
+    assert!(oversized["diff"]["snapshot"].is_null());
 }
 
 #[test]
@@ -2009,6 +2014,19 @@ fn run_review_verification_requires_trust_and_current_evidence() {
                 assert_eq!(e["snapshot"], snapshot);
                 assert_eq!(e["command"], format!("exit {code}"));
                 assert!(e["environment"].as_str().unwrap().contains("/bin/sh"));
+                if name == "bad" {
+                    // The pre-v11 store held a single flattened evidence record.
+                    assert_success(&a.run(&["daemon", "stop"]));
+                    let file = a.env.paths.state_dir.join(format!("checks/{agent}.json"));
+                    let mut legacy: Value =
+                        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                    legacy["data"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("previous")
+                        .unwrap();
+                    fs::write(file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+                }
                 break;
             }
             assert!(Instant::now() < deadline, "{report}");
@@ -2017,6 +2035,25 @@ fn run_review_verification_requires_trust_and_current_evidence() {
     }
     assert_success(&a.run(&["daemon", "stop"]));
     assert_eq!(review_diff(&a, &agent)["verification"], "passed");
+    let checks = || json(&a.run(&["--json", "review", "checks", &agent]));
+    let all = checks();
+    assert_eq!(all["checks"][0]["script"], "ok");
+    assert_eq!(all["checks"][0]["verdict"], "passed");
+    assert_eq!(all["checks"][1]["script"], "bad");
+    assert_eq!(all["checks"][1]["verdict"], "failed");
+    assert!(all["checks"][1].get("command").is_none());
+    assert_success(&verify("bad"));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let summary = checks();
+        assert_eq!(summary["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(summary["checks"][0]["script"], "bad");
+        if summary["checks"][0]["verdict"] == "failed" {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(50));
+    }
     assert_success(&verify("write"));
     let deadline = Instant::now() + WAIT;
     loop {
@@ -2028,6 +2065,13 @@ fn run_review_verification_requires_trust_and_current_evidence() {
         assert!(Instant::now() < deadline, "{report}");
         sleep(Duration::from_millis(50));
     }
+    assert!(
+        checks()["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["verdict"] == "stale")
+    );
     fs::remove_file(dir.join("generated")).unwrap();
     assert_eq!(review_diff(&a, &agent)["verification"], "stale");
     fs::write(dir.join("new"), "changed").unwrap();
@@ -3372,4 +3416,315 @@ fn review_late_failure_on_resumed_run_agent_needs_attention() {
             .any(|i| i["kind"] == "resumed" && i["status"] == "succeeded"),
         "{items:?}"
     );
+}
+
+#[test]
+fn run_review_pages_pin_full_patch_and_row_numbers() {
+    let (a, agent, _, dir) = review_checkout();
+    let path = dir.join("wide");
+    fs::write(&path, format!("{}\nlast\n", "変".repeat(11000))).unwrap();
+    git(&dir, &["add", "wide"]);
+    let first = review_diff(&a, &agent);
+    let snap = first["diff"]["snapshot"]
+        .as_str()
+        .expect("complete paged diff");
+    assert_eq!(first["diff"]["pages"], 2);
+    let page = || a.run(&["--json", "diff", &agent, "--page", "2", "--snapshot", snap]);
+    let second = json(&page());
+    let patch = format!(
+        "{}{}",
+        first["diff"]["staged"].as_str().unwrap(),
+        second["diff"]["staged"].as_str().unwrap()
+    );
+    assert!(patch.ends_with(&format!("+{}\n+last\n", "変".repeat(11000))));
+    assert_eq!(second["diff"]["first_rows"][1], 7);
+    assert!(!a.run(&["diff", &agent, "--page", "3"]).status.success());
+    fs::write(&path, format!("{}\nother\n", "変".repeat(11000))).unwrap();
+    git(&dir, &["add", "wide"]);
+    assert!(!page().status.success());
+    assert_ne!(review_diff(&a, &agent)["diff"]["snapshot"], snap);
+}
+
+#[test]
+fn run_review_file_filter_keeps_global_rows_and_snapshot() {
+    let (a, agent, _, dir) = review_checkout();
+    fs::write(dir.join("a"), "a\n").unwrap();
+    fs::write(dir.join("b name"), "b\n").unwrap();
+    git(&dir, &["add", "a", "b name"]);
+    let full = review_diff(&a, &agent);
+    let names = json(&a.run(&["diff", &agent, "--files", "--json"]));
+    assert_eq!(names["diff"]["staged"], "a\nb name\n");
+    let file = json(&a.run(&["diff", &agent, "--file", "b name", "--json"]));
+    assert_eq!(file["diff"]["first_rows"][1], 8);
+    let human = stdout(&a.run(&["diff", &agent, "--file", "b name"]));
+    assert!(human.contains("Staged (from row 8)"), "{human}");
+    assert!(
+        file["diff"]["staged"]
+            .as_str()
+            .unwrap()
+            .starts_with("diff --git a/b name")
+    );
+    assert_eq!(file["diff"]["snapshot"], full["diff"]["snapshot"]);
+    assert!(
+        !a.run(&["diff", &agent, "--file", "missing"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn queue_control_cancel_and_hold_across_restart() {
+    let a = AgentEnv::new("claude_queue", None).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_permission(&id);
+    for _ in 0..2 {
+        assert_success(&a.run(&["send", &id, "same"]));
+    }
+    let list = || json(&a.run(&["queue", "ls", &id, "--json"]));
+    let pending = list();
+    assert_eq!(pending["count"], 2);
+    let key = pending["items"][0]["id"].as_str().unwrap();
+    let second = pending["items"][1]["id"].as_str().unwrap();
+    assert_ne!(key, second);
+    assert_eq!(
+        json(&a.run(&["queue", "show", &id, key, "--json"]))["text"],
+        "same"
+    );
+    let cancel = || a.run(&["queue", "cancel", &id, key]);
+    let path = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(&id)
+        .join("queue.json");
+    fs::rename(&path, path.with_extension("saved")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(!cancel().status.success());
+    assert_eq!(list()["count"], 2);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(path.with_extension("saved"), &path).unwrap();
+    assert_success(&cancel());
+    assert!(!cancel().status.success());
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_eq!(list()["items"][0]["id"], second);
+    let preview = json(&a.run(&["resume", &id, "--dry-run", "--json"]));
+    assert_eq!(preview["queued"], 1);
+    assert_eq!(a.agent(&id)["state"], "stopped");
+    assert_success(&a.run(&["resume", &id, "--hold-queue"]));
+    a.wait_state(&id, "idle");
+    assert_eq!(list()["held"], true);
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_eq!(list()["held"], true);
+    assert_success(&a.run(&["queue", "cancel", &id, second]));
+    assert_eq!(list()["count"], 0);
+}
+
+#[test]
+fn queue_control_legacy_ids_survive_and_release_once() {
+    let a = AgentEnv::new("claude_turn", None).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_state(&id, "idle");
+    assert_success(&a.run(&["daemon", "stop"]));
+    let path = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(&id)
+        .join("queue.json");
+    fs::write(
+        &path,
+        r#"{"version":1,"items":[{"behavior":"queue","text":"later"}]}"#,
+    )
+    .unwrap();
+    let list = || json(&a.run(&["queue", "ls", &id, "--json"]));
+    let old = list();
+    assert_eq!(old, list());
+    assert_success(&a.run(&["resume", &id, "--hold-queue"]));
+    a.wait_state(&id, "idle");
+    assert_eq!(list()["items"], old["items"]);
+    let stored = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    // Older daemons ignore extra item fields and resume every v1 queue.
+    assert_eq!(
+        stored()["version"],
+        2,
+        "v1 would send held messages on downgrade"
+    );
+    assert_success(&a.run(&["queue", "release", &id]));
+    a.wait_state(&id, "idle");
+    assert_eq!(list()["count"], 0);
+    assert_eq!(stored()["version"], 1);
+    assert!(!a.run(&["queue", "release", &id]).status.success());
+}
+
+#[test]
+fn monitor_watch_reports_once_without_replying_or_exposing_text() {
+    let (a, id, p) = start_permission_relay("claude_permit_question");
+    let output = a.run(&["attention", "--watch", "--timeout", "1s", "--json"]);
+    assert_success(&output);
+    let lines = stdout(&output);
+    assert_eq!(lines.lines().count(), 1);
+    let row: Value = serde_json::from_str(&lines).unwrap();
+    assert_eq!(row["permission_id"], p["id"]);
+    assert!(!lines.contains("Request permission"));
+    assert_eq!(a.wait_permission(&id)["id"], p["id"]);
+}
+
+#[test]
+fn run_review_request_is_fresh_bound_and_separate_from_checks() {
+    let (a, agent, _, dir) = review_checkout();
+    let path = dir.join("untracked");
+    fs::write(&path, "before").unwrap();
+    let report = review_diff(&a, &agent);
+    let snapshot = report["diff"]["snapshot"].as_str().unwrap();
+    let request = || {
+        a.run(&[
+            "--json",
+            "review",
+            "request",
+            &agent,
+            "--provider",
+            "claude",
+            "--snapshot",
+            snapshot,
+        ])
+    };
+    fs::write(&path, "after").unwrap();
+    let rejected = request();
+    assert!(
+        !rejected.status.success() && stderr(&rejected).contains("diff changed"),
+        "{}",
+        stderr(&rejected)
+    );
+    fs::write(&path, "before").unwrap();
+    let receipt = json(&request());
+    let reviewer = receipt["agent_id"].as_str().unwrap();
+    assert_ne!(reviewer, agent);
+    let fresh = a.wait_state(reviewer, "stopped");
+    assert_eq!(fresh["mode"], "plan");
+    assert_ne!(fresh["auto_approve"], true);
+    assert_ne!(fresh["mcp"], true);
+    assert_eq!(fresh["path"], dir.to_str().unwrap());
+    assert_success(&a.run(&["daemon", "stop"]));
+    let show = || json(&a.run(&["--json", "review", "show", reviewer]));
+    let review = show();
+    assert_eq!(review["target_id"], agent);
+    assert_eq!(review["target_turn_id"], report["turn_id"]);
+    assert_eq!(review["snapshot"], snapshot);
+    assert_eq!(review["matches_snapshot"], true);
+    assert_eq!(review["outcome"], "succeeded");
+    assert!(review["answer"].as_str().unwrap().contains("pong"));
+    assert_eq!(review_diff(&a, &agent)["verification"], "not_run");
+    assert_eq!(
+        stdout(&a.run(&["logs", &agent]))
+            .matches("turn started")
+            .count(),
+        1
+    );
+    fs::write(&path, "changed").unwrap();
+    assert_eq!(show()["matches_snapshot"], false);
+    assert!(!a.run(&["review", "show", &agent]).status.success());
+}
+
+#[test]
+fn run_review_request_rechecks_after_provider_start() {
+    let (a, agent, _, dir) = review_checkout();
+    let report = review_diff(&a, &agent);
+    let wrapper = a.env.dir.path().join("bin/claude");
+    let original = fs::read_to_string(&wrapper).unwrap();
+    write_script(
+        &wrapper,
+        &original.replace("#!/bin/sh", "#!/bin/sh\nprintf race > new"),
+        0o700,
+    );
+    let output = a.run(&[
+        "review",
+        "request",
+        &agent,
+        "--provider",
+        "claude",
+        "--snapshot",
+        report["diff"]["snapshot"].as_str().unwrap(),
+    ]);
+    assert!(dir.join("new").exists());
+    assert!(
+        !output.status.success() && stderr(&output).contains("diff changed"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn run_review_request_cross_provider_uses_fresh_read_only_codex() {
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
+    codex_turn_fixture(
+        &a,
+        false,
+        r#"{"send":{"id":"${turn}","result":{"turn":{"id":"first"}}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"first","status":"completed"}}}}"#,
+    );
+    let project = parallel_project(&a);
+    let receipt = parallel_start(&a, &project, "cross-provider");
+    let run = parallel_wait(
+        &a,
+        receipt["id"].as_str().unwrap(),
+        &["succeeded", "succeeded"],
+    );
+    let agent = run["tasks"][0]["attempts"][0]["agent_id"].as_str().unwrap();
+    let report = review_diff(&a, agent);
+    let req = json(&a.run(&[
+        "--json",
+        "review",
+        "request",
+        agent,
+        "--provider",
+        "codex",
+        "--snapshot",
+        report["diff"]["snapshot"].as_str().unwrap(),
+    ]));
+    assert_eq!(req["mode"], "read-only");
+    let reviewer = req["agent_id"].as_str().unwrap();
+    a.wait_state(reviewer, "stopped");
+    let record = json(&a.run(&["--json", "review", "show", reviewer]));
+    assert_eq!(record["outcome"], "succeeded");
+    assert_eq!(record["provider"], "codex");
+    assert_eq!(record["matches_snapshot"], true);
+}
+
+#[test]
+fn run_review_request_refuses_followup_input_while_permission_is_pending() {
+    let (a, agent, _, _) = review_checkout();
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &scenario("claude_permission"),
+    );
+    let report = review_diff(&a, &agent);
+    let request = json(&a.run(&[
+        "--json",
+        "review",
+        "request",
+        &agent,
+        "--provider",
+        "claude",
+        "--snapshot",
+        report["diff"]["snapshot"].as_str().unwrap(),
+    ]));
+    let id = request["agent_id"].as_str().unwrap();
+    let p = a.wait_permission(id);
+    for behavior in ["queue", "steer", "interrupt"] {
+        let sent = a.run(&["send", id, "--behavior", behavior, "unrelated task"]);
+        assert!(
+            !sent.status.success() && stderr(&sent).contains("single_turn_attempt"),
+            "{behavior} {} {}",
+            stdout(&sent),
+            stderr(&sent)
+        );
+        assert_eq!(a.wait_permission(id)["id"], p["id"]);
+    }
+    assert_success(&a.run(&["permit", "allow", p["id"].as_str().unwrap()]));
+    a.wait_state(id, "stopped");
+    assert!(!stdout(&a.run(&["logs", id])).contains("unrelated task"));
 }

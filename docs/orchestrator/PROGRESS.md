@@ -23,6 +23,26 @@
 
 ## 現在の作業
 
+- 2026-12-29 監督改善の最終レビュー対応。単一ファイル表示で開始行が省略されるケース、レビュー中の別指示混入、完了後の自動停止による通知重複を再現し、修正。保留キューは旧版での自動送信も防止。偽プロバイダーの [端末記録](supervision-screen.txt) に失敗・成功の併記を追加。
+  - Linux、Rust 1.99.0、実 CLI を PATH から外し、bash scripts/verify.sh test の run_review（12件）、monitor_changes（2件）、queue（35件）成功。途中で再ビルドと重なった全体実行で夏時間テストの自己起動が ENOENT。単独再実行と最終版の cargo fmt --all、bash scripts/verify.sh rust（fmt、Clippy、1,231件成功、補助3件は通常対象外）、guidance（40件）、tui-deps を確認。実サービスと macOS は未検証。
+
+- 2026-12-29 監督改善5件の統合検証。Linux で Rust 1.99.0、実 CLI なしの PATH、RUST_TEST_THREADS=2。cargo fmt --all、bash scripts/verify.sh rust（fmt、Clippy、1,229件）、guidance（40件）、tui-deps が成功。マージ #203〜222 を一時複製で再生し、全ページの連結、ファイル一覧、各変更の先頭・末尾ファイルの内容と先頭行番号が Git と一致。実サービスと macOS は未検証。導入時は protocol 11 にそろえて daemon を再起動。
+
+- 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 5/5 独立したレビューと検証結果の一覧。
+  - review request / show は元と同じ作業場所で1ターンの別会話を起動し、送信直前と表示時に照合する。review checks は最大32種類。旧1件形式との互換性、偽 Claude → Codex、起動中の変更、再起動と再実行を含め run_review 11件、socket_auth 21件、Clippy 成功。
+
+- 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 4/5 MCP のターン識別と複数待機。
+  - 履歴の連続性から最新の結果と成功回答に別々の ID を返す。wait_agents は最大8子孫を250ms間隔で確認し、any/all とも承認待ちを優先。bash scripts/verify.sh test answer_outcome 7件、cargo test --locked -p dgc-cli --test mcp 33件成功（補助プロセス用3件除外）、Clippy 成功。
+
+- 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 3/5 要対応一覧と監視。
+  - CLI と TUI が同じ集計処理を使用。通知は明示起動の5秒ごとの監視で、既存の権限ベルは維持。monitor_ 9件、permission_bell 2件、Clippy、tui-deps 通過。Linux で偽 Claude の失敗と差分2ページ目を [端末記録](supervision-screen.txt) で確認。
+
+- 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 2/5 送信キューの管理。
+  - 利用者限定の agent.queue、個別ID、再開プレビューと保留を実装。旧キューは初回管理時にIDを保存し、プレビューでは変更しない。停止中は live の排他、稼働中は actor が直列化。保存失敗、同文2件、旧形式、再起動と明示解放を確認。queue 35件、socket_auth 21件、Clippy 通過。
+
+- 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 1/5 差分の照合とページ表示。
+  - Linux、Rust 1.99.0。run_review 8件成功。隔離した複製で #203〜222 の20件すべてに snapshot が付き、各ページをつないだバイト列が Git と一致。手動端末記録は第3段階と合わせる。
+
 - 2026-12-28 `codex/answer-turn-outcomes` → `develop`（起点 `5590b15`）。受け入れ条件は、MCP の `get_agent`・`wait_agent` と引き継ぎで、失敗・中断・結果不明の出力を直近の正常な回答に採用しないこと。候補がなければ空欄とする。
   - 偽プロバイダーと合成履歴で、中断・結果不明の下書きが MCP に返る、失敗・実行中の出力が引き継ぎに入る、同じページ内の欠番を見落とす問題を再現。daemon の `answer.rs` に選択と文字列の組み立てを集約。ターンの開始から最初の完了まで連番と所属を照合し、成功・エラーなし・レート制限なしを確認する。
   - ID がない旧履歴は、引き継ぎに限り完了記録がない断片も従来どおり扱う。完了記録があれば成功を要求する。MCP の4ページ・先頭16 KiB、引き継ぎの制御文字除去・末尾4 KiB、保存形式と RPC は維持する。
@@ -278,6 +298,10 @@
 | 最終修正 | 子の既定モード、モデル検証、Codex elicitation と MCP 内部エラーの応答 | 完了 | `fix: pin sub-agent modes and tighten MCP edges` |
 
 ## 決定事項
+
+- 2026-12-29 保留を含むキューは v2。v1 の読み手が追加フィールドを無視して未確認の指示を送信することを防ぐ。通常キューと解放後は v1 を維持。単一ターンの独立レビューは Run の枠を使用しない別会話とし、元の未コミット変更も読める同じ worktree で起動する。Codex は read-only、Claude は plan。作業ツリーの隔離はなく、利用者が許可を判断する。検証の一覧は同じターンで最大32スクリプトの直近実行で、最新1件の判定を従来のフィールドに残す。
+
+- 2026-12-29 監督改善の通信変更にプロトコル11を使用。差分は各区分8 MiBまで全体を取得して照合し、24 KiBずつ返す。省略時に操作不可とする条件、未追跡の内容上限、既存の完全なハッシュ計算を維持。ページ間の履歴は保存せず再取得する。
 
 - 2026-12-28 定時実行の重複防止。履歴は直近20件に限られ、手動実行も含み、強制終了時には結果が残らない。スケジュール記録に `timing.consumed_through` を追加し、時計の後退時もこの時刻以前の予定を選ばない。旧形式は保存された次回時刻を最も早い候補とし、履歴で定時実行と判別できる時刻以前も除く。旧形式で予定時刻と実行時刻が秒まで一致する履歴は手動と区別できない。
 

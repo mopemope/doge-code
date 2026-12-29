@@ -163,6 +163,7 @@ enum SubscriptionEnd {
 
 /// Both connections to one daemon.
 struct Connection {
+    attention: Option<JoinHandle<()>>,
     rpc: Client,
     /// `None` after a lag, until `Resubscribe`.
     subscription: Option<JoinHandle<SubscriptionEnd>>,
@@ -171,6 +172,9 @@ struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         // Dropping the task's receiver also closes its connection.
+        if let Some(task) = self.attention.take() {
+            task.abort();
+        }
         if let Some(task) = self.subscription.take() {
             task.abort();
         }
@@ -272,7 +276,11 @@ impl Backend {
         // Subscribed before `Connected`, so the snapshot `update` asks for
         // then misses nothing.
         let subscription = Some(self.subscribe().await?);
-        Ok(Connection { rpc, subscription })
+        Ok(Connection {
+            rpc,
+            subscription,
+            attention: None,
+        })
     }
 
     /// A new connection subscribed to every agent, forwarded by a task.
@@ -317,6 +325,10 @@ impl Backend {
 
     async fn reject(&self, effect: Effect) -> Result<(), Stop> {
         match effect {
+            Effect::LoadAttention(token) => {
+                self.emit(AppEvent::Attention(token, Err(NOT_CONNECTED.into())))
+                    .await
+            }
             Effect::Call { request, .. } => {
                 self.emit(AppEvent::RpcDone {
                     request,
@@ -361,6 +373,31 @@ impl Backend {
 
     async fn execute(&self, connection: &mut Connection, effect: Effect) -> Result<(), Stop> {
         match effect {
+            Effect::LoadAttention(token) => {
+                // A history scan must never delay a permission reply.
+                if let Some(task) = connection.attention.take() {
+                    task.abort();
+                }
+                let paths = self.paths.clone();
+                let events = self.events.clone();
+                let limit = self.timeouts.read;
+                connection.attention = Some(tokio::spawn(async move {
+                    let result = timeout(limit, async {
+                        let mut client = Client::connect(&paths)
+                            .await
+                            .map_err(|_| "Cannot connect")?;
+                        crate::attention::collect(&mut client, true, false)
+                            .await
+                            .map(|report| report.items)
+                            .map_err(|_| "Cannot read attention")
+                    })
+                    .await
+                    .unwrap_or(Err("Attention timed out"))
+                    .map_err(str::to_owned);
+                    let _ = events.send(AppEvent::Attention(token, result)).await;
+                }));
+                Ok(())
+            }
             // Without a snapshot the tree would be empty without a word.
             Effect::LoadSnapshot => match self.snapshot(&mut connection.rpc).await {
                 Ok(snapshot) => self.emit(snapshot).await,

@@ -1,5 +1,6 @@
 //! `dgc`: command-line client for the dgc orchestrator daemon.
 
+mod attention;
 mod commands;
 mod mcp;
 mod output;
@@ -25,7 +26,7 @@ enum Command {
     /// Open the terminal UI (the default without a subcommand).
     Tui,
     /// List requests, failed work and blocked run slots.
-    Attention,
+    Attention(commands::monitor::Attention),
     /// Summarize agents, pending permissions and run capacity.
     Status {
         /// Include sizes of retained local records and logs.
@@ -106,7 +107,7 @@ async fn main() -> ExitCode {
         Some(Command::Status { storage }) => {
             commands::monitor::overview(false, storage, cli.json).await
         }
-        Some(Command::Attention) => commands::monitor::overview(true, false, cli.json).await,
+        Some(Command::Attention(args)) => commands::monitor::attention(args, cli.json).await,
         Some(Command::Wait(args)) => commands::monitor::wait(args, cli.json).await,
         Some(Command::Daemon { command }) => commands::daemon::run(command, cli.json).await,
         Some(Command::Project { command }) => commands::project::run(command, cli.json).await,

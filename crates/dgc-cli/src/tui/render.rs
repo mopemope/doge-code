@@ -127,6 +127,7 @@ fn tree_line(
     narrow: bool,
     selected: bool,
     rate_limited: bool,
+    unread: bool,
 ) -> Line<'static> {
     let indent = row.depth * if narrow { 1 } else { 2 };
     let mut spans = Vec::new();
@@ -136,7 +137,12 @@ fn tree_line(
             let symbol = symbol.to_string();
             let auto = if row.auto_approve { " [auto]" } else { "" };
             let mcp = if row.mcp { " [mcp]" } else { "" };
-            let limit_marker = if rate_limited { "⇄ " } else { "" };
+            let limit_marker = match (rate_limited, unread) {
+                (true, true) => "⇄ • ",
+                (true, false) => "⇄ ",
+                (false, true) => "• ",
+                _ => "",
+            };
             let markers = text_width(&symbol)
                 + 1
                 + text_width(auto)
@@ -237,6 +243,7 @@ fn render_tree(state: &AppState, frame: &mut Frame, area: Rect) {
                 narrow,
                 Some(i) == cursor,
                 limited,
+                matches!(&row.node,NodeId::Agent(id) if state.unread.contains(id)),
             )
         })
         .collect();
@@ -558,15 +565,22 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
             ),
             cursor: None,
         },
-        Dialog::Attention { rows, selected } => {
+        Dialog::Attention {
+            rows,
+            selected,
+            loading,
+            error,
+        } => {
             let mut lines = vec![Line::from("↑↓ select   Enter go to agent   Esc close")];
             if !state.permissions_ready {
                 lines.push(Line::from("Pending requests unknown"));
             }
-            if rows.is_empty() {
-                lines.push(Line::from(
-                    "No pending requests or failed agents in this view",
-                ));
+            if let Some(message) = error {
+                lines.push(Line::from(message.clone()));
+            } else if loading.is_some() {
+                lines.push(Line::from("Loading attention…"));
+            } else if rows.is_empty() {
+                lines.push(Line::from("No items need attention"));
             }
             let visible = max_inner_height.saturating_sub(lines.len());
             let start = (*selected + 1).saturating_sub(visible);
@@ -946,7 +960,7 @@ fn review_body(pane: &super::review::Pane, width: usize, height: usize) -> Dialo
     }
     match &pane.mode {
         Mode::Browse => lines.push(Line::styled(
-            "↑↓ row  ←→ pan  c comment  u undo  v verify  s send  R reload  Esc",
+            "↑↓ row ←→ pan [ ] pages  c comment  u undo  v verify  s send  R reload  Esc",
             dim(),
         )),
         Mode::Discard => lines.push(Line::styled(

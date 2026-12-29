@@ -58,6 +58,7 @@ use tracing::{info, warn};
 
 mod actor;
 mod ledger;
+mod queue;
 pub(crate) mod review;
 pub(crate) mod runs;
 
@@ -77,6 +78,8 @@ use crate::time::{now_rfc3339, parse_rfc3339, rfc3339_before_at};
 pub const EVENTS_CHANNEL_CAPACITY: usize = 1024;
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const QUEUE_VERSION: u32 = 1;
+// A v1-only reader ignores new item fields and would silently send held input.
+const HELD_QUEUE_VERSION: u32 = 2;
 const QUEUE_FILE: &str = "queue.json";
 /// Most event log handles kept open for agents that are not live (read
 /// through `events_page`), beyond the handles of live agents.
@@ -219,6 +222,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueueItem {
+    #[serde(default)]
+    id: Option<dgc_protocol::ids::MessageId>,
+    #[serde(default)]
+    held: bool,
     text: String,
     behavior: SendBehavior,
 }
@@ -236,7 +243,7 @@ struct QueueFile {
 }
 
 /// Read a persisted queue; a missing file is an empty queue.
-fn load_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
+fn read_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
     let read_error = |e: io::Error| storage(format_args!("cannot read {}: {e}", path.display()));
     let mut file = match OpenOptions::new()
         .read(true)
@@ -251,14 +258,40 @@ fn load_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
     file.read_to_end(&mut bytes).map_err(read_error)?;
     let parsed: QueueFile = serde_json::from_slice(&bytes)
         .map_err(|e| storage(format_args!("invalid {}: {e}", path.display())))?;
-    if parsed.version != QUEUE_VERSION {
+    if !matches!(parsed.version, QUEUE_VERSION | HELD_QUEUE_VERSION) {
         return Err(storage(format_args!(
             "{} has unsupported version {}",
             path.display(),
             parsed.version
         )));
     }
+    if parsed
+        .items
+        .iter()
+        .any(|item| item.held != (parsed.version == HELD_QUEUE_VERSION))
+    {
+        return Err(storage("inconsistent queue hold state"));
+    }
     Ok(parsed.items)
+}
+
+fn load_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
+    let mut items = read_queue(path)?;
+    let mut ids = std::collections::HashSet::new();
+    let mut migrated = false;
+    for item in &mut items {
+        if item.id.is_none() {
+            item.id = Some(dgc_protocol::ids::MessageId::generate());
+            migrated = true;
+        }
+        if !ids.insert(item.id.clone()) {
+            return Err(storage("duplicate message ID"));
+        }
+    }
+    if migrated {
+        save_queue(path, &items)?;
+    }
+    Ok(items)
 }
 
 fn save_queue(path: &Path, items: &VecDeque<QueueItem>) -> Result<(), AgentError> {
@@ -266,7 +299,11 @@ fn save_queue(path: &Path, items: &VecDeque<QueueItem>) -> Result<(), AgentError
         ensure_private_dir(dir).map_err(storage)?;
     }
     let bytes = serde_json::to_vec(&QueueFileRef {
-        version: QUEUE_VERSION,
+        version: if items.front().is_some_and(|i| i.held) {
+            HELD_QUEUE_VERSION
+        } else {
+            QUEUE_VERSION
+        },
         items,
     })
     .map_err(storage)?;
@@ -1195,7 +1232,7 @@ impl AgentManager {
         let gate = self.workspace_start_gate(&params.workspace_id);
         let _starts = gate.lock.read().await;
         let workspace = self.active_workspace(&params.workspace_id)?;
-        self.create_in_workspace(params, options, workspace, None, None)
+        self.create_in_workspace(params, options, workspace, None, None, None)
             .await
     }
 
@@ -1207,6 +1244,7 @@ impl AgentManager {
         workspace: Workspace,
         handoff_source: Option<&AgentId>,
         binding: Option<ledger::Binding>,
+        reviewer: Option<review::ReviewerStart>,
     ) -> Result<Agent, AgentError> {
         if workspace.id != params.workspace_id {
             return Err(storage("workspace changed before agent launch"));
@@ -1231,7 +1269,12 @@ impl AgentManager {
             .map_err(AgentError::InvalidParams)?;
         let (id, turn_id) = match &binding {
             Some(b) => (b.attempt.agent_id.clone(), b.attempt.turn_id.clone()),
-            None => (AgentId::generate(), TurnId::generate()),
+            None => (
+                AgentId::generate(),
+                reviewer
+                    .as_ref()
+                    .map_or_else(TurnId::generate, |r| r.link.reviewer_turn_id.clone()),
+            ),
         };
         let (agent, answer) = {
             // Keep the source/parent check, initial writes and actor registration
@@ -1301,6 +1344,15 @@ impl AgentManager {
                         &params.initial_prompt,
                         SendBehavior::Queue,
                     )
+                })
+                .and_then(|()| {
+                    if let Some(r) = &reviewer {
+                        self.shared
+                            .store
+                            .put_review_link(&agent.id, &r.link)
+                            .map_err(storage)?;
+                    }
+                    Ok(())
                 });
             if let Err(err) = recorded {
                 // Do not leave a record that claims to be starting.
@@ -1310,7 +1362,13 @@ impl AgentManager {
                 return Err(err);
             }
             info!(agent_id = %agent.id, provider = ?agent.provider, auto_approve, "agent created");
-            let (started, answer) = if options.stop_when_idle && binding.is_none() {
+            let review_guard = reviewer
+                .as_ref()
+                .map(|r| (Box::new(workspace.clone()), r.link.snapshot.clone()));
+            let (started, answer) = if let Some(r) = reviewer {
+                // The caller drops admission and workspace gates before awaiting startup.
+                (Some(r.started), None)
+            } else if options.stop_when_idle && binding.is_none() {
                 let (started, answer) = oneshot::channel();
                 (Some(started), Some(answer))
             } else {
@@ -1326,6 +1384,7 @@ impl AgentManager {
                 binding,
                 resumed: None,
                 start: Start::Create {
+                    review_guard,
                     turn_id,
                     prompt: params.initial_prompt,
                 },
@@ -1422,6 +1481,7 @@ impl AgentManager {
                     workspace,
                     Some(&source.id),
                     None,
+                    None,
                 )
                 .await?,
             )
@@ -1450,14 +1510,20 @@ impl AgentManager {
                 state: "run agents require run admission".into(),
             });
         }
-        self.resume_standalone(id).await
+        self.resume_standalone(id, false).await
     }
 
-    async fn resume_standalone(&self, id: &AgentId) -> Result<Agent, AgentError> {
+    async fn resume_standalone(&self, id: &AgentId, hold: bool) -> Result<Agent, AgentError> {
         let workspace_id = self.load(id)?.workspace_id;
         let gate = self.workspace_start_gate(&workspace_id);
         let _starts = gate.lock.read().await;
-        self.resume_under_gate(&gate, id, Start::Resume, None, None)
+        self.resume_under_gate(
+            &gate,
+            id,
+            if hold { Start::Hold } else { Start::Resume },
+            None,
+            None,
+        )
     }
 
     fn resume_under_gate(
@@ -1486,7 +1552,13 @@ impl AgentManager {
         }
         let adapter = self.adapter(agent.provider)?;
         let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
-        let queue = load_queue(&self.shared.queue_path(id))?;
+        let mut queue = load_queue(&self.shared.queue_path(id))?;
+        if matches!(start, Start::Hold) && !queue.is_empty() {
+            for item in &mut queue {
+                item.held = true;
+            }
+            save_queue(&self.shared.queue_path(id), &queue)?;
+        }
         let review = matches!(start, Start::Review { .. });
         if target.is_some()
             && (agent

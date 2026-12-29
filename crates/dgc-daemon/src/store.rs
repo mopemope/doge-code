@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dgc_protocol::ids::{AgentId, ProjectId, ScheduleId, WorkspaceId};
 use dgc_protocol::model::{Agent, Project, Schedule, Workspace};
+use dgc_protocol::review::Evidence;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -28,6 +29,24 @@ const WORKSPACES_DIR: &str = "workspaces";
 const AGENTS_DIR: &str = "agents";
 const PURGE_TRASH_PREFIX: &str = ".purging-";
 const RUNS_DIR: &str = "runs";
+
+/// Keep the most recent entry at the original path in the JSON envelope.
+/// Existing one-check records read as an empty previous list.
+#[derive(serde::Deserialize, Serialize)]
+struct CheckHistory {
+    #[serde(flatten)]
+    latest: Evidence,
+    #[serde(default)]
+    previous: Vec<Evidence>,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+pub(crate) struct ReviewLink {
+    pub target_id: AgentId,
+    pub target_turn_id: dgc_protocol::ids::TurnId,
+    pub reviewer_turn_id: dgc_protocol::ids::TurnId,
+    pub snapshot: String,
+}
 
 /// Private evidence, never sent over the run RPC. Each attempt owns a fresh agent.
 #[derive(serde::Deserialize, Serialize)]
@@ -440,21 +459,44 @@ impl Store {
         }
     }
 
-    pub(crate) fn put_check(
-        &self,
-        id: &AgentId,
-        check: &dgc_protocol::review::Evidence,
-    ) -> Result<(), StoreError> {
-        self.put("checks", id.as_str(), check)
+    /// Verification is exclusive per workspace until the exit is recorded.
+    /// Both the initial invalidation and the final result replace one script.
+    pub(crate) fn put_check(&self, id: &AgentId, check: &Evidence) -> Result<(), StoreError> {
+        let mut previous = self.get_checks(id)?;
+        previous.retain(|old| old.turn_id == check.turn_id && old.script != check.script);
+        previous.truncate(31);
+        self.put(
+            "checks",
+            id.as_str(),
+            &CheckHistory {
+                latest: check.clone(),
+                previous,
+            },
+        )
     }
 
-    pub(crate) fn get_check(
-        &self,
-        id: &AgentId,
-    ) -> Result<Option<dgc_protocol::review::Evidence>, StoreError> {
+    pub(crate) fn get_checks(&self, id: &AgentId) -> Result<Vec<Evidence>, StoreError> {
         let dir = self.state_dir.join("checks");
         open_owned_dir(&dir).map_err(io_err(&dir))?;
-        self.get("checks", id.as_str())
+        let Some(history) = self.get::<CheckHistory>("checks", id.as_str())? else {
+            return Ok(Vec::new());
+        };
+        Ok(std::iter::once(history.latest)
+            .chain(history.previous)
+            .take(32)
+            .collect())
+    }
+
+    pub(crate) fn put_review_link(
+        &self,
+        id: &AgentId,
+        link: &ReviewLink,
+    ) -> Result<(), StoreError> {
+        self.put(&self.process_dir(id)?, "review", link)
+    }
+
+    pub(crate) fn review_link(&self, id: &AgentId) -> Result<Option<ReviewLink>, StoreError> {
+        self.get(&self.process_dir(id)?, "review")
     }
 
     fn process_dir(&self, id: &AgentId) -> Result<String, StoreError> {

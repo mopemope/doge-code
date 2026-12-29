@@ -113,6 +113,7 @@ define_id!(
     /// Identifies an agent.
     AgentId, "agt_"
 );
+define_id!(MessageId, "msg_");
 define_id!(TurnId, "turn_");
 define_id!(RunId, "run_");
 define_id!(TaskId, "task_");
