@@ -137,6 +137,11 @@ pub enum AgentCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Inspect and control pending messages.
+    Queue {
+        #[command(subcommand)]
+        command: QueueCommand,
+    },
     /// Restart a stopped or failed agent from its provider session.
     Resume {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
@@ -144,8 +149,11 @@ pub enum AgentCommand {
         /// Preview stopped and failed agents. Never resume them in bulk.
         #[arg(long, requires = "dry_run")]
         all: bool,
-        #[arg(long, requires = "all")]
+        #[arg(long)]
         dry_run: bool,
+        /// Keep queued messages on hold until explicit release.
+        #[arg(long,conflicts_with_all=["all","dry_run"])]
+        hold_queue: bool,
     },
     /// Print the agent's events (with --follow, keep streaming new ones).
     Logs {
@@ -183,6 +191,66 @@ fn read_input(text: Option<String>, file: Option<std::path::PathBuf>) -> CliResu
         return Err("empty input".into());
     }
     Ok(input)
+}
+
+#[derive(Subcommand)]
+pub enum QueueCommand {
+    Ls {
+        id: AgentId,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    Show {
+        id: AgentId,
+        message: dgc_protocol::ids::MessageId,
+    },
+    Cancel {
+        id: AgentId,
+        message: dgc_protocol::ids::MessageId,
+    },
+    Release {
+        id: AgentId,
+    },
+}
+
+async fn queue(client: &mut Client, command: QueueCommand, json: bool) -> CliResult<()> {
+    use serde_json::json;
+    let params = match command {
+        QueueCommand::Ls { id, offset } => json!({"action":"list","id":id,"offset":offset}),
+        QueueCommand::Show { id, message } => json!({"action":"show","id":id,"message":message}),
+        QueueCommand::Cancel { id, message } => {
+            json!({"action":"cancel","id":id,"message":message})
+        }
+        QueueCommand::Release { id } => json!({"action":"release","id":id}),
+    };
+    let result: Value = client
+        .call(dgc_protocol::methods::AGENT_QUEUE, &params)
+        .await?;
+    if json {
+        write_line!("{}", output::escape_json_line(&result.to_string()))?;
+    } else if let Some(items) = result["items"].as_array() {
+        write_line!("{} queued  held={}", result["count"], result["held"])?;
+        for item in items {
+            write_line!(
+                "{}  {} bytes",
+                item["id"].as_str().unwrap_or_default(),
+                item["bytes"]
+            )?;
+        }
+        if let Some(next) = result["next"].as_u64() {
+            write_line!("More: --offset {next}")?;
+        }
+    } else if let Some(text) = result["text"].as_str() {
+        write_line!("{}", output::escape_text(text))?;
+        if result["truncated"] == true {
+            write_line!("(truncated)")?;
+        }
+    } else if let Some(id) = result["cancelled"].as_str() {
+        write_line!("Cancelled {id}")?;
+    } else {
+        write_line!("Queue released")?;
+    }
+    Ok(())
 }
 
 pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
@@ -328,7 +396,37 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             let agent: Agent = client.call(AGENT_ARCHIVE, &AgentIdParams { id }).await?;
             print_agent(&agent, json)?;
         }
+        AgentCommand::Queue { command } => queue(&mut client, command, json).await?,
         AgentCommand::Resume {
+            id: Some(id),
+            dry_run: true,
+            ..
+        } => {
+            let result: Value = client
+                .call(
+                    dgc_protocol::methods::AGENT_QUEUE,
+                    &serde_json::json!({"id":id,"action":"preview"}),
+                )
+                .await?;
+            if json {
+                write_line!("{result}")?;
+            } else {
+                write_line!(
+                    "{}  {}  queued={} held={} session={} auto-approve={}",
+                    id,
+                    result["state"],
+                    result["queued"],
+                    result["held"],
+                    result["has_session"],
+                    result["auto_approve"]
+                )?;
+                write_line!(
+                    "Preview only. Resume may send pending input. Use --hold-queue to pause it."
+                )?;
+            }
+        }
+        AgentCommand::Resume {
+            hold_queue: false,
             id: None,
             all: true,
             dry_run: true,
@@ -371,8 +469,14 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             id: Some(id),
             all: false,
             dry_run: false,
+            hold_queue,
         } => {
-            let agent: Agent = client.call(AGENT_RESUME, &AgentIdParams { id }).await?;
+            let agent: Agent = client
+                .call(
+                    AGENT_RESUME,
+                    &serde_json::json!({"id":id,"hold_queue":hold_queue}),
+                )
+                .await?;
             print_agent(&agent, json)?;
         }
         AgentCommand::Resume { .. } => return Err("use resume ID or resume --all --dry-run".into()),

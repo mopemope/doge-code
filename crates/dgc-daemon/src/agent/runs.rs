@@ -10,7 +10,7 @@ use crate::{
 use dgc_protocol::{
     event::TurnOutcome,
     ids::{AgentId, AttemptId, RunId, WorkspaceId},
-    methods::{AgentCreateParams, AgentIdParams, RpcMethod, WorkspaceCreateParams},
+    methods::{AgentCreateParams, RpcMethod, WorkspaceCreateParams},
     model::{Agent, Isolation, Workspace},
     review::Feedback,
     rpc::{INVALID_PARAMS, INVALID_STATE, RpcError},
@@ -170,12 +170,20 @@ impl Runs {
 
     pub(crate) async fn call(&self, method: RpcMethod, params: Value) -> Result<Value, RpcError> {
         match method {
+            RpcMethod::AgentQueue => Ok(self.agents.queue_control(parse(params)?).await?),
             RpcMethod::AgentResume => {
-                let AgentIdParams { id } = parse(params)?;
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Resume {
+                    id: AgentId,
+                    #[serde(default)]
+                    hold_queue: bool,
+                }
+                let Resume { id, hold_queue } = parse(params)?;
                 let agent = if self.agents.is_run_agent(&id)? {
                     self.resume_run(&id, None).await?
                 } else {
-                    self.agents.resume_standalone(&id).await?
+                    self.agents.resume_standalone(&id, hold_queue).await?
                 };
                 encode(&crate::handlers::agent_for_response(agent))
             }

@@ -39,11 +39,11 @@
 ### Task 2: キューの確認と個別取り消し
 
 対象は dgc-daemon/src/agent{.rs,/actor.rs,/runs.rs}、server{.rs,/authorization.rs,/auth_tests.rs}、dgc-protocol/src/{methods,ids}.rs、dgc-cli/src/commands/agent.rs。
-- [ ] dgc-cli/tests/agent_cli.rs の queue_control で稼働中・停止後、重複本文、古い ID、再開プレビュー、保存失敗を再現。
-- [ ] 各 QueueItem に永続 ID を付け、旧データは ID を確定してから返す。queue ls / show / cancel を利用者専用にする。稼働中は actor 内で直列化し、停止時は再開・削除と排他。表示件数と本文を制限。
-- [ ] resume ID --dry-run でキュー数、セッション、元の状態を確認。保留して再開する選択肢を提供。通常の resume と Run の空キュー制約は維持。
-- [ ] bash scripts/verify.sh test queue と test socket_auth で確認。取り消した指示を再起動後も送らない。
-- [ ] feat(queue) でコミット。
+- [x] dgc-cli/tests/agent_cli.rs の queue_control で稼働中・停止後、重複本文、古い ID、再開プレビュー、保存失敗を再現。
+- [x] 各 QueueItem に永続 ID を付け、旧データは ID を確定してから返す。queue ls / show / cancel を利用者専用にする。稼働中は actor 内で直列化し、停止時は再開・削除と排他。表示件数と本文を制限。
+- [x] resume ID --dry-run でキュー数、セッション、元の状態を確認。保留して再開する選択肢を提供。通常の resume と Run の空キュー制約は維持。
+- [x] bash scripts/verify.sh test queue と test socket_auth で確認。取り消した指示を再起動後も送らない。
+- [x] feat(queue) でコミット。
 
 ### Task 3: 要対応一覧と通知
 

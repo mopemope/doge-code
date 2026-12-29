@@ -38,6 +38,10 @@ pub(super) enum Command {
         only_idle: bool,
         reply: oneshot::Sender<Result<SendOutcome, AgentError>>,
     },
+    Queue {
+        action: super::queue::Action,
+        reply: oneshot::Sender<Result<Value, AgentError>>,
+    },
     Interrupt {
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
@@ -61,6 +65,7 @@ pub(super) enum Start {
         turn_id: TurnId,
     },
     Resume,
+    Hold,
     Review {
         workspace: Box<dgc_protocol::model::Workspace>,
         snapshot: String,
@@ -134,7 +139,7 @@ pub(super) async fn run_actor(
         timeouts,
     } = launch;
     let resume_session_id = match start {
-        Start::Resume | Start::Review { .. } => agent.provider_session_id.clone(),
+        Start::Resume | Start::Hold | Start::Review { .. } => agent.provider_session_id.clone(),
         Start::Create { .. } => None,
     };
     let spec = AgentSpec {
@@ -148,7 +153,7 @@ pub(super) async fn run_actor(
     let queue_path = shared.queue_path(&agent.id);
     let mut active = match &start {
         Start::Create { turn_id, .. } => Some(turn_id.clone()),
-        Start::Resume | Start::Review { .. } => None,
+        Start::Resume | Start::Hold | Start::Review { .. } => None,
     };
     let startup = bounded(timeouts.start, "start", adapter.start(spec));
     // A follow-up shares only process accounting with its original attempt.
@@ -201,10 +206,7 @@ pub(super) async fn run_actor(
             if binding.is_none()
                 && let Start::Create { prompt, .. } = start
             {
-                queue.push_front(QueueItem {
-                    text: prompt,
-                    behavior: SendBehavior::Queue,
-                });
+                queue.push_front(QueueItem::new(prompt, SendBehavior::Queue));
                 if save_queue(&queue_path, &queue).is_err() {
                     warn!(agent_id = %agent.id, "could not persist initial prompt in agent queue");
                 }
@@ -257,7 +259,7 @@ pub(super) async fn run_actor(
     }
     let begun = match start {
         Start::Create { prompt, .. } => actor.send_recorded(&prompt).await.map(|()| true),
-        Start::Resume => actor.send_next_queued().await,
+        Start::Resume | Start::Hold => actor.send_next_queued().await,
         Start::Review {
             workspace,
             snapshot,
@@ -592,6 +594,9 @@ impl Actor {
     /// crash after dequeue leaves an identifiable turn for startup recovery,
     /// never an accepted prompt that resume would dispatch a second time.
     async fn send_next_queued(&mut self) -> Result<bool, AgentError> {
+        if self.queue.front().is_some_and(|i| i.held) {
+            return Ok(false);
+        }
         let Some(item) = self.queue.pop_front() else {
             return Ok(false);
         };
@@ -663,6 +668,43 @@ impl Actor {
                 let _ = reply.send(result);
                 Flow::Continue
             }
+            Command::Queue { action, reply } => {
+                if matches!(action, super::queue::Action::Release) {
+                    if self.agent.state != AgentState::Idle
+                        || !self.queue.front().is_some_and(|i| i.held)
+                    {
+                        let _ = reply.send(Err(AgentError::InvalidState {
+                            state: "release needs an idle agent with held input".into(),
+                        }));
+                        return Flow::Continue;
+                    }
+                    for item in &mut self.queue {
+                        item.held = false;
+                    }
+                    match self.send_next_queued().await {
+                        Ok(true) => {
+                            self.set_state(AgentState::Running);
+                            let _ = reply.send(Ok(serde_json::json!({"released":true})));
+                        }
+                        Ok(false) => {
+                            let _ = reply.send(Err(AgentError::NotFound("message")));
+                        }
+                        Err(err) => {
+                            let reason = err.to_string();
+                            let _ = reply.send(Err(err));
+                            return self.fail(reason).await;
+                        }
+                    }
+                } else {
+                    let _ = reply.send(super::queue::apply(
+                        &self.shared,
+                        &self.agent,
+                        &mut self.queue,
+                        action,
+                    ));
+                }
+                Flow::Continue
+            }
             Command::Interrupt { reply } => {
                 let _ = reply.send(self.interrupt().await);
                 Flow::Continue
@@ -704,6 +746,11 @@ impl Actor {
                 state: "single_turn_attempt".into(),
             });
         }
+        if self.queue.front().is_some_and(|i| i.held) {
+            return Err(AgentError::InvalidState {
+                state: "queue held; release or cancel pending messages".into(),
+            });
+        }
         match self.agent.state {
             AgentState::Idle => {
                 self.send_new_turn(&text, behavior).await?;
@@ -711,7 +758,7 @@ impl Actor {
             }
             AgentState::Running | AgentState::WaitingPermission => match behavior {
                 SendBehavior::Queue => {
-                    self.queue.push_back(QueueItem { text, behavior });
+                    self.queue.push_back(QueueItem::new(text, behavior));
                     if let Err(err) = save_queue(&self.queue_path, &self.queue) {
                         self.queue.pop_back();
                         return Err(err);

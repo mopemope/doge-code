@@ -58,6 +58,7 @@ use tracing::{info, warn};
 
 mod actor;
 mod ledger;
+mod queue;
 pub(crate) mod review;
 pub(crate) mod runs;
 
@@ -219,6 +220,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueueItem {
+    #[serde(default)]
+    id: Option<dgc_protocol::ids::MessageId>,
+    #[serde(default)]
+    held: bool,
     text: String,
     behavior: SendBehavior,
 }
@@ -236,7 +241,7 @@ struct QueueFile {
 }
 
 /// Read a persisted queue; a missing file is an empty queue.
-fn load_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
+fn read_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
     let read_error = |e: io::Error| storage(format_args!("cannot read {}: {e}", path.display()));
     let mut file = match OpenOptions::new()
         .read(true)
@@ -259,6 +264,25 @@ fn load_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
         )));
     }
     Ok(parsed.items)
+}
+
+fn load_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
+    let mut items = read_queue(path)?;
+    let mut ids = std::collections::HashSet::new();
+    let mut migrated = false;
+    for item in &mut items {
+        if item.id.is_none() {
+            item.id = Some(dgc_protocol::ids::MessageId::generate());
+            migrated = true;
+        }
+        if !ids.insert(item.id.clone()) {
+            return Err(storage("duplicate message ID"));
+        }
+    }
+    if migrated {
+        save_queue(path, &items)?;
+    }
+    Ok(items)
 }
 
 fn save_queue(path: &Path, items: &VecDeque<QueueItem>) -> Result<(), AgentError> {
@@ -1450,14 +1474,20 @@ impl AgentManager {
                 state: "run agents require run admission".into(),
             });
         }
-        self.resume_standalone(id).await
+        self.resume_standalone(id, false).await
     }
 
-    async fn resume_standalone(&self, id: &AgentId) -> Result<Agent, AgentError> {
+    async fn resume_standalone(&self, id: &AgentId, hold: bool) -> Result<Agent, AgentError> {
         let workspace_id = self.load(id)?.workspace_id;
         let gate = self.workspace_start_gate(&workspace_id);
         let _starts = gate.lock.read().await;
-        self.resume_under_gate(&gate, id, Start::Resume, None, None)
+        self.resume_under_gate(
+            &gate,
+            id,
+            if hold { Start::Hold } else { Start::Resume },
+            None,
+            None,
+        )
     }
 
     fn resume_under_gate(
@@ -1486,7 +1516,13 @@ impl AgentManager {
         }
         let adapter = self.adapter(agent.provider)?;
         let mcp = self.mcp_launch(&agent.id, agent.mcp)?;
-        let queue = load_queue(&self.shared.queue_path(id))?;
+        let mut queue = load_queue(&self.shared.queue_path(id))?;
+        if matches!(start, Start::Hold) && !queue.is_empty() {
+            for item in &mut queue {
+                item.held = true;
+            }
+            save_queue(&self.shared.queue_path(id), &queue)?;
+        }
         let review = matches!(start, Start::Review { .. });
         if target.is_some()
             && (agent

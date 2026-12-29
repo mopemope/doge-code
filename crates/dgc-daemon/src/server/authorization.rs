@@ -39,6 +39,7 @@ impl From<RpcMethod> for Access {
             | WorkspaceArchive
             | AgentHandoff
             | AgentPurge
+            | AgentQueue
             | AgentResume
             | ScheduleCreate
             | SchedulePause

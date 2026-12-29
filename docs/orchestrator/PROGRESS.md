@@ -23,6 +23,9 @@
 
 ## 現在の作業
 
+- 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 2/5 送信キューの管理。
+  - 利用者限定の agent.queue、個別ID、再開プレビューと保留を実装。旧キューは初回管理時にIDを保存し、プレビューでは変更しない。停止中は live の排他、稼働中は actor が直列化。保存失敗、同文2件、旧形式、再起動と明示解放を確認。queue 35件、socket_auth 21件、Clippy 通過。
+
 - 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 1/5 差分の照合とページ表示。
   - Linux、Rust 1.99.0。run_review 8件成功。隔離した複製で #203〜222 の20件すべてに snapshot が付き、各ページをつないだバイト列が Git と一致。手動端末記録は第3段階と合わせる。
 

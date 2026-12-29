@@ -60,6 +60,7 @@ rpc_methods! {
     AgentInterrupt => AGENT_INTERRUPT = "agent.interrupt",
     AgentArchive => AGENT_ARCHIVE = "agent.archive",
     AgentPurge => AGENT_PURGE = "agent.purge",
+    AgentQueue => AGENT_QUEUE = "agent.queue",
     AgentResume => AGENT_RESUME = "agent.resume",
     AgentEvents => AGENT_EVENTS = "agent.events",
     ReviewDiff => REVIEW_DIFF = "review.diff",

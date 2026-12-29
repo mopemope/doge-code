@@ -514,6 +514,21 @@ dgc runs wait "$RUN" --timeout 30m --json
   dgc stops the session for review. It does not send the replacement. Inspect
   `dgc logs AGENT` before resuming. A manual resume can send queued input.
 
+**Pending input.** Use `dgc queue ls AGENT [--offset N]` for stable
+message IDs and byte counts (256 at a time). Older queues receive IDs on
+first management or resume. `dgc queue show AGENT MESSAGE` shows up to
+64 KiB of that pending message. `dgc queue cancel AGENT MESSAGE` removes
+only that ID and records a discard. An ID already sent or cancelled fails.
+These commands require a user connection and support `--json`.
+
+`dgc resume AGENT --dry-run` reports the current state, session, auto-approval
+and queue count without starting the agent. This does not guarantee admission.
+Use `dgc resume AGENT --hold-queue` to keep pending messages paused, even
+across another daemon restart. With a held queue the agent refuses new
+messages. Inspect and cancel individual entries or use `dgc queue release AGENT`
+while idle to send the first message and drain the rest on subsequent turns.
+An empty queue needs no release. Run admission still requires an empty queue.
+
 Before sending a new turn, dgc records the input and turn ID. This includes
 an immediate send, an interrupt replacement and review feedback. An idle
 agent shows as running while it waits for the provider to acknowledge the

@@ -91,6 +91,7 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         WORKSPACE_ARCHIVE,
         AGENT_HANDOFF,
         AGENT_PURGE,
+        AGENT_QUEUE,
         AGENT_RESUME,
         REVIEW_DIFF,
         REVIEW_VERIFY,

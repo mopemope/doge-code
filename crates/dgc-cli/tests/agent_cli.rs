@@ -3430,3 +3430,81 @@ fn run_review_file_filter_keeps_global_rows_and_snapshot() {
             .success()
     );
 }
+
+#[test]
+fn queue_control_cancel_and_hold_across_restart() {
+    let a = AgentEnv::new("claude_queue", None).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_permission(&id);
+    for _ in 0..2 {
+        assert_success(&a.run(&["send", &id, "same"]));
+    }
+    let list = || json(&a.run(&["queue", "ls", &id, "--json"]));
+    let pending = list();
+    assert_eq!(pending["count"], 2);
+    let key = pending["items"][0]["id"].as_str().unwrap();
+    let second = pending["items"][1]["id"].as_str().unwrap();
+    assert_ne!(key, second);
+    assert_eq!(
+        json(&a.run(&["queue", "show", &id, key, "--json"]))["text"],
+        "same"
+    );
+    let cancel = || a.run(&["queue", "cancel", &id, key]);
+    let path = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(&id)
+        .join("queue.json");
+    fs::rename(&path, path.with_extension("saved")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(!cancel().status.success());
+    assert_eq!(list()["count"], 2);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(path.with_extension("saved"), &path).unwrap();
+    assert_success(&cancel());
+    assert!(!cancel().status.success());
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_eq!(list()["items"][0]["id"], second);
+    let preview = json(&a.run(&["resume", &id, "--dry-run", "--json"]));
+    assert_eq!(preview["queued"], 1);
+    assert_eq!(a.agent(&id)["state"], "stopped");
+    assert_success(&a.run(&["resume", &id, "--hold-queue"]));
+    a.wait_state(&id, "idle");
+    assert_eq!(list()["held"], true);
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_eq!(list()["held"], true);
+    assert_success(&a.run(&["queue", "cancel", &id, second]));
+    assert_eq!(list()["count"], 0);
+}
+
+#[test]
+fn queue_control_legacy_ids_survive_and_release_once() {
+    let a = AgentEnv::new("claude_turn", None).with_workspace(None);
+    let id = created_id(&a.run_agent("claude", &["first"]));
+    a.wait_state(&id, "idle");
+    assert_success(&a.run(&["daemon", "stop"]));
+    let path = a
+        .env
+        .paths
+        .state_dir
+        .join("agents")
+        .join(&id)
+        .join("queue.json");
+    fs::write(
+        path,
+        r#"{"version":1,"items":[{"behavior":"queue","text":"later"}]}"#,
+    )
+    .unwrap();
+    let list = || json(&a.run(&["queue", "ls", &id, "--json"]));
+    let old = list();
+    assert_eq!(old, list());
+    assert_success(&a.run(&["resume", &id, "--hold-queue"]));
+    a.wait_state(&id, "idle");
+    assert_eq!(list()["items"], old["items"]);
+    assert_success(&a.run(&["queue", "release", &id]));
+    a.wait_state(&id, "idle");
+    assert_eq!(list()["count"], 0);
+    assert!(!a.run(&["queue", "release", &id]).status.success());
+}
