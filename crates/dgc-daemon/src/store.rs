@@ -181,6 +181,7 @@ impl Store {
             WORKSPACES_DIR,
             AGENTS_DIR,
             RUNS_DIR,
+            "deliveries",
             "workflows",
             "integrations",
             "receipts",
@@ -555,6 +556,21 @@ impl Store {
         self.get(&self.process_dir(id)?, "run-process")
     }
 
+    pub(crate) fn delivery(
+        &self,
+        id: &dgc_protocol::ids::RunId,
+    ) -> Result<Option<crate::agent::delivery::Link>, StoreError> {
+        let dir = self.state_dir.join("deliveries");
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        self.get("deliveries", id.as_str())
+    }
+    pub(crate) fn link(
+        &self,
+        id: &dgc_protocol::ids::RunId,
+        link: &crate::agent::delivery::Link,
+    ) -> Result<(), StoreError> {
+        self.put("deliveries", id.as_str(), link)
+    }
     pub(crate) fn workflow(
         &self,
         id: &str,

@@ -76,6 +76,7 @@ rpc_methods! {
     Integrations => INTEGRATIONS = "run.integrations",
     IntegrationCheck => INTEGRATION_CHECK = "run.integrationCheck",
     Workflow => WORKFLOW = "workflow.control",
+    Delivery => DELIVERY = "delivery.track",
     RunIntegrate => RUN_INTEGRATE = "run.integrate",
     ReviewDiff => REVIEW_DIFF = "review.diff",
     ReviewRequest => REVIEW_REQUEST = "review.request",

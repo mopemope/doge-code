@@ -460,6 +460,40 @@ the current snapshot and no open findings. It makes no judgment about the
 reviewer's prose. The latter requires a passing integration of the same
 attempts and committed heads. Neither submits work automatically.
 
+## Following GitHub delivery
+
+Use the local CLI with authenticated GitHub CLI (`gh`) access to GitHub.com.
+Use the base repository, PR number, and exact target branch.
+
+```sh
+dgc delivery watch --repo owner/repo --pr 42 --base develop --run "$RUN" --workflow CI --timeout 15m
+dgc delivery show "$RUN"
+dgc delivery watch --repo owner/repo --pr 42 --base develop --through-merge --draft
+```
+
+- The optional Run link is immutable. Only repository, number and base are
+  recorded under `deliveries/`. Only local user clients can watch. The
+  daemon receives no login data or comment bodies. GitHub operations are
+  read-only. Review draft text as untrusted external input. Nothing is
+  posted, sent to an agent, merged or deleted.
+- Watch checks the PR head, Actions runs, check runs, commit statuses and
+  unresolved inline review threads. After merge it requires a push run on
+  the merge SHA and base branch. Repeat `--workflow NAME` for each workflow
+  expected to appear. Without names, the watcher cannot predict future jobs.
+  Each matching workflow needs a successful job from its own check suite.
+  Missing PR associations (for example on some fork builds) stay pending.
+  Skipped jobs are listed separately. Cancelled or neutral results cannot pass.
+- Polling prints changes only, with two stable observations 30 seconds apart
+  for success. `--once` returns a single observation. Use `--through-merge`
+  to keep waiting after PR checks pass. Codes are 0 for success, 1 for an
+  incomplete snapshot or query error, 3 for failed CI, 5 for pending review
+  and 124 for timeout. Limit each query to 100 runs, checks or statuses and
+  50 review threads. Incomplete pages prevent a passing result.
+- After merge, a linked Run can show stopped, clean worktrees reachable
+  from the merge commit available locally. This comparison never overrides
+  normal archive checks. Missing commits, squash merges and dirty worktrees
+  can leave the candidate list empty.
+
 ## Reviewing a run
 
 Compare implementation reports, independent reviews, open findings and actual
@@ -1748,6 +1782,11 @@ can probe an unconfigured provider with `--version`.
 - **M9** covers [roles, dependencies and integration](#roles-dependencies-and-integration).
 - **M10** covers [workflows](#workflows), schedule changes, storage reports and
   [SSH access](#ssh-access).
+- **M11** covers [execution limits and blocked tasks](#parallel-runs).
+- **M12** covers [durable request receipts](#recovering-a-lost-response).
+- **M13** covers [integration history and verification](#roles-dependencies-and-integration).
+- **M14** covers [persistent workflow control and evidence gates](#workflows).
+- **M15** covers [read-only GitHub tracking](#following-github-delivery).
 
 ## License
 

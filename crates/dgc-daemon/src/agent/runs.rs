@@ -356,6 +356,7 @@ impl Runs {
             RpcMethod::ReviewShow => self.show_review(parse(params)?).await,
             RpcMethod::ReviewVerify => self.verify(parse(params)?).await,
             RpcMethod::ReviewSend => self.feedback(parse(params)?).await,
+            RpcMethod::Delivery => self.delivery(parse(params)?).await,
             RpcMethod::Workflow => self.workflow(parse(params)?).await,
             RpcMethod::RunStart => {
                 let p: StartRun = parse(params)?;

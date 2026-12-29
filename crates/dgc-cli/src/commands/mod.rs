@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod daemon;
+pub mod delivery;
 pub mod handoff;
 pub mod health;
 pub mod monitor;

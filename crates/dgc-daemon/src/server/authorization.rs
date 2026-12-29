@@ -35,6 +35,7 @@ impl From<RpcMethod> for Access {
             | Integrations
             | IntegrationCheck
             | Workflow
+            | Delivery
             | RunIntegrate
             | ReviewDiff
             | ReviewRequest
