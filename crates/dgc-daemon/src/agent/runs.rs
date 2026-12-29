@@ -511,6 +511,7 @@ impl Runs {
         let (target, start, reply) = match feedback {
             Some((p, reply)) => {
                 let (workspace, target, diff) = self.checked(id, &p.snapshot).await?;
+                self.check_expected_turn(&p.agent_id, p.expected_turn.as_ref())?;
                 let prompt = match &p.message {
                     Some(text)
                         if p.notes.is_empty()

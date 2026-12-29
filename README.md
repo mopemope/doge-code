@@ -184,6 +184,35 @@ commits must be clean and mergeable. A conflict blocks the dependent task.
 Use `workflow show plan.RUN` to inspect execution independently of the planner.
 Keep the planning agent's history for show, apply and status.
 
+### Foreground development loop
+
+```sh
+dgc task status TASK
+dgc task drive TASK --turn LATEST_TURN --provider claude --max-fixes 2 --max-output-tokens 50000 --timeout 15m
+dgc plan apply RUN --approve DIGEST --until-blocked 15m
+```
+
+Start drive after a successful, stopped development turn. Inspect the
+checkout and trust its scripts separately. Drive runs missing required
+checks, then requests an independent review. It sends a failed check's
+name and exit code or structured review issues to the original agent and
+checks the new turn again. It never grants permissions, trusts scripts,
+or resolves manual findings. Inspect errors, inconclusive results, stale
+evidence or repeated identical failures before continuing.
+
+The limits shown are defaults. Fix count and wall time are per invocation.
+The output-token ceiling gates new work using the observed history of this
+attempt and its linked reviewers. Missing measurements or incomplete history
+block further launches. A running turn can exceed the ceiling. Exit 5 means
+attention is needed and 124 means timeout. Timeout and disconnect leave
+already submitted operations under daemon supervision. There is no automatic
+resubmission. Check status and explicitly supply the current turn to restart.
+Use matching CLI and daemon builds for turn checks.
+
+For approved plans, `--until-blocked` advances ready dependencies until
+completion, timeout or a gate such as permission or failure. This option
+does not start repair loops on other tasks.
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:

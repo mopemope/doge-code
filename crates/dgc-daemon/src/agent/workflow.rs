@@ -39,6 +39,7 @@ pub(crate) struct Flow {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    Capabilities,
     List,
     Show {
         id: String,
@@ -67,6 +68,8 @@ pub(super) enum Action {
         prompts: Vec<Option<String>>,
         confirm: Vec<String>,
         start_checks: bool,
+        #[serde(default)]
+        continuous: bool,
     },
 }
 fn invalid(s: &str) -> RpcError {
@@ -206,6 +209,7 @@ impl Runs {
     pub(super) async fn workflow(&self, action: Action) -> Result<Value, RpcError> {
         let store = &self.agents.shared.store;
         let id = match &action {
+            Action::Capabilities => return Ok(json!({"guarded_turns":true})),
             Action::List => {
                 return Ok(
                     json!({"workflows":store.workflows().map_err(unavailable)?.iter().map(|f|json!({"id":f.id,"project":f.project,"phase":f.phase,"steps":f.steps.len()})).collect::<Vec<_>>()}),
@@ -235,6 +239,7 @@ impl Runs {
             prompts,
             confirm,
             start_checks,
+            continuous,
         } = action
         {
             let input = Input {
@@ -273,6 +278,14 @@ impl Runs {
                     }
                 }
                 store.save_workflow(&f).map_err(unavailable)?;
+            }
+            if continuous {
+                // Only admit a new wave when the previous one is fully settled.
+                // A ready sibling does not override a failure or permission gate.
+                let state = self.evaluate(&f, None, &[]).await?;
+                if !can_advance(&state) {
+                    return Ok(state);
+                }
             }
             return self.evaluate(&f, Some(input), &[]).await;
         }
@@ -577,6 +590,7 @@ impl Runs {
                         } else if input.as_ref().is_some_and(|p| p.start_checks) && check.is_none()
                         {
                             self.verify(Verify {
+                                expected_turn: None,
                                 agent_id: agent,
                                 script: script.clone(),
                                 snapshot: report
@@ -632,5 +646,33 @@ impl Runs {
         Ok(
             json!({"id":f.id,"digest":f.digest,"phase":f.phase,"base":pinned,"steps":rows,"complete":complete,"reason":reason}),
         )
+    }
+}
+
+fn can_advance(state: &Value) -> bool {
+    state["reason"] == "action_required"
+        && state["steps"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| r["status"] == "ready")
+                && rows.iter().all(|r| {
+                    matches!(
+                        r["status"].as_str(),
+                        Some("ready" | "blocked" | "succeeded")
+                    )
+                })
+        })
+}
+
+#[test]
+fn m20_sibling_gate_precedes_ready_work() {
+    for reason in [
+        "failed",
+        "waiting_permission",
+        "running",
+        "interrupted",
+        "needs_review",
+        "action_required",
+    ] {
+        let state = json!({"reason":reason,"steps":[{"status":"succeeded"},{"status":"ready"}]});
+        assert_eq!(can_advance(&state), reason == "action_required");
     }
 }

@@ -22,6 +22,9 @@ pub enum Command {
         run: RunId,
         #[arg(long)]
         approve: String,
+        /// Continue while work is running, up to this deadline.
+        #[arg(long,value_parser=super::super::monitor::duration)]
+        until_blocked: Option<std::time::Duration>,
     },
     /// Aggregate execution, changes and model reports.
     Status { run: RunId },
@@ -178,6 +181,10 @@ async fn aggregate(c: &mut Client, mut result: Value, p: &Proposal) -> CliResult
 
 pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
     let mut c = connect().await?;
+    let deadline = match &cmd {
+        Command::Apply { until_blocked, .. } => *until_blocked,
+        _ => None,
+    };
     let status = matches!(&cmd, Command::Status { .. });
     let (run, approve) = match cmd {
         Command::Status { run } | Command::Show { run } => (run, None),
@@ -193,7 +200,7 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
             )?;
             return dev::start(args, None, json).await;
         }
-        Command::Apply { run, approve } => (run, Some(approve)),
+        Command::Apply { run, approve, .. } => (run, Some(approve)),
     };
     let (project, base, p) = proposal(&mut c, &run).await?;
     let plan = compile(&p)?;
@@ -232,6 +239,38 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
             return Err("plan changed or incorrect approval digest".into());
         }
         request["digest"] = json!(digest);
+        if let Some(limit) = deadline {
+            super::guarded(&mut c).await?;
+            request["continuous"] = json!(true);
+            let wait = async {
+                let mut state: Value = c.call(WORKFLOW, &request).await?;
+                while state["reason"] == "running" {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    state = c
+                        .call(WORKFLOW, &json!({"action":"show","id":request["id"]}))
+                        .await?;
+                    if state["digest"] != digest {
+                        return Err("workflow changed".into());
+                    }
+                    if state["reason"] == "action_required"
+                        && state["steps"]
+                            .as_array()
+                            .is_some_and(|rows| rows.iter().any(|v| v["status"] == "ready"))
+                    {
+                        state = c.call(WORKFLOW, &request).await?;
+                    }
+                }
+                dev::display(&state, json)?;
+                Ok(ExitCode::from(if state["complete"] == true {
+                    0
+                } else {
+                    5
+                }))
+            };
+            return tokio::time::timeout(limit, wait)
+                .await
+                .unwrap_or(Ok(ExitCode::from(124)));
+        }
         c.call(WORKFLOW, &request).await?
     } else {
         json!({"id":request["id"],"project":project,"base":base,"roles":roles,"tasks":p.tasks,"prompts":prompts,"digest":digest})
