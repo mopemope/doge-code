@@ -191,6 +191,9 @@ impl LineEditor {
     }
 
     pub(super) fn visible_lines(&self, height: usize) -> (usize, Vec<Self>) {
+        if height == 0 {
+            return (0, vec![]);
+        }
         let current = self.text[..self.cursor].matches('\n').count();
         let start = (current + 1).saturating_sub(height);
         let col = self.text[..self.cursor]
@@ -373,6 +376,7 @@ mod tests {
         e.paste("a\nb");
         assert_eq!(e.text(), "review @src/日本.rs\na b");
         assert_eq!(e.visible_lines(1).1[0].text(), "a b");
+        assert_eq!(e.visible_lines(0), (0, vec![]));
     }
 
     fn type_str(editor: &mut LineEditor, text: &str) {

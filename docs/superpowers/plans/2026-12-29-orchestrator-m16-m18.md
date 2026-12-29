@@ -50,4 +50,6 @@
 
 ### 最終確認
 
-- [ ] cargo fmt --all、bash scripts/verify.sh rust / guidance / tui-deps、git diff --check を実行。実サービス認証、push、PR 作成は対象外。
+- [x] 独立レビューの指摘5件をテストで再現。最新レビューの削除後に過去の承認が復活しないこと、未完了メッセージと配列形式の拒否、追加ターンの失敗の確定待ち、端末縮小時の入力欄の保護を確認。
+
+- [x] cargo fmt --all、bash scripts/verify.sh rust / guidance / tui-deps、git diff --check を実行。実サービス認証、push、PR 作成は対象外。

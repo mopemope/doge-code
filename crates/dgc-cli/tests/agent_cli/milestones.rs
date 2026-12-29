@@ -609,6 +609,18 @@ fn m16_review_and_latest_fix_control_completion() {
     assert_eq!(status()["complete"], false);
     review(r#"{"verdict":"approved","findings":[]}"#);
     assert_eq!(status()["complete"], true);
+    let latest = review("recheck this change");
+    let reviewer = latest["agent_id"].as_str().unwrap();
+    assert_success(&a.run(&["archive", reviewer]));
+    assert_success(&a.run(&["purge", reviewer]));
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_eq!(
+        status()["complete"],
+        false,
+        "purge cannot restore a previous approval"
+    );
+    review(r#"{"verdict":"approved","findings":[]}"#);
+    assert_eq!(status()["complete"], true);
     write_wrapper(
         &a.env.dir.path().join("bin"),
         "claude",

@@ -23,6 +23,9 @@
 
 ## 現在の作業
 
+- 2026-12-29 M16〜M18 完了。Linux、Rust 1.99.0、cargo fmt --all と bash scripts/verify.sh rust（fmt、Clippy、1281件成功、補助用3件 ignored）、guidance（40件）、tui-deps、git diff --check が成功。実プロバイダーと macOS は未実施。
+- 2026-12-29 M16〜M18 最終レビューの指摘5件を再現し修正。削除後の旧承認復活、未確定な回答と配列形式、追加指示の終了待ち、端末縮小を検査。m16_ 5件、m17_ 2件、m18_ 10件、input_shows_permission_hint 2件が成功。偽 CLI と一時 Git で再試行、古い試行の拒否、クリーンな HEAD の引き継ぎ、未コミット変更の保持を確認。
+
 - 2026-12-29 [M18](../superpowers/plans/2026-12-29-orchestrator-m16-m18.md) Codex の質問・計画・推論強度、Markdown の強調、改行と補完、未追跡ファイルの本文表示、独立レビューの開始と結果表示を追加。[端末記録](development-screen.txt)。m18_ 10件、tui:: 370件、codex_ 47件が成功。実サービス、macOS は未実施。
 
 - 2026-12-29 [M17](../superpowers/plans/2026-12-29-orchestrator-m16-m18.md) 単独タスク開始、追加ターン、検証、独立レビュー、再起動後の履歴と変更失効を m17_ で確認。Clippy、guidance 40件、workflow.toml dry-run 4段階が成功。
@@ -345,6 +348,8 @@
 | M15 | [delivery watch / show](../../README.md#following-github-delivery) | 合成 gh 応答で同一 PR の base 不一致、再実行、キャンセル、指摘、整理候補を検証。実際の #227 のマージ後 SHA で成功6件と設定によるスキップ1件を照合 |
 
 ## 決定事項
+
+- M16〜M18 最終レビュー。対象側の latest-review.json に最新レビュアーとそのターンを保存。削除済み・旧版で照合不能なレビューは新規依頼が必要。4096 バイト以内の完結した JSON オブジェクトのみ判定する。手動 resume の待機と自動停止中の待機を区別。
 
 - M18 protocol 13。途中報告は最終回答と別の Progress。秘密入力を拒否し、質問は既存の全行閲覧・全問回答ルールを維持。未追跡ファイルの本文は明示選択時だけ同じ FD でハッシュした 24 KiB 以下のテキストを表示。古いレビューの件数省略と読取失敗を区別。
 

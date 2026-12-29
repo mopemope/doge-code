@@ -135,6 +135,17 @@ fn assess(text: &str) -> Option<Assessment> {
     if text.len() > 4096 {
         return None;
     }
+    // Serde also accepts positional arrays for derived structs. Check the
+    // shape separately, then decode the original input to reject duplicate keys.
+    let value: Value = serde_json::from_str(text).ok()?;
+    if !value
+        .get("findings")?
+        .as_array()?
+        .iter()
+        .all(Value::is_object)
+    {
+        return None;
+    }
     let a: Assessment = serde_json::from_str(text).ok()?;
     match a.verdict.as_str() {
         "approved" if a.findings.is_empty() => Some(a),
@@ -399,7 +410,13 @@ impl Runs {
         let answer = crate::answer::completed_with_id(&events, 4100)
             .filter(|(id, _)| id == &link.reviewer_turn_id)
             .map(|(_, text)| text);
-        let parsed = answer.as_deref().and_then(assess);
+        // A review is smaller than one provider text chunk. An unfinished
+        // message can contain syntactically complete JSON even after a steer.
+        let partial = events.iter().any(|e| {
+            e.turn_id.as_ref() == Some(&link.reviewer_turn_id)
+                && matches!(e.kind, EventKind::AssistantText { final_: false, .. })
+        });
+        let parsed = answer.as_deref().filter(|_| !partial).and_then(assess);
         let verdict = if !matches_snapshot {
             "stale"
         } else if outcome != Some(TurnOutcome::Succeeded) {
@@ -468,6 +485,16 @@ impl Runs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m16_only_objects_are_review_verdicts() {
+        for value in [
+            r#"["approved",[]]"#,
+            r#"{"verdict":"approved","verdict":"approved","findings":[]}"#,
+            r#"{"verdict":"changes_requested","findings":[["high","file",1,"bad","read"]]}"#,
+        ] {
+            assert!(assess(value).is_none(), "{value}");
+        }
+    }
     #[test]
     fn run_review_usage_preserves_zero_and_ignores_thread_totals() {
         let u = usage(

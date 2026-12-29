@@ -141,7 +141,9 @@ Task wait returns 0 for a successful stopped task with a current approved
 review, no open notes and all required checks passing. Repeat `--check` on
 dev to select required scripts (default `check`). Other results include
 1 for manual action, 3 for failure, 4 for permission, 5 for review, 6 for
-interruption and 124 for timeout. No command advances a workflow implicitly.
+interruption and 124 for timeout. Wait follows one-shot follow-ups through
+provider shutdown. An idle manually resumed session needs user action.
+No command advances a workflow implicitly.
 This repository provides [dgc.json](dgc.json) and [workflow.toml](workflow.toml).
 Configure a non-auto, non-MCP developer profile for the workflow, then
 supply a task with `workflow run feature --file workflow.toml --prompt TEXT`
@@ -502,9 +504,17 @@ Wait returns 0 for completion, 1 for an action or pause, 3 for failure, 4 for
 permission, 5 for review, 6 for interruption or cancellation and 124 for
 timeout. Manual confirmation remains invocation-only. Add a separate step
 with `require_review = true` or `require_integration = true` depending on
-one profile step. The former requires a successful independent review of
-the current snapshot and no open findings. Only the newest independent review can pass. Its complete answer must be a JSON object such as `{"verdict":"approved","findings":[]}` (4096 bytes maximum). Free text and malformed answers are inconclusive. The latter requires a passing integration of the same
-attempts and committed heads. Neither submits work automatically.
+one profile step. Neither submits work automatically.
+
+- `require_review` requires the latest independent review of the current
+  turn and snapshot to succeed with no open findings. The final answer
+  must be a JSON object such as `{"verdict":"approved","findings":[]}`
+  (4096 bytes maximum). Free text, unfinished messages and malformed answers
+  are inconclusive. If the latest reviewer was purged or the review predates
+  the saved reviewer identity, request a new review.
+- `require_integration` requires a passing integration of the same attempts
+  and committed heads.
+
 Add `required_checks = ["lint", "test"]` to the integration step to require
 both scripts on the newest integration for these heads. An unsuccessful or
 missing latest follow-up blocks progression even when the original Run passed.

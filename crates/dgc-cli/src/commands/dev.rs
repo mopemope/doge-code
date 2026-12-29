@@ -245,7 +245,11 @@ async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value,
             result["snapshot"] = json!(s.snapshot);
             result["open_findings"] = json!(s.open_findings);
             result["checks"] = json!(s.checks);
-            result["verdict"] = json!(s.reviews.first().map(|v| &v.verdict));
+            result["verdict"] = if s.reviews_incomplete {
+                json!("inconclusive")
+            } else {
+                json!(s.reviews.first().map(|v| &v.verdict))
+            };
             let scripts: ScriptListResult = c
                 .call(SCRIPT_LIST, &json!({"workspace_id":t.workspace_id}))
                 .await?;
@@ -301,6 +305,10 @@ async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value,
             result["complete"] = json!(code == 0);
             code
         }
+        _ if t.slot == Some(dgc_protocol::run::Slot::StopUnconfirmed) => {
+            result["state"] = json!("stop_unconfirmed");
+            5
+        }
         AttemptStatus::Succeeded if t.slot.is_some() => {
             let agent: dgc_protocol::model::Agent =
                 c.call(AGENT_GET, &AgentIdParams { id: id.clone() }).await?;
@@ -310,14 +318,12 @@ async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value,
                     result["state"] = json!("waiting_permission");
                     return Ok((result, 4));
                 }
-                AgentState::Running | AgentState::Starting => json!("running"),
-                _ => json!("follow_up"),
+                AgentState::Idle if !agent.stop_when_idle => json!("follow_up"),
+                // One-shot turns publish Idle before closing the provider. Read
+                // the final outcome only once the run ledger releases the slot.
+                _ => json!("running"),
             };
             1
-        }
-        _ if t.slot == Some(dgc_protocol::run::Slot::StopUnconfirmed) => {
-            result["state"] = json!("stop_unconfirmed");
-            5
         }
         _ => {
             result["state"] = json!("running");

@@ -196,6 +196,15 @@ impl Runs {
                 Err(_) => reviews_incomplete = true,
             }
         }
+        let pinned = store
+            .latest_review(id)
+            .map_err(|_| invalid("latest review unavailable"))?;
+        match (pinned, reviews.first()) {
+            (None, None) => {}
+            (Some((reviewer, turn)), Some(row))
+                if row.agent_id == reviewer && row.reviewer_turn_id == turn => {}
+            _ => reviews_incomplete = true,
+        }
         let paths = (compact && review.diff.snapshot.is_some() && review.diff.pages == 1)
             .then(|| paths(&review.diff).into_iter().map(str::to_owned).collect());
         let mut report = review.model_report;

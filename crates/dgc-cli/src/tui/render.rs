@@ -2685,6 +2685,9 @@ mod tests {
         assert_eq!(f.state.focus, Focus::Input);
         f.state.input.set_text("half typed");
         assert_eq!(f.state.permission_hint(), Some(PERMISSION_HINT));
+        f.state.zoom = true;
+        assert!(screen(&draw(&f.state, 120, 4)).contains(PERMISSION_HINT));
+        f.state.zoom = false;
         let text = screen(&draw(&f.state, 120, 30));
         assert!(text.contains(PERMISSION_HINT), "{text}");
         assert!(text.contains("half typed"), "{text}");

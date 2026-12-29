@@ -60,6 +60,8 @@
 //!   - `shutdown` answers pending MCP elicitations with `cancel` before
 //!     closing stdin.
 //! - Event mapping (server → [`ProviderEvent`]):
+//!   - Plans and commentary/partial answers emit Progress. Questions
+//!     use the active thread and turn. Secret or unsupported forms are refused.
 //!   - `item/agentMessage/delta` text is aggregated per `itemId` and emitted
 //!     on `item/completed` as `AssistantText { final_: true }` (the item's
 //!     own `text` unless the buffer was split). A message that never

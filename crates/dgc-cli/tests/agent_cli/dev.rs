@@ -154,3 +154,79 @@ fn m18_dev_effort_and_question_round_trip() {
         "{logs}"
     );
 }
+
+#[test]
+fn m16_unfinished_review_is_inconclusive() {
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
+    let path = a.env.dir.path().join("partial.jsonl");
+    let scenario = fs::read_to_string(scenario("codex_schedule_start")).unwrap()
+        + r#"{"send":{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"m","delta":"{\"verdict\":\"approved\",\"findings\":[]}"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}}
+{"expect_eof":true}
+"#;
+    fs::write(&path, scenario).unwrap();
+    write_wrapper(&a.env.dir.path().join("bin"), "codex", CODEX_VERSION, &path);
+    parallel_project(&a);
+    let launch = json(
+        &a.env
+            .command(&["--json", "dev", "--provider", "claude", "work"])
+            .current_dir(a.env.dir.path().join("parallel"))
+            .output()
+            .unwrap(),
+    );
+    parallel_wait(&a, launch["run_id"].as_str().unwrap(), &["succeeded"]);
+    a.wait_state(launch["agent_id"].as_str().unwrap(), "stopped");
+    let review = json(&a.run(&[
+        "--json",
+        "task",
+        "review",
+        launch["task_id"].as_str().unwrap(),
+        "--provider",
+        "codex",
+    ]));
+    let id = review["agent_id"].as_str().unwrap();
+    a.wait_state(id, "stopped");
+    assert_eq!(
+        json(&a.run(&["--json", "review", "show", id]))["verdict"],
+        "inconclusive"
+    );
+}
+
+#[test]
+fn m17_wait_observes_follow_up_failure_after_idle() {
+    let a = AgentEnv::new("claude_turn", None);
+    parallel_project(&a);
+    let launch = json(
+        &a.env
+            .command(&["--json", "dev", "--provider", "claude", "work"])
+            .current_dir(a.env.dir.path().join("parallel"))
+            .output()
+            .unwrap(),
+    );
+    parallel_wait(&a, launch["run_id"].as_str().unwrap(), &["succeeded"]);
+    a.wait_state(launch["agent_id"].as_str().unwrap(), "stopped");
+    let path = a.env.dir.path().join("slow-exit.jsonl");
+    let data = fs::read_to_string(scenario("claude_run_failed"))
+        .unwrap()
+        .replace(
+            r#"{"expect_eof":true}"#,
+            "{\"sleep_ms\":800}\n{\"expect_eof\":true}",
+        );
+    fs::write(&path, data).unwrap();
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &path,
+    );
+    let id = launch["task_id"].as_str().unwrap();
+    assert_success(&a.run(&["task", "send", id, "follow up"]));
+    let waited = a.run(&["task", "wait", id, "--timeout", "6s"]);
+    assert_eq!(
+        waited.status.code(),
+        Some(3),
+        "{} {}",
+        stdout(&waited),
+        stderr(&waited)
+    );
+}
