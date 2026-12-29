@@ -183,6 +183,23 @@ impl Runs {
                 .filter(|e| e.turn_id == attempt.turn_id);
             result.verification = verdict(result.evidence.as_ref(), &result.diff);
         }
+        if let Some(expected) = p.snapshot
+            && result.diff.snapshot.as_ref() != Some(&expected)
+        {
+            return Err(invalid("diff changed or incomplete, review again"));
+        }
+        if p.files || p.file.is_some() {
+            if p.stat || (p.files && p.file.is_some()) {
+                return Err(invalid("choose one diff view"));
+            }
+            diff::select_files(&ws, &mut result.diff, p.file.as_deref()).await?;
+            if let Some(snapshot) = &result.diff.snapshot
+                && diff::capture(&ws, base, false).await?.snapshot.as_ref() != Some(snapshot)
+            {
+                return Err(invalid("diff changed while selecting files"));
+            }
+        }
+        diff::paginate(&mut result.diff, p.page)?;
         Ok(result)
     }
 

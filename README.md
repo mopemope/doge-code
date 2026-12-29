@@ -327,8 +327,16 @@ Restart an older daemon after upgrading to pick up the new methods.
   can leave counts unknown. Older events outside the recent event window
   can be unavailable. The model preview is limited to 4 KiB.
 - Use `dgc --json diff AGENT` to obtain `diff.snapshot` or copy the Snapshot
-  from the full text view. Each section is limited to 24 KiB. Stats,
-  truncated patches and uncheckable untracked files (including symlinks,
+  from the full text view. Protocol 11 pages each section at 24 KiB.
+  Use `--files` to list paths, `--file PATH` for a literal path, and
+  `--page N` (starting at 1) or `[` / `]` in the TUI to move between pages.
+  Pass `--snapshot HASH` to pin subsequent reads. The TUI pins complete
+  snapshots automatically. A changed checkout requires a reload.
+  Page boundaries can split very long lines. Use the section's original
+  row numbers (`first_rows` in section order) for notes on a patch.
+  Review the full patch before acting. Each page identifies the same
+  complete checkout. Stats, sections over 8 MiB, truncated path lists
+  (over 4,096 paths) and uncheckable untracked files (including symlinks,
   more than 1,024 files or over 32 MiB total) are preview only. A changed
   worktree branch or a dirty submodule also prevents a complete snapshot.
 

@@ -1979,10 +1979,15 @@ fn run_review_compares_all_layers_and_bounds_large_output() {
     assert!(review_diff(&a, &agent)["diff"]["snapshot"].is_null());
     git(&dir, &["checkout", "-q", "-"]);
     assert!(review_diff(&a, &agent)["diff"]["snapshot"].is_string());
-    fs::write(path, "a".repeat(100000)).unwrap();
+    fs::write(&path, "a".repeat(100000)).unwrap();
     let big = review_diff(&a, &agent);
-    assert_eq!(big["diff"]["truncated"], true);
-    assert!(big["diff"]["snapshot"].is_null());
+    assert_eq!(big["diff"]["truncated"], false);
+    assert!(big["diff"]["snapshot"].is_string());
+    assert!(big["diff"]["pages"].as_u64().unwrap() > 1);
+    fs::write(path, "z".repeat(8 * 1024 * 1024)).unwrap();
+    let oversized = review_diff(&a, &agent);
+    assert_eq!(oversized["diff"]["truncated"], true);
+    assert!(oversized["diff"]["snapshot"].is_null());
 }
 
 #[test]
@@ -3371,5 +3376,57 @@ fn review_late_failure_on_resumed_run_agent_needs_attention() {
             .iter()
             .any(|i| i["kind"] == "resumed" && i["status"] == "succeeded"),
         "{items:?}"
+    );
+}
+
+#[test]
+fn run_review_pages_pin_full_patch_and_row_numbers() {
+    let (a, agent, _, dir) = review_checkout();
+    let path = dir.join("wide");
+    fs::write(&path, format!("{}\nlast\n", "変".repeat(11000))).unwrap();
+    git(&dir, &["add", "wide"]);
+    let first = review_diff(&a, &agent);
+    let snap = first["diff"]["snapshot"]
+        .as_str()
+        .expect("complete paged diff");
+    assert_eq!(first["diff"]["pages"], 2);
+    let page = || a.run(&["--json", "diff", &agent, "--page", "2", "--snapshot", snap]);
+    let second = json(&page());
+    let patch = format!(
+        "{}{}",
+        first["diff"]["staged"].as_str().unwrap(),
+        second["diff"]["staged"].as_str().unwrap()
+    );
+    assert!(patch.ends_with(&format!("+{}\n+last\n", "変".repeat(11000))));
+    assert_eq!(second["diff"]["first_rows"][1], 7);
+    assert!(!a.run(&["diff", &agent, "--page", "3"]).status.success());
+    fs::write(&path, format!("{}\nother\n", "変".repeat(11000))).unwrap();
+    git(&dir, &["add", "wide"]);
+    assert!(!page().status.success());
+    assert_ne!(review_diff(&a, &agent)["diff"]["snapshot"], snap);
+}
+
+#[test]
+fn run_review_file_filter_keeps_global_rows_and_snapshot() {
+    let (a, agent, _, dir) = review_checkout();
+    fs::write(dir.join("a"), "a\n").unwrap();
+    fs::write(dir.join("b name"), "b\n").unwrap();
+    git(&dir, &["add", "a", "b name"]);
+    let full = review_diff(&a, &agent);
+    let names = json(&a.run(&["diff", &agent, "--files", "--json"]));
+    assert_eq!(names["diff"]["staged"], "a\nb name\n");
+    let file = json(&a.run(&["diff", &agent, "--file", "b name", "--json"]));
+    assert_eq!(file["diff"]["first_rows"][1], 8);
+    assert!(
+        file["diff"]["staged"]
+            .as_str()
+            .unwrap()
+            .starts_with("diff --git a/b name")
+    );
+    assert_eq!(file["diff"]["snapshot"], full["diff"]["snapshot"]);
+    assert!(
+        !a.run(&["diff", &agent, "--file", "missing"])
+            .status
+            .success()
     );
 }

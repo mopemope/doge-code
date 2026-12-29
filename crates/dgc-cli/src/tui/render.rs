@@ -946,7 +946,7 @@ fn review_body(pane: &super::review::Pane, width: usize, height: usize) -> Dialo
     }
     match &pane.mode {
         Mode::Browse => lines.push(Line::styled(
-            "↑↓ row  ←→ pan  c comment  u undo  v verify  s send  R reload  Esc",
+            "↑↓ row ←→ pan [ ] pages  c comment  u undo  v verify  s send  R reload  Esc",
             dim(),
         )),
         Mode::Discard => lines.push(Line::styled(

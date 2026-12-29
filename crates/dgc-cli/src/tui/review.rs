@@ -40,6 +40,8 @@ pub struct Pane {
     pub(super) pending: Option<RunId>,
     snapshot: Option<String>,
     can_act: bool,
+    page: usize,
+    pages: usize,
 }
 
 impl Pane {
@@ -59,6 +61,8 @@ impl Pane {
             pending: None,
             snapshot: None,
             can_act: false,
+            page: 1,
+            pages: 1,
             offset: 0,
         };
         pane.load(fx);
@@ -102,7 +106,9 @@ impl Pane {
                         text: format!("Base {} → {}", escape_line(&d.base), escape_line(&d.head)),
                         anchor: None,
                     });
-                    for section in Section::ALL {
+                    self.page = d.page;
+                    self.pages = d.pages;
+                    for (idx, section) in Section::ALL.into_iter().enumerate() {
                         self.rows.push(Row {
                             text: format!("── {} ──", section.label()),
                             anchor: None,
@@ -110,7 +116,7 @@ impl Pane {
                         self.rows
                             .extend(d.lines(section).enumerate().map(|(i, text)| Row {
                                 text: escape_line(text),
-                                anchor: Some((section, i + 1)),
+                                anchor: Some((section, i + d.first_rows[idx])),
                             }));
                     }
                     self.can_act = report.turn_id.is_some() && d.snapshot.is_some();
@@ -224,6 +230,20 @@ impl Pane {
             Key::Left => self.offset = self.offset.saturating_sub(20),
             Key::Right => self.offset = self.offset.saturating_add(20),
             Key::Char('R') => self.load(fx),
+            Key::Char(c @ ('[' | ']')) => {
+                let page = if c == '[' {
+                    self.page - 1
+                } else {
+                    self.page + 1
+                };
+                if (1..=self.pages).contains(&page) {
+                    self.call(
+                        REVIEW_DIFF,
+                        json!({"target":self.target,"page":page,"snapshot":self.snapshot}),
+                        fx,
+                    );
+                }
+            }
             Key::Char('u') => {
                 self.notes.pop();
             }

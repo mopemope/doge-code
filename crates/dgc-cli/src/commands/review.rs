@@ -16,6 +16,18 @@ pub struct DiffArgs {
     base: Option<String>,
     #[arg(long)]
     stat: bool,
+    /// List paths grouped by section.
+    #[arg(long, conflicts_with_all=["file","stat"])]
+    files: bool,
+    /// Show one literal path, with original section row numbers.
+    #[arg(long, conflicts_with = "stat")]
+    file: Option<String>,
+    /// One-based patch page.
+    #[arg(long, default_value_t = 1)]
+    page: usize,
+    /// Refuse to display a different checkout between pages.
+    #[arg(long)]
+    snapshot: Option<String>,
 }
 
 #[derive(clap::Subcommand)]
@@ -88,6 +100,10 @@ pub async fn diff(args: DiffArgs, json: bool) -> CliResult<ExitCode> {
                 target: args.target,
                 base: args.base,
                 stat: args.stat,
+                file: args.file,
+                files: args.files,
+                page: args.page,
+                snapshot: args.snapshot,
             },
         )
         .await?;
@@ -104,8 +120,12 @@ pub async fn diff(args: DiffArgs, json: bool) -> CliResult<ExitCode> {
         for line in crate::output::review_summary(&report) {
             write_line!("{line}")?;
         }
-        for section in Section::ALL {
-            write_line!("\n{}", section.label())?;
+        for (i, section) in Section::ALL.into_iter().enumerate() {
+            if d.pages > 1 {
+                write_line!("\n{} (from row {})", section.label(), d.first_rows[i])?;
+            } else {
+                write_line!("\n{}", section.label())?;
+            }
             for line in d.lines(section) {
                 write_line!("{}", escape_line(line))?;
             }

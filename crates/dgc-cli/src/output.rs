@@ -616,6 +616,12 @@ pub fn archive_text(result: &WorkspaceArchiveResult) -> String {
 
 pub(crate) fn review_summary(review: &dgc_protocol::review::Review) -> Vec<String> {
     let mut lines = Vec::new();
+    if review.diff.pages > 1 {
+        lines.push(format!(
+            "Page {} of {}",
+            review.diff.page, review.diff.pages
+        ));
+    }
     if review.diff.truncated {
         lines.push("Truncated diff — feedback disabled".into());
     } else if review.diff.snapshot.is_none() {

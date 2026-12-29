@@ -12,10 +12,26 @@ pub struct DiffQuery {
     pub base: Option<String>,
     #[serde(default)]
     pub stat: bool,
+    #[serde(default)]
+    pub files: bool,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default = "first_page")]
+    pub page: usize,
+    #[serde(default)]
+    pub snapshot: Option<String>,
+}
+
+fn first_page() -> usize {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Diff {
+    pub page: usize,
+    pub pages: usize,
+    /// One-based section rows, including a partial line on the previous page.
+    pub first_rows: [usize; 4],
     pub workspace_id: WorkspaceId,
     pub base: String,
     pub head: String,
