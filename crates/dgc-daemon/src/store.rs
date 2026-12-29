@@ -188,6 +188,7 @@ impl Store {
             "integrations",
             "receipts",
             "checks",
+            "retention",
             SCHEDULES_DIR,
             SCRIPT_TRUST_DIR,
         ] {
@@ -628,6 +629,50 @@ impl Store {
     }
     pub(crate) fn save_receipt<T: Serialize>(&self, hash: &str, r: &T) -> Result<(), StoreError> {
         self.put("receipts", hash, r)
+    }
+
+    pub(crate) fn retained(
+        &self,
+        id: &ProjectId,
+    ) -> Result<std::collections::BTreeMap<String, usize>, StoreError> {
+        let dir = self.state_dir.join("retention");
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        Ok(self.get("retention", id.as_str())?.unwrap_or_default())
+    }
+    pub(crate) fn archive_history(
+        &self,
+        id: &ProjectId,
+        runs: &[&dgc_protocol::run::Run],
+        index: &std::collections::BTreeMap<String, usize>,
+    ) -> Result<(), StoreError> {
+        // Compact the original envelope in place. Preserve unknown fields and
+        // keep deterministic run receipts addressable after a partial failure.
+        for run in runs {
+            self.compact_record(RUNS_DIR, run.id.as_str())?;
+            for a in run.tasks.iter().flat_map(|t| &t.attempts) {
+                self.compact_record("checks", a.agent_id.as_str())?;
+            }
+        }
+        let dir = self.state_dir.join("retention");
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        self.put("retention", id.as_str(), index)
+    }
+    fn compact_record(&self, sub: &str, id: &str) -> Result<(), StoreError> {
+        let dir = self.state_dir.join(sub);
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        let path = self.file_path(sub, id);
+        if let Some(data) = read_entity::<serde_json::Value>(&path)? {
+            let bytes = serde_json::to_vec(&EnvelopeRef {
+                version: STORE_VERSION,
+                data: &data,
+            })
+            .map_err(|source| StoreError::Json {
+                path: path.clone(),
+                source,
+            })?;
+            write_atomic(&path, &bytes)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn put_run(&self, run: &dgc_protocol::run::Run) -> Result<(), StoreError> {

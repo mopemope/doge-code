@@ -317,6 +317,7 @@ impl Metric {
 
 #[derive(Default)]
 struct Totals {
+    latest: Option<dgc_protocol::event::TurnOutcome>,
     active: usize,
     agents: usize,
     gaps: usize,
@@ -400,8 +401,12 @@ impl History {
             return Ok(());
         }
         match event.kind {
-            EventKind::TurnStarted => self.start = event.turn_id.zip(millis(&event.at)),
-            EventKind::TurnCompleted { usage, .. } => {
+            EventKind::TurnStarted => {
+                totals.latest = None;
+                self.start = event.turn_id.zip(millis(&event.at))
+            }
+            EventKind::TurnCompleted { usage, outcome } => {
+                totals.latest = Some(outcome);
                 let end = millis(&event.at);
                 let elapsed = self
                     .start
@@ -425,6 +430,43 @@ impl History {
         }
         Ok(())
     }
+}
+
+pub(super) async fn dashboard(
+    client: &mut Client,
+    workspaces: &HashSet<dgc_protocol::ids::WorkspaceId>,
+    attempts: &HashSet<AgentId>,
+) -> CliResult<(Value, HashMap<AgentId, dgc_protocol::event::TurnOutcome>)> {
+    let agents = list_agents(
+        client,
+        AgentListParams {
+            include_archived: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut totals = Totals::default();
+    let mut found = HashSet::new();
+    let mut waiting = vec![];
+    let mut outcomes = HashMap::new();
+    for agent in agents
+        .iter()
+        .filter(|a| workspaces.contains(&a.workspace_id))
+    {
+        if agent.state == AgentState::WaitingPermission {
+            waiting.push(&agent.id);
+        }
+        found.insert(agent.id.clone());
+        totals.latest = None;
+        measure(client, agent, None, None, &mut totals).await?;
+        if let Some(o) = totals.latest {
+            outcomes.insert(agent.id.clone(), o);
+        }
+    }
+    let mut v = totals.summary("project task workspaces");
+    v["waiting_permission"] = json!(waiting);
+    v["missing_attempts"] = json!(attempts.difference(&found).count());
+    Ok((v, outcomes))
 }
 
 pub(super) async fn output_total<'a>(

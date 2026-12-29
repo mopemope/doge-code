@@ -365,6 +365,7 @@ impl Runs {
                 }
                 Ok(json!({"id":self.reserve(p,&[]).await?}))
             }
+            RpcMethod::RunRetention => self.retention(parse(params)?).await,
             RpcMethod::RunList => {
                 #[derive(serde::Deserialize)]
                 struct Query {

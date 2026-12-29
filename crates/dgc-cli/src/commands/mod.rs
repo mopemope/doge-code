@@ -7,6 +7,7 @@ pub mod dev;
 pub mod handoff;
 pub mod health;
 pub mod monitor;
+pub mod ops;
 pub mod permit;
 pub mod profile;
 pub mod project;

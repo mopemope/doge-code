@@ -43,6 +43,7 @@ impl From<RpcMethod> for Access {
             | ReviewVerify
             | ReviewSend
             | RunStart
+            | RunRetention
             | RunList
             | RunStop
             | RunRetry
