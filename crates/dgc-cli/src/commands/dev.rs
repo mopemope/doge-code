@@ -1,4 +1,5 @@
 //! Development tasks share the persistent run ledger, including retry identity.
+mod drive;
 use super::{CliResult, agent::Provider, connect, stdout::write_line};
 use crate::output::{escape_json_line, escape_line};
 use dgc_client::Client;
@@ -42,6 +43,8 @@ pub struct Dev {
 
 #[derive(clap::Subcommand)]
 pub enum Task {
+    /// Run verification, independent review and bounded fixes in the foreground.
+    Drive(drive::Drive),
     /// Start from the committed HEAD of an existing agent's checkout.
     Create {
         #[arg(long)]
@@ -357,6 +360,7 @@ async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value,
 
 pub async fn task(cmd: Task, json: bool) -> CliResult<ExitCode> {
     let id = match &cmd {
+        Task::Drive(args) => return drive::run(args, json).await,
         Task::Create { .. } => {
             let Task::Create { args, from_agent } = cmd else {
                 return Err("missing source".into());

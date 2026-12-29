@@ -161,6 +161,13 @@ fn order<'a>(plan: &'a Definition, prompt: Option<&str>) -> CliResult<Vec<&'a St
     Ok(result)
 }
 
+pub(super) async fn guarded(c: &mut dgc_client::Client) -> CliResult<()> {
+    let v: Value = c.call(WORKFLOW, &json!({"action":"capabilities"})).await?;
+    if v["guarded_turns"] != true {
+        return Err("restart the daemon to enable guarded execution".into());
+    }
+    Ok(())
+}
 async fn control(command: Command, json: bool) -> CliResult<ExitCode> {
     let (query, wait, timeout) = match command {
         Command::Ls => (json!({"action":"list"}), false, None),

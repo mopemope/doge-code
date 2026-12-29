@@ -427,6 +427,27 @@ impl History {
     }
 }
 
+pub(super) async fn output_total<'a>(
+    client: &mut Client,
+    ids: impl Iterator<Item = &'a dgc_protocol::ids::AgentId>,
+) -> CliResult<Option<u64>> {
+    let mut totals = Totals::default();
+    for id in ids {
+        let agent: Agent = client
+            .call(
+                dgc_protocol::methods::AGENT_GET,
+                &serde_json::json!({"id":id}),
+            )
+            .await?;
+        let before = totals.turns;
+        measure(client, &agent, None, None, &mut totals).await?;
+        if totals.turns == before || totals.gaps != 0 || totals.output.missing != 0 {
+            return Ok(None);
+        }
+    }
+    Ok(totals.output.observed)
+}
+
 async fn measure(
     client: &mut Client,
     agent: &Agent,

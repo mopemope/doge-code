@@ -154,6 +154,8 @@ pub struct Note {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Feedback {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn: Option<TurnId>,
     #[serde(default)]
     pub message: Option<String>,
     pub agent_id: AgentId,
@@ -163,6 +165,8 @@ pub struct Feedback {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Verify {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn: Option<TurnId>,
     pub agent_id: AgentId,
     pub script: String,
     pub snapshot: String,
@@ -183,6 +187,8 @@ pub struct CheckSummary {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn: Option<TurnId>,
     pub agent_id: AgentId,
     pub provider: crate::model::ProviderKind,
     pub snapshot: String,

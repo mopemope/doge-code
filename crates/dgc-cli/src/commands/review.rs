@@ -204,6 +204,7 @@ pub async fn action(command: Action, json: bool) -> CliResult<ExitCode> {
         } => (
             REVIEW_REQUEST,
             serde_json::to_value(ReviewRequest {
+                expected_turn: None,
                 agent_id,
                 provider: provider.into(),
                 snapshot,
@@ -222,6 +223,7 @@ pub async fn action(command: Action, json: bool) -> CliResult<ExitCode> {
         } => (
             REVIEW_VERIFY,
             serde_json::to_value(Verify {
+                expected_turn: None,
                 agent_id,
                 script,
                 snapshot,
@@ -237,6 +239,7 @@ pub async fn action(command: Action, json: bool) -> CliResult<ExitCode> {
             (
                 REVIEW_SEND,
                 serde_json::to_value(Feedback {
+                    expected_turn: None,
                     message: None,
                     agent_id,
                     snapshot,

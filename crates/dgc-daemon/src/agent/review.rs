@@ -280,6 +280,19 @@ impl Runs {
         Ok(result)
     }
 
+    pub(super) fn check_expected_turn(
+        &self,
+        id: &AgentId,
+        expected: Option<&TurnId>,
+    ) -> Result<(), RpcError> {
+        if let Some(turn) = expected
+            && self.latest_result(id) != Some((turn.clone(), Some(TurnOutcome::Succeeded)))
+        {
+            return Err(invalid("task turn changed"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn checked(
         &self,
         id: &AgentId,
@@ -311,6 +324,7 @@ impl Runs {
                 .workspace_start_gate(&self.agents.get(&p.agent_id)?.workspace_id);
             let _starts = gate.write().await;
             let (ws, (_, attempt), diff) = self.checked(&p.agent_id, &p.snapshot).await?;
+            self.check_expected_turn(&p.agent_id, p.expected_turn.as_ref())?;
             let mode = match p.provider {
                 ProviderKind::Codex => "read-only",
                 ProviderKind::Claude => "plan",
@@ -448,6 +462,7 @@ impl Runs {
             .agents
             .workspace_start_gate(&self.agents.get(&p.agent_id)?.workspace_id);
         let _starts = gate.write().await;
+        self.check_expected_turn(&p.agent_id, p.expected_turn.as_ref())?;
         let (ws, _, _) = self.checked(&p.agent_id, &p.snapshot).await?;
         let turn = self
             .latest_result(&p.agent_id)

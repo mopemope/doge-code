@@ -23,6 +23,8 @@
 
 ## 現在の作業
 
+- 2026-12-29 [M20](../superpowers/plans/2026-12-29-orchestrator-m19-m22.md) task drive と plan apply --until-blocked を追加。再送は行わず、継続時は最新ターン、スナップショット、利用量を照合。レビューで判明した別の枝の失敗中に後続を開始する問題を daemon の事前評価で修正、再レビュー済み。3担当の再開を含む m20_ 5件、rust 1298件、guidance 40件成功。実プロバイダー・macOS 未実施。
+
 - 2026-12-29 [M19](../superpowers/plans/2026-12-29-orchestrator-m19-m22.md) 計画生成、承認、担当範囲、workflow の分離実行と親からの結果表示を追加。m19_ 2件成功。担当範囲は指示と事後確認。レビュー指摘の ID 衝突時の誤集約を保存済み digest の照合で修正、再レビュー済み。rust 1293件、guidance 40件成功。実プロバイダー・macOS 未実施。
 
 - 2026-12-29 M16〜M18 の個別レビューと再レビュー（codex/development-m16-m18 → develop）。M16 は現行の信頼済み設定との照合、ログのページを越えたターン判定、PR 紐付け中の追加投入の排他。M17 は専用 worktree 内の基準解決、大きなコミットの引き継ぎ、初回失敗後の権限待ち。M18 は旧レビューの履歴表示、送信失敗時の下書き保持、Codex の threadId / turnId が欠落・不一致の通知の除外。再レビューの追加指摘まで対応。端末記録を更新。Linux で rust（1291件成功、補助用3件 ignored）、guidance 40件、tui-deps、msrv（Rust 1.94.0）、git diff --check が成功。
