@@ -1,0 +1,19 @@
+# Supply --prompt, configure a non-auto, non-MCP profile named developer.
+[[workflows.feature.steps]]
+name = "implement"
+profile = "developer"
+
+[[workflows.feature.steps]]
+name = "verify"
+depends_on = ["implement"]
+script = "check"
+
+[[workflows.feature.steps]]
+name = "review"
+depends_on = ["implement"]
+require_review = true
+
+[[workflows.feature.steps]]
+name = "confirm"
+depends_on = ["verify", "review"]
+require_user = true

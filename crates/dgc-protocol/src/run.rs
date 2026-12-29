@@ -54,6 +54,8 @@ pub struct RunOrigin {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development: Option<Development>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_digest: Option<String>,
@@ -67,6 +69,8 @@ pub struct RunOrigin {
 pub struct StartRun {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development: Option<Development>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,4 +196,13 @@ impl Slot {
             Self::StopUnconfirmed => "stop unconfirmed",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Development {
+    pub checks: Vec<String>,
+    pub plan: bool,
+    pub model: Option<String>,
+    pub from_agent: Option<AgentId>,
 }

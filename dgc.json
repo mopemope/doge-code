@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "scripts": {
+    "check": { "command": "bash scripts/dev-check.sh guidance && bash scripts/dev-check.sh rust" },
+    "guidance": { "command": "bash scripts/dev-check.sh guidance" },
+    "rust": { "command": "bash scripts/dev-check.sh rust" },
+    "msrv": { "command": "bash scripts/dev-check.sh msrv" },
+    "tui-deps": { "command": "bash scripts/dev-check.sh tui-deps" }
+  }
+}

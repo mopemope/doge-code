@@ -237,6 +237,7 @@ pub async fn action(command: Action, json: bool) -> CliResult<ExitCode> {
             (
                 REVIEW_SEND,
                 serde_json::to_value(Feedback {
+                    message: None,
                     agent_id,
                     snapshot,
                     notes,

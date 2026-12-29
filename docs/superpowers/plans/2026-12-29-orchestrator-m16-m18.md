@@ -35,10 +35,10 @@
 
 ### M17 開発の入口
 
-- [ ] `crates/dgc-cli/tests/agent_cli/dev.rs` でサブディレクトリからの開始、同一キー再取得、履歴、追加修正、再起動、元の checkout 保持をテスト。
-- [ ] `commands/dev.rs` と `main.rs` に dev と task を追加。カレント Git ルートを登録し、固定した base の専用 worktree で単独 Run を作成。既存 Agent からは元のコミットを明示的に引き継ぐ。
-- [ ] task status / history / wait / retry と追加指示を既存 Run・Turn・Review に接続。完了には現行のレビュー、必須検証、最新成功を要求。依頼の再送と照会を分離。
-- [ ] `dgc.json` と開発 workflow を用意し、実プロバイダーを PATH から除外。dry-run と `bash scripts/verify.sh test m17_` を確認し `feat(dev)` で記録。
+- [x] `crates/dgc-cli/tests/agent_cli/dev.rs` でサブディレクトリからの開始、同一キー再取得、履歴、追加修正、再起動、元の checkout 保持をテスト。
+- [x] `commands/dev.rs` と `main.rs` に dev と task を追加。カレント Git ルートを登録し、固定した base の専用 worktree で単独 Run を作成。既存 Agent からは元のコミットを明示的に引き継ぐ。
+- [x] task status / history / wait / retry と追加指示を既存 Run・Turn・Review に接続。完了には現行のレビュー、必須検証、最新成功を要求。依頼の再送と照会を分離。
+- [x] `dgc.json` と開発 workflow を用意し、実プロバイダーを PATH から除外。dry-run と `bash scripts/verify.sh test m17_` を確認し `feat(dev)` で記録。
 
 ### M18 対話画面
 

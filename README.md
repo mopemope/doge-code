@@ -100,6 +100,48 @@ even if the agent failed. The exit code conveys no agent status in that case.
 If `dgc script trust` detects a closed pipe while writing the preview, it exits
 with status 1 without recording trust.
 
+## Development tasks
+
+Run from a local Git checkout. The project is registered on demand. Each
+task starts a single Run on a new branch from committed HEAD. Uncommitted
+changes stay in place. Use `--base REF` for another starting point.
+`--worktree` makes the default explicit. Codex is the default provider.
+`--profile NAME`, `--provider claude`, `--model NAME` and `--plan` (planning
+prompt with Claude plan or Codex read-only) select launch settings.
+
+```sh
+dgc dev --request-id bug-42 --check check "Fix the failing test"
+dgc task status TASK
+dgc task history TASK
+dgc task send TASK "Add a regression test"
+dgc script trust --workspace WS
+dgc task verify TASK check
+dgc task review TASK --provider claude
+dgc task wait TASK --timeout 10m
+dgc task retry TASK ATTEMPT
+dgc task create --from-agent AGENT "Continue from the committed fix"
+```
+
+Use the printed task, agent, workspace and attempt IDs. Repeat the same
+request ID and inputs for a lost launch receipt. Without an ID the CLI
+generates a new key. From-agent starts a fresh conversation at the clean
+source HEAD. The original conversation and workspace are retained.
+Send resumes for one turn. Retry needs a failed original attempt and
+follows Run retry rules. History shows attempts and recent turns for the
+current attempt. Status, verify and review use the latest checkout.
+Review and verify launch asynchronously and never grant script trust.
+Check the diff and review output before acting. Use `attention` for requests.
+
+Task wait returns 0 for a successful stopped task with a current approved
+review, no open notes and all required checks passing. Repeat `--check` on
+dev to select required scripts (default `check`). Other results include
+1 for manual action, 3 for failure, 4 for permission, 5 for review, 6 for
+interruption and 124 for timeout. No command advances a workflow implicitly.
+This repository provides [dgc.json](dgc.json) and [workflow.toml](workflow.toml).
+Configure a non-auto, non-MCP developer profile for the workflow, then
+supply a task with `workflow run feature --file workflow.toml --prompt TEXT`
+and the project, base and request ID as described below.
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
@@ -1800,6 +1842,8 @@ can probe an unconfigured provider with `--version`.
 - **M15** covers [read-only GitHub tracking](#following-github-delivery).
 
 - **M16** checks review verdicts, required tests and PR identity.
+
+- **M17** adds [development tasks](#development-tasks).
 
 ## License
 

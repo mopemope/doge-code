@@ -23,6 +23,8 @@
 
 ## 現在の作業
 
+- 2026-12-29 [M17](../superpowers/plans/2026-12-29-orchestrator-m16-m18.md) 単独タスク開始、追加ターン、検証、独立レビュー、再起動後の履歴と変更失効を m17_ で確認。Clippy、guidance 40件、workflow.toml dry-run 4段階が成功。
+
 - 2026-12-29 [M16](../superpowers/plans/2026-12-29-orchestrator-m16-m18.md) protocol 12。旧版で回帰3件の失敗を確認。修正後 m16_ 3件、m15_ 2件、health_ 6件、run_review 14件、workflow 3件が成功。
 
 - 2026-12-29 M15。ローカルの user CLI から gh を読み取り専用で利用。PR と Run の関連だけを保存し、レビュー本文と生ログは保存しない。SHA、イベント、チェック、ステータスを照合し、修正案と整理候補を表示。
@@ -341,6 +343,8 @@
 | M15 | [delivery watch / show](../../README.md#following-github-delivery) | 合成 gh 応答で同一 PR の base 不一致、再実行、キャンセル、指摘、整理候補を検証。実際の #227 のマージ後 SHA で成功6件と設定によるスキップ1件を照合 |
 
 ## 決定事項
+
+- M17 既存の Run に必須検証と起動設定を保存。既定は Codex、専用 worktree、必須 check。既存会話からはクリーンな HEAD を新しい会話に引き継ぐ。
 
 - M16 履歴の元試行を維持。レビューはプロンプトで JSON を要求し daemon で検証、自由文は要確認。登録と解決は明示操作。PR は単独 HEAD または検証済み統合 HEAD と照合。
 

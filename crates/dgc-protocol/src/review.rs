@@ -151,6 +151,8 @@ pub struct Note {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Feedback {
+    #[serde(default)]
+    pub message: Option<String>,
     pub agent_id: AgentId,
     pub snapshot: String,
     pub notes: Vec<Note>,

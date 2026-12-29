@@ -3742,3 +3742,6 @@ mod integrations;
 mod milestones;
 #[path = "agent_cli/receipts.rs"]
 mod receipts;
+
+#[path = "agent_cli/dev.rs"]
+mod dev;
