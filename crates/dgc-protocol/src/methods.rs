@@ -71,6 +71,8 @@ rpc_methods! {
     ScheduleNext => SCHEDULE_NEXT = "schedule.next",
     AgentChild => AGENT_CHILD = "agent.child",
     RunCapacity => RUN_CAPACITY = "run.capacity",
+    Receipt => RECEIPT = "receipt.submit",
+    ReceiptShow => RECEIPT_SHOW = "receipt.show",
     RunIntegrate => RUN_INTEGRATE = "run.integrate",
     ReviewDiff => REVIEW_DIFF = "review.diff",
     ReviewRequest => REVIEW_REQUEST = "review.request",

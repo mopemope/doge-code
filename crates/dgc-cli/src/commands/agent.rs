@@ -60,8 +60,16 @@ impl From<Behavior> for SendBehavior {
 
 #[derive(Subcommand)]
 pub enum AgentCommand {
+    /// Inspect an earlier request.
+    Receipt {
+        #[command(subcommand)]
+        command: ReceiptCommand,
+    },
     /// Start an agent in a workspace and print its id.
     Run {
+        /// Reuse only with identical inputs to recover a receipt.
+        #[arg(long)]
+        request_id: Option<String>,
         /// Workspace the agent works in.
         #[arg(long)]
         workspace: WorkspaceId,
@@ -107,6 +115,9 @@ pub enum AgentCommand {
     Show { id: AgentId },
     /// Send a message to an agent.
     Send {
+        /// Reuse only with identical inputs to recover a receipt.
+        #[arg(long)]
+        request_id: Option<String>,
         id: AgentId,
         /// What to do when the agent is busy.
         #[arg(long, value_enum, default_value = "queue")]
@@ -312,10 +323,44 @@ async fn queue(client: &mut Client, command: QueueCommand, json: bool) -> CliRes
     Ok(())
 }
 
+#[derive(Subcommand)]
+pub enum ReceiptCommand {
+    /// Inspect a request without submitting it again.
+    Show { key: String },
+}
+
 pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     match command {
+        AgentCommand::Receipt {
+            command: ReceiptCommand::Show { key },
+        } => {
+            let r: Value = client
+                .call(
+                    dgc_protocol::methods::RECEIPT_SHOW,
+                    &serde_json::json!({"key":key}),
+                )
+                .await?;
+            if json {
+                write_line!("{}", output::escape_json_line(&r.to_string()))?;
+            } else {
+                for field in [
+                    "status",
+                    "operation",
+                    "agent_id",
+                    "turn_id",
+                    "message_id",
+                    "outcome",
+                    "created_at",
+                ] {
+                    if let Some(s) = r[field].as_str() {
+                        write_line!("{field}  {}", output::escape_line(s))?;
+                    }
+                }
+            }
+        }
         AgentCommand::Run {
+            request_id,
             workspace,
             provider,
             profile,
@@ -341,7 +386,16 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
                 parent_id: None,
                 mcp,
             };
-            let agent: Agent = client.call(AGENT_CREATE, &params).await?;
+            let agent: Agent = if let Some(key) = request_id {
+                client
+                    .call(
+                        dgc_protocol::methods::RECEIPT,
+                        &serde_json::json!({"operation":"run","key":key,"input":params}),
+                    )
+                    .await?
+            } else {
+                client.call(AGENT_CREATE, &params).await?
+            };
             warn_auto_approve(&agent);
             if json {
                 write_line!(
@@ -402,6 +456,7 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
             }
         }
         AgentCommand::Send {
+            request_id,
             id,
             behavior,
             text,
@@ -419,7 +474,16 @@ pub async fn run(command: AgentCommand, json: bool) -> CliResult<ExitCode> {
                 text,
                 behavior: behavior.into(),
             };
-            let result: Value = client.call(AGENT_SEND, &params).await?;
+            let result: Value = if let Some(key) = request_id {
+                client
+                    .call(
+                        dgc_protocol::methods::RECEIPT,
+                        &serde_json::json!({"operation":"send","key":key,"input":params}),
+                    )
+                    .await?
+            } else {
+                client.call(AGENT_SEND, &params).await?
+            };
             if json {
                 write_line!("{result}")?;
             } else {

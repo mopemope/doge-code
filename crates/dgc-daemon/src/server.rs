@@ -290,6 +290,7 @@ impl DaemonDispatcher {
             registered,
             RpcMethod::AgentCreate
                 | RpcMethod::AgentChild
+                | RpcMethod::Receipt
                 | RpcMethod::RunIntegrate
                 | RpcMethod::AgentQueue
                 | RpcMethod::AgentResume
@@ -351,6 +352,8 @@ impl DaemonDispatcher {
             | RpcMethod::ReviewNote
             | RpcMethod::TurnList
             | RpcMethod::RunCapacity
+            | RpcMethod::Receipt
+            | RpcMethod::ReceiptShow
             | RpcMethod::RunCompare
             | RpcMethod::RunIntegrate
             | RpcMethod::ReviewDiff

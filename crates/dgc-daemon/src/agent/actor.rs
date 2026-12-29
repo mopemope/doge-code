@@ -37,7 +37,7 @@ pub(super) enum Command {
         text: String,
         behavior: SendBehavior,
         only_idle: bool,
-        reply: oneshot::Sender<Result<SendOutcome, AgentError>>,
+        reply: oneshot::Sender<Result<super::receipt::Sent, AgentError>>,
     },
     Queue {
         action: super::queue::Action,
@@ -750,7 +750,18 @@ impl Actor {
                 let result = if only_idle && self.agent.state != AgentState::Idle {
                     Err(AgentError::state(self.agent.state))
                 } else {
-                    self.send(text, behavior).await
+                    self.send(text, behavior).await.map(|outcome| {
+                        let queued = outcome == SendOutcome::Queued;
+                        super::receipt::Sent {
+                            message_id: if queued {
+                                self.queue.back().and_then(|item| item.id.clone())
+                            } else {
+                                None
+                            },
+                            turn_id: if queued { None } else { self.active.clone() },
+                            outcome,
+                        }
+                    })
                 };
                 let _ = reply.send(result);
                 Flow::Continue

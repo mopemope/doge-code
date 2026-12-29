@@ -28,6 +28,7 @@ pub(crate) struct Runs {
     pub(super) workspaces: Arc<WorkspaceManager>,
     pub(super) scripts: Arc<ScriptManager>,
     pub(super) admission: tokio::sync::Mutex<()>,
+    pub(super) receipts: super::receipt::Locks,
     limit: usize,
     queue: mpsc::UnboundedSender<Ticket>,
 }
@@ -52,6 +53,7 @@ impl Runs {
             workspaces,
             scripts,
             queue,
+            receipts: Default::default(),
             limit,
             admission: tokio::sync::Mutex::new(()),
         });
@@ -247,6 +249,8 @@ impl Runs {
             RpcMethod::ReviewStatus => encode(&self.review_status(parse(params)?).await?),
             RpcMethod::ReviewNote => encode(&self.review_note(parse(params)?).await?),
             RpcMethod::TurnList => encode(&self.turn_list(parse(params)?)?),
+            RpcMethod::Receipt => self.submit(parse(params)?).await,
+            RpcMethod::ReceiptShow => self.receipt_show(parse(params)?),
             RpcMethod::RunCapacity => {
                 #[derive(serde::Deserialize)]
                 struct Query {

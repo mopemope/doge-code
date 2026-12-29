@@ -579,6 +579,32 @@ dgc runs wait "$RUN" --timeout 30m --json
 
 ## Agents
 
+### Recovering a lost response
+
+```sh
+dgc run --workspace "$WS" --provider claude --request-id build-42 "Build"
+dgc send "$AGENT" --request-id follow-42 "Check the change"
+dgc receipt show follow-42
+```
+
+IDs are optional, nonblank, up to 256 bytes and shared by regular run/send
+within one daemon state root. Parallel runs have their own namespace. Keep
+the original inputs and ID. An identical retry returns the same agent
+(current state) or original send result. Changing the input is rejected.
+Requests without an ID can be repeated intentionally. Upgrade the daemon
+first. Older daemons cannot accept these new RPCs.
+
+Receipts under `receipts/` retain IDs, input and key hashes, timestamps and
+acceptance results indefinitely, including after queue cancellation or agent
+purge. Use `receipt show` for historical results after purge. No prompt copy
+is stored there. Only user connections may submit or inspect receipts.
+`accepted` records dgc acceptance. Check the returned turn in logs or the
+message ID in `queue ls` for later progress. A queued outcome stays queued
+in this historical receipt even after cancellation. A rejected request needs
+a fresh ID. If the final write or provider response was lost, `unknown`
+prevents replay. Inspect the agent before deciding on a new request. This
+does not guarantee exactly-once delivery by a provider.
+
 - `run` and `send` accept `--file PATH` or `--file -` (standard input)
   in place of positional text. The file must contain nonempty UTF-8.
   Newlines are preserved. The encoded request must fit the 1 MiB frame.

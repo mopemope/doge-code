@@ -30,6 +30,8 @@ impl From<RpcMethod> for Access {
             | ScheduleUpdate
             | AgentChild
             | RunCapacity
+            | Receipt
+            | ReceiptShow
             | RunIntegrate
             | ReviewDiff
             | ReviewRequest
