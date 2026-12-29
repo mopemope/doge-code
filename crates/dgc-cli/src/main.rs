@@ -27,6 +27,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect, stage, commit and explicitly publish a task branch.
+    Publish {
+        #[command(subcommand)]
+        command: commands::delivery::publish::Command,
+    },
     /// Propose, inspect and approve a development plan.
     Plan {
         #[command(subcommand)]
@@ -153,6 +158,7 @@ async fn main() -> ExitCode {
                     | Command::Storage(_)
                     | Command::Status { storage: true }
                     | Command::Plan { .. }
+                    | Command::Publish { .. }
                     | Command::Dev(_)
                     | Command::Task { .. }
                     | Command::Project { .. }
@@ -170,6 +176,9 @@ async fn main() -> ExitCode {
     }
     let result = match cli.command {
         Some(Command::Plan { command }) => commands::workflow::plan::run(command, cli.json).await,
+        Some(Command::Publish { command }) => {
+            commands::delivery::publish::run(command, cli.json).await
+        }
         Some(Command::Dev(args)) => commands::dev::start(args, None, cli.json).await,
         Some(Command::Task { command }) => commands::dev::task(command, cli.json).await,
         None | Some(Command::Tui) => run_tui(cli.json).await,

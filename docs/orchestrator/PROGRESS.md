@@ -23,6 +23,8 @@
 
 ## 現在の作業
 
+- 2026-12-29 [M21](../superpowers/plans/2026-12-29-orchestrator-m19-m22.md) publish に管理ブランチの Git 操作、PR プレビューと作成、失敗・指摘の修正 Run、マージ後の整理を追加。実 GitHub 投稿を行うテストは用いず、偽 gh と一時 bare リポジトリで確認。レビュー指摘の親子 pathspec の誤追加と CI 待ちの指摘対応を修正、再レビュー済み。m21_ 1件、rust 1299件、guidance 40件成功。実プロバイダー・macOS 未実施。
+
 - 2026-12-29 [M20](../superpowers/plans/2026-12-29-orchestrator-m19-m22.md) task drive と plan apply --until-blocked を追加。再送は行わず、継続時は最新ターン、スナップショット、利用量を照合。レビューで判明した別の枝の失敗中に後続を開始する問題を daemon の事前評価で修正、再レビュー済み。3担当の再開を含む m20_ 5件、rust 1298件、guidance 40件成功。実プロバイダー・macOS 未実施。
 
 - 2026-12-29 [M19](../superpowers/plans/2026-12-29-orchestrator-m19-m22.md) 計画生成、承認、担当範囲、workflow の分離実行と親からの結果表示を追加。m19_ 2件成功。担当範囲は指示と事後確認。レビュー指摘の ID 衝突時の誤集約を保存済み digest の照合で修正、再レビュー済み。rust 1293件、guidance 40件成功。実プロバイダー・macOS 未実施。

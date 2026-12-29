@@ -228,3 +228,233 @@ fn m20_continuous_restart_does_not_admit_ready_sibling_after_failure() {
     assert_eq!(state["steps"][2]["status"], "ready");
     assert!(state["steps"][2]["run_id"].is_null());
 }
+
+#[test]
+fn m21_publish_literal_files_and_pinned_pr() {
+    let (a, s, path) = drive_setup("exit 0");
+    let task = s["task_id"].as_str().unwrap();
+    git(&path, &["config", "user.name", "Test"]);
+    git(&path, &["config", "user.email", "test@example.invalid"]);
+    git(&path, &["config", "commit.gpgsign", "false"]);
+    git(
+        &path,
+        &["remote", "add", "origin", "git@github.com:owner/repo.git"],
+    );
+    let status = || json(&a.run(&["--json", "publish", "status", task]));
+    let snap = |v: Value| v["snapshot"].as_str().unwrap().to_owned();
+    let before = snap(status());
+    fs::write(path.join("one"), "1").unwrap();
+    fs::write(path.join("two"), "2").unwrap();
+    let stage = |v: &str, p: &str| a.run(&["publish", "stage", task, "--snapshot", v, p]);
+    assert!(!stage(&before, "one").status.success());
+    assert!(!stage(&snap(status()), ".").status.success());
+    assert_success(&stage(&snap(status()), "one"));
+    let staged = status();
+    assert_eq!(staged["staged"], "one\n");
+    assert_eq!(staged["untracked"][0], "two");
+    assert_success(&a.run(&[
+        "publish",
+        "commit",
+        task,
+        "--snapshot",
+        &snap(staged),
+        "-m",
+        "first",
+    ]));
+    assert_eq!(status()["untracked"][0], "two");
+    assert_success(&stage(&snap(status()), "two"));
+    assert_success(&a.run(&[
+        "publish",
+        "commit",
+        task,
+        "--snapshot",
+        &snap(status()),
+        "-m",
+        "second",
+    ]));
+    let done = status();
+    let bin = a.env.dir.path().join("mock-gh");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("gh"),r#"#!/usr/bin/python3
+import json,sys,os
+b=os.environ["BRANCH"]
+head=os.environ["HEAD_SHA"]
+repo=dict(full_name="owner/repo")
+assert sys.argv[1:4]==["api","--hostname","github.com"]
+if "/git/ref/" in sys.argv[4]:
+ print(json.dumps(dict(ref="refs/heads/"+b,object=dict(sha=head))))
+else:
+ assert sys.argv[4:7]==["repos/owner/repo/pulls","-X","POST"]
+ assert "head="+b in sys.argv and "base=develop" in sys.argv
+ print(json.dumps(dict(number=12,head=dict(ref=b,sha=head,repo=repo),base=dict(ref="develop",repo=repo))))
+"#).unwrap();
+    fs::set_permissions(
+        bin.join("gh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+
+    let bare = a.env.dir.path().join("target.git");
+    git(a.env.dir.path(), &["init", "--bare", "-q", "target.git"]);
+    fs::write(
+        bin.join("git"),
+        r#"#!/usr/bin/python3
+import os,sys
+args=sys.argv[1:]
+if 'push' in args:
+ assert 'origin' in args and args[-1]==os.environ["HEAD_SHA"]+":refs/heads/"+os.environ["BRANCH"]
+ args[args.index("origin")]=os.environ["BARE"]
+os.execv("/usr/bin/git",["git"]+args)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(
+        bin.join("git"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let push = |repo: &str| {
+        a.env
+            .command(&[
+                "--json",
+                "publish",
+                "push",
+                task,
+                "--repo",
+                repo,
+                "--snapshot",
+                &snap(done.clone()),
+            ])
+            .env("BARE", &bare)
+            .env("HEAD_SHA", done["head"].as_str().unwrap())
+            .env("BRANCH", done["branch"].as_str().unwrap())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap()
+    };
+    assert!(!push("wrong/target").status.success());
+    assert_success(&push("owner/repo"));
+    git(
+        &bare,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{}", done["branch"].as_str().unwrap()),
+        ],
+    );
+    let pr = |extra: &[&str], sha: &str| {
+        a.env
+            .command(&[
+                "--json",
+                "publish",
+                "pr",
+                task,
+                "--repo",
+                "owner/repo",
+                "--base",
+                "develop",
+                "--title",
+                "work",
+            ])
+            .args(extra)
+            .env("HEAD_SHA", sha)
+            .env("BRANCH", done["branch"].as_str().unwrap())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap()
+    };
+    let data = json(&pr(&[], ""));
+    let approve = ["--approve", data["digest"].as_str().unwrap()];
+    assert!(!pr(&approve, "old").status.success());
+    let receipt = json(&pr(&approve, done["head"].as_str().unwrap()));
+    assert_eq!(receipt["pr"], 12);
+    assert!(
+        !pr(&approve, done["head"].as_str().unwrap())
+            .status
+            .success()
+    );
+    fs::write(bin.join("head"), done["head"].as_str().unwrap()).unwrap();
+    fs::write(bin.join("branch"), done["branch"].as_str().unwrap()).unwrap();
+
+    let _watch = delivery::watch(
+        &a,
+        "review",
+        &["--run", s["run_id"].as_str().unwrap(), "--draft"],
+    );
+    let fix = |scenario: &str, extra: &[&str]| {
+        json(
+            &a.env
+                .command(&[
+                    "--json",
+                    "publish",
+                    "fix",
+                    task,
+                    "--repo",
+                    "owner/repo",
+                    "--pr",
+                    "12",
+                    "--base",
+                    "develop",
+                    "--provider",
+                    "claude",
+                ])
+                .args(extra)
+                .env("SCENARIO", scenario)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap(),
+        )
+    };
+    assert!(
+        fix("red", &[])["draft"]
+            .as_str()
+            .unwrap()
+            .contains("external")
+    );
+    let pending = fix("review_pending", &[]);
+    assert!(pending["draft"].as_str().unwrap().contains("fix this"));
+    let preview = fix("review", &[]);
+    assert!(preview["draft"].as_str().unwrap().contains("fix this"));
+    let run = fix(
+        "review",
+        &["--approve", preview["digest"].as_str().unwrap()],
+    );
+    parallel_wait(&a, run["id"].as_str().unwrap(), &["succeeded"]);
+    let sha = done["head"].as_str().unwrap();
+    fs::write(bin.join("commit"), sha).unwrap();
+    let cleanup = |scenario: &str, extra: &[&str]| {
+        a.env
+            .command(&[
+                "--json",
+                "publish",
+                "cleanup",
+                task,
+                "--repo",
+                "owner/repo",
+                "--pr",
+                "12",
+                "--base",
+                "develop",
+                "--workflow",
+                "CI",
+            ])
+            .args(extra)
+            .env("SCENARIO", scenario)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap()
+    };
+    assert!(!cleanup("red", &["--archive", sha]).status.success());
+    assert_eq!(
+        json(&cleanup("merged", &[]))["candidates"][0]["archive_allowed"],
+        false
+    );
+    assert!(!cleanup("merged", &["--archive", sha]).status.success());
+    assert!(path.join("one").exists());
+    fs::rename(path.join("one"), path.join("old")).unwrap();
+    fs::create_dir(path.join("one")).unwrap();
+    fs::write(path.join("one/unrequested"), "extra").unwrap();
+    assert!(!stage(&snap(status()), "one").status.success());
+    assert!(!stage(&snap(status()), "one/unrequested").status.success());
+    assert_eq!(status()["staged"], "");
+}

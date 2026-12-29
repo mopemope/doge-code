@@ -213,6 +213,40 @@ For approved plans, `--until-blocked` advances ready dependencies until
 completion, timeout or a gate such as permission or failure. This option
 does not start repair loops on other tasks.
 
+### Publishing a task
+
+Use a stopped single-task run on its original `dgc/TASK` branch. These
+commands run locally. Keep other writers out of the checkout. Review
+`dgc diff AGENT` and refresh `publish status` after each change.
+
+```sh
+dgc publish status TASK
+dgc publish stage TASK --snapshot SNAPSHOT -- src/lib.rs
+dgc publish commit TASK --snapshot NEW_SNAPSHOT -m 'fix(parser): handle empty input'
+dgc publish push TASK --snapshot COMMITTED_SNAPSHOT --repo OWNER/REPO
+dgc publish pr TASK --repo OWNER/REPO --base develop --title 'Fix empty input'
+dgc publish fix TASK --repo OWNER/REPO --base develop --pr 12 --provider claude
+dgc publish cleanup TASK --repo OWNER/REPO --base develop --pr 12 --workflow CI
+```
+
+Stage takes literal changed files. Commit includes **all** staged changes.
+Normal Git hooks apply. Push requires a clean checkout and one matching
+GitHub origin push URL. It sends the pinned commit to the same branch
+without force, then checks the remote SHA via `gh`. Use your own authenticated
+Git and GitHub CLI. No credentials are passed to the daemon.
+
+PR and fix print previews first. Repeat the same command with
+`--approve DIGEST` to create a PR and link it to the run, or to start a
+separate repair task from the linked PR head for failed CI or unresolved
+review comments. Inspect the new task and integrate fixes explicitly.
+Use `delivery watch` to track the original PR. After a network error check
+GitHub before retrying. Creating a PR and saving its link are separate steps.
+
+After merge, fetch the merged commit first. Cleanup checks the specified
+push workflow and lists candidates. Repeat with `--archive MERGE_SHA` only
+for an allowed candidate. The recorded archive base still governs deletion.
+Changes beyond that base keep the worktree even if GitHub reports a merge.
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
