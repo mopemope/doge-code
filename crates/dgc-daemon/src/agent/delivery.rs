@@ -16,6 +16,7 @@ pub(crate) struct Link {
 }
 #[derive(Deserialize)]
 pub(super) struct Query {
+    checkout: Option<(dgc_protocol::ids::AgentId, String)>,
     run: Option<RunId>,
     link: Option<Link>,
     merge: Option<String>,
@@ -27,6 +28,7 @@ impl Runs {
         &self,
         Query {
             run,
+            checkout,
             link,
             merge,
             head,
@@ -41,6 +43,17 @@ impl Runs {
             return Err(RpcError::new(INVALID_STATE, "expected a parallel run"));
         }
         let store = &self.agents.shared.store;
+        if let Some((agent, snapshot)) = checkout {
+            let gate = self
+                .agents
+                .workspace_start_gate(&self.agents.get(&agent)?.workspace_id);
+            let _starts = gate.write().await;
+            let (_, (actual, _), _) = self.checked(&agent, &snapshot).await?;
+            if actual != id || link.is_some() || merge.is_some() || head.is_some() {
+                return Err(RpcError::new(INVALID_STATE, "checkout does not match run"));
+            }
+            return Ok(json!({"checked":true,"link":store.delivery(&id).map_err(unavailable)?}));
+        }
         if link.is_some() {
             let head = head.ok_or_else(|| RpcError::new(INVALID_STATE, "missing PR head"))?;
             let project = &record

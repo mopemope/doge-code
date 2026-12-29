@@ -223,7 +223,7 @@ pub async fn start(mut args: Dev, source: Option<AgentId>, json: bool) -> CliRes
     Ok(ExitCode::SUCCESS)
 }
 
-async fn find(
+pub(super) async fn find(
     c: &mut Client,
     id: &TaskId,
     mut cursor: Option<RunId>,
@@ -242,7 +242,7 @@ async fn find(
     }
 }
 
-async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value, u8)> {
+pub(super) async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value, u8)> {
     let a = t.attempts.last().ok_or("missing attempt")?;
     let id = &a.attempt.agent_id;
     let required = r

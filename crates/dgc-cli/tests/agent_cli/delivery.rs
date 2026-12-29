@@ -1,7 +1,7 @@
 use super::*;
 
 // Synthetic gh API responses. No network calls or real authentication.
-fn watch(a: &AgentEnv, scenario: &str, args: &[&str]) -> Output {
+pub(super) fn watch(a: &AgentEnv, scenario: &str, args: &[&str]) -> Output {
     let bin = a.env.dir.path().join("mock-gh");
     fs::create_dir_all(&bin).unwrap();
     let fake = bin.join("gh");
@@ -15,6 +15,7 @@ from pathlib import Path
 base=Path(sys.argv[0]).parent/'commit'
 if (base.parent/'head').exists(): head=(base.parent/'head').read_text()
 merge=base.read_text() if base.exists() else 'b'*40
+branch=(base.parent/'branch').read_text() if (base.parent/'branch').exists() else 'topic'
 merged=key=='merged'
 sha=merge if merged else head
 if key=='offline':
@@ -22,9 +23,9 @@ if key=='offline':
  sys.exit(2)
 if 'graphql' in args:
  threads=[]
- if key=='review':
+ if key in ('review','review_pending'):
   threads=[dict(isResolved=False,isOutdated=False,comments=dict(nodes=[dict(url='https://example.invalid/1',path='file.rs',body='fix this\x1b[2J')]))]
- p=dict(number=12,headRefName='topic',baseRefName='develop',headRefOid=head,state='MERGED' if merged else 'OPEN',mergeCommit=dict(oid=merge) if merged else None,reviewDecision=None,reviewThreads=dict(pageInfo=dict(hasNextPage=False),nodes=threads))
+ p=dict(number=12,headRefName=branch,baseRefName='develop',headRefOid=head,state='MERGED' if merged else 'OPEN',mergeCommit=dict(oid=merge) if merged else None,reviewDecision=None,reviewThreads=dict(pageInfo=dict(hasNextPage=False),nodes=threads))
  if key=='changed':
   marker=os.path.join(os.path.dirname(sys.argv[0]),'repeat')
   if os.path.exists(marker):p['headRefOid']='c'*40
@@ -32,11 +33,11 @@ if 'graphql' in args:
  data=[] if key=='malformed' else dict(data=dict(repository=dict(pullRequest=p)))
 elif 'actions/runs' in args:
  assert sha in args
- rows=[dict(id=1,workflow_id=2,run_number=1,run_attempt=1,name='CI',event='push' if merged else 'pull_request',head_sha=sha,head_branch='develop' if merged else 'topic',status='completed',conclusion='success',html_url='https://example.invalid/run')]
+ rows=[dict(id=1,workflow_id=2,run_number=1,run_attempt=1,name='CI',event='push' if merged else 'pull_request',head_sha=sha,head_branch='develop' if merged else branch,status='completed',conclusion='success',html_url='https://example.invalid/run')]
  rows[0]['check_suite_id']=99
  rows[0]['pull_requests']=[] if key=='unlinked' else [dict(number=12,base=dict(ref='main' if key=='different' else 'develop'),head=dict(sha=head))]
  if key=='mixed':rows.append(dict(rows[0],id=2,run_number=2,pull_requests=[]))
- if key=='missing':rows=[]
+ if key in ('missing','review_pending'):rows=[]
  if key=='rerun':rows.append(dict(rows[0],run_attempt=2,status='in_progress',conclusion=None))
  data=dict(total_count=len(rows),workflow_runs=rows)
 elif 'check-runs' in args:
