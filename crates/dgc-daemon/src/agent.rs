@@ -59,6 +59,7 @@ use tracing::{info, warn};
 mod actor;
 mod ledger;
 mod queue;
+mod receipt;
 pub(crate) mod review;
 pub(crate) mod runs;
 
@@ -947,6 +948,7 @@ enum PurgeStage {
 type PurgeStageHook = Box<dyn FnMut(PurgeStage) + Send>;
 
 enum LaunchSource<'a> {
+    Receipt(&'a AgentId, &'a TurnId),
     Handoff(&'a AgentId),
     IsolatedChild,
 }
@@ -1361,14 +1363,18 @@ impl AgentManager {
         let auto_approve = adapter
             .validate_mode(params.mode.as_deref())
             .map_err(AgentError::InvalidParams)?;
-        let (id, turn_id) = match &pending {
-            Some((b, _)) => (b.attempt.agent_id.clone(), b.attempt.turn_id.clone()),
-            None => (
-                AgentId::generate(),
-                reviewer
-                    .as_ref()
-                    .map_or_else(TurnId::generate, |r| r.link.reviewer_turn_id.clone()),
-            ),
+        let (id, turn_id) = if let Some(LaunchSource::Receipt(id, turn)) = &source {
+            ((*id).clone(), (*turn).clone())
+        } else {
+            match &pending {
+                Some((b, _)) => (b.attempt.agent_id.clone(), b.attempt.turn_id.clone()),
+                None => (
+                    AgentId::generate(),
+                    reviewer
+                        .as_ref()
+                        .map_or_else(TurnId::generate, |r| r.link.reviewer_turn_id.clone()),
+                ),
+            }
         };
         let (agent, answer) = {
             // Keep the source/parent check, initial writes and actor registration
@@ -1758,10 +1764,26 @@ impl AgentManager {
         closed: impl FnOnce() -> AgentError,
     ) -> Result<T, AgentError> {
         let (reply, answer) = oneshot::channel();
-        if sender.send(make(reply)).await.is_err() {
+        let command = make(reply);
+        let send = matches!(
+            command,
+            Command::Send {
+                only_idle: false,
+                ..
+            }
+        );
+        if sender.send(command).await.is_err() {
             return Err(closed());
         }
-        answer.await.unwrap_or_else(|_| Err(closed()))
+        answer.await.unwrap_or_else(|_| {
+            if send {
+                Err(AgentError::Provider(
+                    "send outcome unknown after actor exit".into(),
+                ))
+            } else {
+                Err(closed())
+            }
+        })
     }
 
     /// Error for an agent without an actor: its stored state, or not found.
@@ -1773,6 +1795,9 @@ impl AgentManager {
     }
 
     pub async fn send(&self, params: AgentSendParams) -> Result<SendOutcome, AgentError> {
+        self.send_detail(params).await.map(|r| r.outcome)
+    }
+    async fn send_detail(&self, params: AgentSendParams) -> Result<receipt::Sent, AgentError> {
         let AgentSendParams {
             agent_id,
             text,
@@ -1850,6 +1875,7 @@ impl AgentManager {
             },
         )
         .await
+        .map(|r| r.outcome)
     }
 
     /// Stop the running turn; pending permissions are cancelled and the agent

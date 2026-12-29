@@ -168,6 +168,7 @@ impl Store {
             WORKSPACES_DIR,
             AGENTS_DIR,
             RUNS_DIR,
+            "receipts",
             "checks",
             SCHEDULES_DIR,
             SCRIPT_TRUST_DIR,
@@ -537,6 +538,15 @@ impl Store {
 
     pub(crate) fn run_process(&self, id: &AgentId) -> Result<Option<RunProcess>, StoreError> {
         self.get(&self.process_dir(id)?, "run-process")
+    }
+
+    pub(crate) fn receipt<T: DeserializeOwned>(&self, hash: &str) -> Result<Option<T>, StoreError> {
+        let dir = self.state_dir.join("receipts");
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        self.get("receipts", hash)
+    }
+    pub(crate) fn save_receipt<T: Serialize>(&self, hash: &str, r: &T) -> Result<(), StoreError> {
+        self.put("receipts", hash, r)
     }
 
     pub(crate) fn put_run(&self, run: &dgc_protocol::run::Run) -> Result<(), StoreError> {
