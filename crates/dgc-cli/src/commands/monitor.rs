@@ -1,19 +1,18 @@
 //! Read-only observation. A successful RPC or an idle agent is not a turn result.
 use super::{CliResult, connect, stdout::write_line};
-use crate::output::{escape_json_line, escape_line, state_name};
-use dgc_client::{Client, list_agents, list_permissions};
+use crate::{
+    attention::{Report, collect, observe},
+    output::{escape_json_line, escape_line},
+};
+use dgc_client::Client;
 use dgc_protocol::{
-    event::{AgentEvent, EventKind, TurnOutcome},
     ids::{AgentId, AttemptId, RunId},
-    methods::{
-        AGENT_EVENTS, AGENT_GET, AgentEventsParams, AgentEventsQuery, AgentIdParams, RUN_LIST,
-        SCHEDULE_LIST, ScheduleListResult,
-    },
+    methods::{AGENT_GET, AgentIdParams, RUN_LIST},
     model::{Agent, AgentState},
-    run::{AttemptStatus, RunPage, Slot},
+    run::RunPage,
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, process::ExitCode, time::Duration};
+use std::{collections::HashSet, process::ExitCode, time::Duration};
 
 #[derive(clap::Args)]
 pub struct Wait {
@@ -43,77 +42,6 @@ pub(super) fn duration(s: &str) -> Result<Duration, &'static str> {
 
 /// Queue discards and permission cancellations can span multiple pages
 /// after completion. Do not cross a gap or an unfinished turn to find one.
-async fn latest_completion(client: &mut Client, id: &AgentId) -> CliResult<Option<AgentEvent>> {
-    let mut before = None;
-    loop {
-        let query = AgentEventsQuery {
-            page: AgentEventsParams {
-                agent_id: id.clone(),
-                since_seq: before.unwrap_or(0),
-                limit: 128,
-                tail: before.is_none().then_some(16),
-            },
-            reverse: before.is_some(),
-        };
-        let mut data: Value = client.call(AGENT_EVENTS, &query).await?;
-        let events: Vec<AgentEvent> = serde_json::from_value(data["events"].take())?;
-        if events.is_empty() {
-            return Ok(None);
-        }
-        for e in events.into_iter().rev() {
-            if e.agent_id != *id || before.is_some_and(|n| e.seq.checked_add(1) != Some(n)) {
-                return Ok(None);
-            }
-            before = Some(e.seq);
-            match e.kind {
-                EventKind::TurnCompleted { .. } => return Ok(e.turn_id.is_some().then_some(e)),
-                EventKind::TurnStarted
-                | EventKind::UserMessage { .. }
-                | EventKind::StateChanged {
-                    state: AgentState::Starting | AgentState::Running,
-                } => return Ok(None),
-                _ => {}
-            }
-        }
-        if before == Some(1) {
-            return Ok(None);
-        }
-    }
-}
-
-async fn observe(client: &mut Client, a: &Agent) -> CliResult<Value> {
-    let mut item =
-        json!({"agent_id":a.id,"state":a.state,"status":state_name(a.state),"at":a.created_at});
-    if matches!(
-        a.state,
-        AgentState::Idle | AgentState::Stopped | AgentState::Archived | AgentState::Failed
-    ) {
-        let event = latest_completion(client, &a.id).await?;
-        // Archiving changes the state but preserves the last session's error.
-        // Only a new session clears it.
-        let failed = a.state == AgentState::Failed
-            || (a.state == AgentState::Archived && a.last_error.is_some());
-        let result = match event.as_ref().map(|e| &e.kind) {
-            Some(EventKind::TurnCompleted { outcome, .. }) => match outcome {
-                TurnOutcome::Succeeded if !failed => "succeeded",
-                TurnOutcome::Succeeded | TurnOutcome::Failed => "failed",
-                // A late provider failure can invalidate the interrupt receipt.
-                TurnOutcome::Interrupted if failed => "needs_review",
-                TurnOutcome::Interrupted => "interrupted",
-                TurnOutcome::Unknown => "needs_review",
-            },
-            _ if failed => "failed",
-            _ => "needs_review",
-        };
-        item["status"] = json!(result);
-        if let Some(e) = event {
-            item["turn_id"] = json!(e.turn_id);
-            item["at"] = json!(e.at);
-        }
-    }
-    Ok(item)
-}
-
 pub async fn wait(args: Wait, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     let mut targets = Vec::new();
@@ -131,7 +59,9 @@ pub async fn wait(args: Wait, json: bool) -> CliResult<ExitCode> {
                 }
                 let id = serde_json::from_value(target["agent_id"].clone())?;
                 let agent: Agent = client.call(AGENT_GET, &AgentIdParams { id }).await?;
-                *target = observe(&mut client, &agent).await?;
+                *target = observe(&mut client, &agent)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             if let Some(reason) = decision(&targets, args.any) {
                 return Ok::<_, Box<dyn std::error::Error>>(reason);
@@ -262,118 +192,24 @@ fn report(reason: &str, targets: Vec<Value>, json: bool) -> CliResult<ExitCode> 
 
 pub async fn overview(attention: bool, storage: bool, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
-    let agents = list_agents(&mut client, Default::default()).await?;
-    let permissions = list_permissions(&mut client, None).await?;
-    let mut items = Vec::new();
-    for p in &permissions {
-        items.push(json!({"kind":crate::output::permission_kind(p.kind),"permission_id":p.id,"agent_id":p.agent_id,"at":p.created_at}));
-    }
-    let mut run_turns = HashMap::new();
-    let mut queued = 0;
-    let mut cursor = None;
-    let mut capacity = None;
-    loop {
-        let page: RunPage = client
-            .call(RUN_LIST, &json!({"id":cursor,"batch":true}))
-            .await?;
-        capacity.get_or_insert((page.slots_used, page.slot_limit));
-        if page
-            .older
-            .as_ref()
-            .zip(cursor.as_ref())
-            .is_some_and(|(next, prev)| next >= prev)
-        {
-            return Err("run cursor did not advance".into());
-        }
-        for run in page.run.into_iter().chain(page.more) {
-            for task in run.tasks {
-                let Some(view) = task.attempts.last() else {
-                    continue;
-                };
-                let a = &view.attempt;
-                if attention {
-                    run_turns.extend(
-                        task.attempts
-                            .iter()
-                            .map(|v| (v.attempt.agent_id.clone(), v.attempt.turn_id.clone())),
-                    );
-                }
-                let kind = match task.slot {
-                    Some(Slot::Resumed) => "resumed",
-                    Some(Slot::StopUnconfirmed) => "stop_unconfirmed",
-                    _ => match view.status {
-                        AttemptStatus::NeedsReview => "needs_review",
-                        AttemptStatus::Failed => "failed",
-                        AttemptStatus::Queued => {
-                            queued += 1;
-                            if page.slots_used >= page.slot_limit {
-                                "capacity"
-                            } else {
-                                "queued"
-                            }
-                        }
-                        _ => continue,
-                    },
-                };
-                items.push(json!({"kind":kind,"run_id":run.id,"agent_id":a.agent_id,"attempt_id":a.id,"failure_stage":a.failure_stage,"status":view.status}));
-            }
-        }
-        cursor = page.older;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    let (used, limit) = capacity.ok_or("missing run capacity")?;
-    let schedules: ScheduleListResult = client.call(SCHEDULE_LIST, &json!({})).await?;
-    for s in schedules.schedules {
-        if let Some(at) = s.last_issue_at {
-            items.push(json!({"kind":"schedule_issue","schedule_id":s.id,"consecutive":s.consecutive_issues,"at":dgc_daemon::time::format_rfc3339(i128::from(at)*1000)}));
-        }
-    }
+    let Report {
+        items,
+        agents,
+        pending,
+        used,
+        limit,
+        queued,
+    } = collect(&mut client, attention, false)
+        .await
+        .map_err(|e| e.to_string())?;
     if attention {
-        for a in &agents {
-            if matches!(
-                a.state,
-                AgentState::Idle | AgentState::Failed | AgentState::Stopped
-            ) {
-                let mut item = observe(&mut client, a).await?;
-                // A resume can fail before its first turn. With no turn ID,
-                // suppress idle resumes, but keep an actual session failure.
-                if let Some(original) = run_turns.get(&a.id)
-                    && item["turn_id"]
-                        .as_str()
-                        .map_or(a.state != AgentState::Failed, |id| id == original.as_str())
-                {
-                    continue;
-                }
-                if matches!(item["status"].as_str(), Some("failed" | "needs_review")) {
-                    item["kind"] = item["status"].clone();
-                    items.push(item);
-                }
-            }
-        }
-        items.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
         if json {
             write_line!("{}", escape_json_line(&json!({"items":items}).to_string()))?;
         } else if items.is_empty() {
             write_line!("No items need attention")?;
         } else {
             for row in items {
-                let fields = [
-                    "at",
-                    "kind",
-                    "agent_id",
-                    "permission_id",
-                    "run_id",
-                    "attempt_id",
-                    "failure_stage",
-                    "schedule_id",
-                ]
-                .into_iter()
-                .filter_map(|k| row[k].as_str())
-                .map(escape_line)
-                .collect::<Vec<_>>();
-                write_line!("{}", fields.join("  "))?;
+                write_line!("{}", format_item(&row))?;
             }
         }
     } else {
@@ -381,7 +217,7 @@ pub async fn overview(attention: bool, storage: bool, json: bool) -> CliResult<E
         let running = count(AgentState::Running) + count(AgentState::Starting);
         let idle = count(AgentState::Idle);
         let failed = count(AgentState::Failed);
-        let pending = permissions.len();
+
         let issues = items
             .iter()
             .filter(|i| i["kind"] == "schedule_issue")
@@ -442,4 +278,115 @@ fn storage_report(root: &std::path::Path) -> std::io::Result<Value> {
         report[name] = json!(size(&root.join(name), depth)?);
     }
     Ok(report)
+}
+
+fn format_item(row: &Value) -> String {
+    let fields = [
+        "at",
+        "kind",
+        "agent_id",
+        "permission_id",
+        "run_id",
+        "attempt_id",
+        "failure_stage",
+        "schedule_id",
+    ]
+    .into_iter()
+    .filter_map(|k| row[k].as_str())
+    .map(escape_line)
+    .collect::<Vec<_>>();
+    fields.join("  ")
+}
+
+#[derive(clap::Args)]
+pub struct Attention {
+    /// Poll for new items and successful completions.
+    #[arg(long)]
+    watch: bool,
+    /// Ring the terminal bell with new notices.
+    #[arg(long, requires = "watch", conflicts_with = "json")]
+    bell: bool,
+    #[arg(long,requires="watch",value_parser=duration)]
+    timeout: Option<Duration>,
+}
+
+#[derive(Default)]
+struct Changes {
+    previous: Option<HashSet<String>>,
+}
+impl Changes {
+    fn update(&mut self, items: Vec<Value>) -> Vec<Value> {
+        let mut now = HashSet::new();
+        let mut added = Vec::new();
+        for row in items {
+            let key = row.to_string();
+            if now.insert(key.clone())
+                && self
+                    .previous
+                    .as_ref()
+                    .map_or(row["kind"] != "completed", |seen| !seen.contains(&key))
+            {
+                added.push(row);
+            }
+        }
+        self.previous = Some(now);
+        added
+    }
+}
+
+pub async fn attention(args: Attention, json: bool) -> CliResult<ExitCode> {
+    if !args.watch {
+        return overview(true, false, json).await;
+    }
+    let client = connect().await?;
+    async fn stream(
+        mut client: Client,
+        mut changes: Changes,
+        bell: bool,
+        json: bool,
+    ) -> CliResult<()> {
+        loop {
+            let report = collect(&mut client, true, true)
+                .await
+                .map_err(|e| e.to_string())?;
+            let rows = changes.update(report.items);
+            if !rows.is_empty() && bell {
+                eprint!("\x07");
+            }
+            for row in rows {
+                if json {
+                    write_line!("{}", escape_json_line(&row.to_string()))?;
+                } else {
+                    write_line!("{}", format_item(&row))?;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+    let watch = stream(client, Changes::default(), args.bell, json);
+    if let Some(limit) = args.timeout {
+        if let Ok(result) = tokio::time::timeout(limit, watch).await {
+            result?;
+        }
+    } else {
+        watch.await?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[test]
+fn monitor_changes_deduplicate_and_notice_new_turns() {
+    let mut changes = Changes::default();
+    let rows = vec![
+        json!({"kind":"completed","turn_id":"a"}),
+        json!({"kind":"schedule_issue","consecutive":2}),
+        json!({"kind":"stop_unconfirmed"}),
+        json!({"kind":"needs_review"}),
+    ];
+    assert_eq!(changes.update(rows.clone()).len(), 3);
+    assert!(changes.update(rows.clone()).is_empty());
+    let mut next = rows;
+    next[0]["turn_id"] = json!("b");
+    next[1]["consecutive"] = json!(3);
+    assert_eq!(changes.update(next).len(), 2);
 }

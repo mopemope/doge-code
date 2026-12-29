@@ -390,9 +390,19 @@ dgc runs wait "$RUN" --timeout 30m --json
   A failed resume also appears if the provider stopped before the first
   follow-up turn. That failure has no turn ID.
   Timed rows are newest first.
-  In the tree, press `!` to browse pending requests and failed agents,
-  Up/Down to select and Enter to reveal the agent. The list is a snapshot.
-  Reopen it to refresh. Use `B` for Run details.
+  Press `!` in the tree for the same list. The TUI shows local requests
+  and failures while fetching the full snapshot on a separate connection.
+  Up/Down selects a row and Enter reveals its agent when available.
+  Reopen to refresh. Use `B` for Run details. A dot (`•`) in the tree
+  marks a completion or failure received in this TUI until you select
+  that agent outside a dialog. This does not acknowledge a permission.
+  [Terminal recording](docs/orchestrator/supervision-screen.txt).
+- `dgc attention --watch [--bell] [--timeout 30m]` polls every five seconds.
+  It reports current issues, then newly visible items and successful turns.
+  It suppresses unchanged rows and old completions on startup. Short-lived
+  events between polls can be missed. Output contains IDs and status metadata,
+  never prompts or permission bodies. `--json` emits one row per line and
+  excludes `--bell`. A disconnect ends the watcher.
   [Terminal recording](docs/orchestrator/attention-screen.txt).
 - `wait` checks the latest result when each agent settles. It waits for all
   by default (`--all`) or stops on a result with `--any`. Queued messages

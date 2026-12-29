@@ -873,7 +873,9 @@ pub enum PermissionNotice {
 pub enum Dialog {
     /// Stable snapshot: live events cannot move the row under the cursor.
     Attention {
-        rows: Vec<(AgentId, String)>,
+        rows: Vec<(Option<AgentId>, String)>,
+        loading: Option<dgc_protocol::ids::RunId>,
+        error: Option<String>,
         selected: usize,
     },
     Review(Box<super::review::Pane>),
@@ -1014,6 +1016,7 @@ pub struct AppState {
     pub size: (u16, u16),
     pub(super) focus_before_dialog: Focus,
     /// Permissions the user closed the dialog on; not reopened automatically.
+    pub(super) unread: HashSet<AgentId>,
     pub(super) dismissed: HashSet<PermissionId>,
     /// A snapshot has been requested and has yet to arrive.
     pub(super) snapshot_pending: bool,
@@ -1059,6 +1062,7 @@ impl Default for AppState {
             permission_details: HashMap::new(),
             size: (80, 24),
             focus_before_dialog: Focus::Tree,
+            unread: HashSet::new(),
             dismissed: HashSet::new(),
             snapshot_pending: false,
             snapshot_refresh_again: false,

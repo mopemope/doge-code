@@ -6,6 +6,9 @@
 //! `dgc-cli` has no library target, so the TUI sources are compiled into this
 //! test crate with `#[path]` (their own unit tests run here a second time).
 
+#[allow(dead_code)]
+#[path = "../src/attention.rs"]
+mod attention;
 mod common;
 
 #[allow(dead_code)]

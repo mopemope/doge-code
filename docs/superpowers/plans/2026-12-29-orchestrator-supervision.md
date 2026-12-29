@@ -48,11 +48,11 @@
 ### Task 3: 要対応一覧と通知
 
 対象は dgc-cli/src/commands/monitor.rs と tui/{backend,mod,state,update,render}.rs。CLI と TUI で要対応の判定処理を共有する。
-- [ ] monitor_ テストに結果不明・実行枠・スケジュール異常・重複通知の検査を追加。
-- [ ] 既存の attention の JSON を維持し、TUI の ! から同じ一覧を取得。対象への移動と承認操作を分離し、遅れた応答を捨てる。
-- [ ] 端末向けに明示起動の監視を追加。新規の入力待ち・失敗・完了・スキップを区別し、ID と状態だけを出力。再取得した同じ項目を繰り返し通知しない。
-- [ ] bash scripts/verify.sh test monitor_ と test permission_bell。偽プロバイダーによる TUI を記録。
-- [ ] feat(monitor) でコミット。
+- [x] monitor_ テストに結果不明・実行枠・スケジュール異常・重複通知の検査を追加。
+- [x] 既存の attention の JSON を維持し、TUI の ! から同じ一覧を取得。対象への移動と承認操作を分離し、遅れた応答を捨てる。
+- [x] 端末向けに明示起動の監視を追加。新規の入力待ち・失敗・完了・スキップを区別し、ID と状態だけを出力。再取得した同じ項目を繰り返し通知しない。
+- [x] bash scripts/verify.sh test monitor_ と test permission_bell。偽プロバイダーによる TUI を記録。
+- [x] feat(monitor) でコミット。
 
 ### Task 4: MCP のターン識別と複数待機
 

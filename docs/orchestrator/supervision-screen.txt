@@ -1,0 +1,65 @@
+┌ dgc ─────────────────────────────────┐┌ stream ──────────────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                                ││select an agent (↑↓, Enter) to see its stream                                                 │
+│  ▾ ws local                          ││                                                                                              │
+│    ○ claude Review demo              ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││           ┌Attention─────────────────────────────────────────────────────────────┐           │
+│                                      ││           │↑↓ select   Enter go to agent   Esc close                             │           │
+│                                      ││           │> failed           agt_01a2bfd624d774a2b1c4d6f5d3e1fb6c Review demo   │           │
+│                                      ││           └──────────────────────────────────────────────────────────────────────┘           │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      │└──────────────────────────────────────────────────────────────────────────────────────────────┘
+│                                      │┌ send: queue│steer│interrupt ─────────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                       │
+└──────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+
+┌ dgc ─────────────────────────────────┐┌ agt_…e1fb6┌ Review diff ─────────────────────────────────────────────────────────┐───────────┐
+│▾ demo                                ││[1] state: │agt_01a2bfd624d774a2b1c4d6f5d3e1fb6c   0 drafts                       │           │
+│  ▾ ws local                          ││[2] user (q│↑↓ row ←→ pan [ ] pages  c comment  u undo  v verify  s send  R reload│           │
+│    ○ claude Review demo              ││[3] turn st│› Page 2 of 2                                                         │           │
+│                                      ││[4] state: │  Base a3682d35c2640017adf279069b04d1ed4fe12f27 → a3682d35c2640017adf…│           │
+│                                      ││[5] error: │  ── Committed ──                                                     │           │
+│                                      ││[6] turn fa│  ── Staged ──                                                        │           │
+│                                      ││[7] state: │  ── Unstaged ──                                                      │           │
+│                                      ││           │  +example line 01219                                                 │           │
+│                                      ││           │  +example line 01220                                                 │           │
+│                                      ││           │  +example line 01221                                                 │           │
+│                                      ││           │  +example line 01222                                                 │           │
+│                                      ││           │  +example line 01223                                                 │           │
+│                                      ││           │  +example line 01224                                                 │           │
+│                                      ││           │  +example line 01225                                                 │           │
+│                                      ││           │  +example line 01226                                                 │           │
+│                                      ││           │  +example line 01227                                                 │           │
+│                                      ││           │  +example line 01228                                                 │           │
+│                                      ││           │  +example line 01229                                                 │           │
+│                                      ││           │  +example line 01230                                                 │           │
+│                                      ││           │  +example line 01231                                                 │           │
+│                                      ││           │  +example line 01232                                                 │           │
+│                                      ││           │  +example line 01233                                                 │           │
+│                                      ││           │  +example line 01234                                                 │           │
+│                                      ││           │  +example line 01235                                                 │           │
+│                                      ││           │  +example line 01236                                                 │           │
+│                                      ││           │  +example line 01237                                                 │           │
+│                                      │└───────────│  +example line 01238                                                 │───────────┘
+│                                      │┌ send: queu│  +example line 01239                                                 │───────────┐
+│                                      ││> press i t│  +example line 01240                                                 │           │
+└──────────────────────────────────────┘└───────────└──────────────────────────────────────────────────────────────────────┘───────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0

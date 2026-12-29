@@ -3508,3 +3508,16 @@ fn queue_control_legacy_ids_survive_and_release_once() {
     assert_eq!(list()["count"], 0);
     assert!(!a.run(&["queue", "release", &id]).status.success());
 }
+
+#[test]
+fn monitor_watch_reports_once_without_replying_or_exposing_text() {
+    let (a, id, p) = start_permission_relay("claude_permit_question");
+    let output = a.run(&["attention", "--watch", "--timeout", "1s", "--json"]);
+    assert_success(&output);
+    let lines = stdout(&output);
+    assert_eq!(lines.lines().count(), 1);
+    let row: Value = serde_json::from_str(&lines).unwrap();
+    assert_eq!(row["permission_id"], p["id"]);
+    assert!(!lines.contains("Request permission"));
+    assert_eq!(a.wait_permission(&id)["id"], p["id"]);
+}

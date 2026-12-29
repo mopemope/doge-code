@@ -28,6 +28,51 @@ use crate::output::escape_line;
 pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
     let mut fx = Vec::new();
     match event {
+        AppEvent::Attention(token, result) => {
+            if let Some(Dialog::Attention {
+                rows,
+                selected,
+                loading,
+                error,
+            }) = &mut state.dialog
+                && loading.as_ref() == Some(&token)
+            {
+                *loading = None;
+                match result {
+                    Err(message) => *error = Some(escape_line(&message)),
+                    Ok(items) => {
+                        let prior = rows.get(*selected).and_then(|(id, _)| id.clone());
+                        *rows = items
+                            .into_iter()
+                            .map(|item| {
+                                let id = item["agent_id"]
+                                    .as_str()
+                                    .and_then(|s| s.parse::<AgentId>().ok());
+                                let kind = escape_line(item["kind"].as_str().unwrap_or("unknown"));
+                                let target = id
+                                    .as_ref()
+                                    .map(AgentId::as_str)
+                                    .or_else(|| item["schedule_id"].as_str())
+                                    .unwrap_or("-");
+                                let detail = id
+                                    .as_ref()
+                                    .and_then(|id| state.tree.agent(id))
+                                    .map(|a| escape_line(&a.title))
+                                    .or_else(|| {
+                                        item["consecutive"].as_u64().map(|n| format!("x{n}"))
+                                    })
+                                    .unwrap_or_default();
+                                let line = format!("{kind:16} {} {detail}", escape_line(target));
+                                (id, line)
+                            })
+                            .collect();
+                        *selected = prior
+                            .and_then(|id| rows.iter().position(|r| r.0.as_ref() == Some(&id)))
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        }
         AppEvent::Key(key) => on_key(state, key, &mut fx),
         AppEvent::Snapshot {
             projects,
@@ -42,6 +87,7 @@ pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 }
             }
             state.tree.replace(projects, workspaces, agents);
+            state.unread.retain(|id| state.tree.agent(id).is_some());
             if !state.permissions_ready && !state.snapshot_refresh_again {
                 state.rearm_permission();
                 state.permissions_ready = true;
@@ -115,6 +161,11 @@ fn settle(state: &mut AppState, fx: &mut Vec<Effect>) {
         && let Some(agent_id) = state.selected_agent_id()
     {
         state.bind_draft(&agent_id);
+    }
+    if state.dialog.is_none()
+        && let Some(id) = state.selected_agent_id()
+    {
+        state.unread.remove(&id);
     }
     let wanted = state.stream_agent_id();
     if state.stream.agent_id() != wanted.as_ref() {
@@ -241,6 +292,18 @@ fn on_connection(state: &mut AppState, connection: ConnectionState, fx: &mut Vec
         request_snapshot(state, fx, false);
         catch_up_selected(state, fx);
     } else {
+        if let Some(Dialog::Attention {
+            loading,
+            error,
+            rows,
+            selected,
+        }) = &mut state.dialog
+        {
+            *loading = None;
+            *error = Some("Disconnected. Reopen to refresh.".into());
+            rows.clear();
+            *selected = 0;
+        }
         state.snapshot_pending = false;
         state.snapshot_refresh_again = false;
         state.ticks_since_snapshot = 0;
@@ -284,6 +347,15 @@ fn on_agent_event(state: &mut AppState, event: AgentEvent, fx: &mut Vec<Effect>)
         request_snapshot(state, fx, false);
     }
     track_rate_limit(state, &event);
+    if matches!(
+        event.kind,
+        EventKind::TurnCompleted { .. }
+            | EventKind::StateChanged {
+                state: AgentState::Failed
+            }
+    ) {
+        state.unread.insert(event.agent_id.clone());
+    }
     match &event.kind {
         EventKind::StateChanged { state: agent_state } => {
             state.tree.set_agent_state(&event.agent_id, *agent_state);
@@ -820,10 +892,17 @@ fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
                         .map(|a| escape_line(&a.title))
                         .unwrap_or_default();
                     let line = format!("{label:9} {id}  {name}");
-                    (id, line)
+                    (Some(id), line)
                 })
                 .collect();
-            state.open_dialog(Dialog::Attention { rows, selected: 0 });
+            let token = dgc_protocol::ids::RunId::generate();
+            fx.push(Effect::LoadAttention(token.clone()));
+            state.open_dialog(Dialog::Attention {
+                rows,
+                selected: 0,
+                loading: Some(token),
+                error: None,
+            });
         }
         'B' => state.open_dialog(Dialog::Runs(Box::new(super::runs::Browser::new(
             cursor_project(state),
@@ -1112,13 +1191,13 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
 fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match &state.dialog {
         Some(Dialog::Attention { .. }) => {
-            if let Some(Dialog::Attention { rows, selected }) = &mut state.dialog {
+            if let Some(Dialog::Attention { rows, selected, .. }) = &mut state.dialog {
                 match key.key {
                     Key::Esc => state.close_dialog(),
                     Key::Up => *selected = selected.saturating_sub(1),
                     Key::Down => *selected = (*selected + 1).min(rows.len().saturating_sub(1)),
                     Key::Enter => {
-                        let target = rows.get(*selected).map(|(id, _)| id.clone());
+                        let target = rows.get(*selected).and_then(|(id, _)| id.clone());
                         state.close_dialog();
                         if let Some(id) = target
                             && state.tree.agent(&id).is_some()
@@ -3294,6 +3373,50 @@ mod tests {
         // ...but `p` brings it back.
         press(&mut f.state, 'p');
         assert!(matches!(f.state.dialog, Some(Dialog::Permission { .. })));
+    }
+
+    #[test]
+    fn monitor_attention_refresh_ignores_closed_dialog_and_shows_schedule() {
+        let mut f = Fixture::new();
+        let open = |state: &mut AppState| {
+            let effects = press(state, '!');
+            effects
+                .into_iter()
+                .find_map(|e| match e {
+                    Effect::LoadAttention(id) => Some(id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let old = open(&mut f.state);
+        press_key(&mut f.state, Key::Esc);
+        let current = open(&mut f.state);
+        update(&mut f.state, AppEvent::Attention(old, Err("late".into())));
+        assert!(matches!(
+            f.state.dialog,
+            Some(Dialog::Attention {
+                loading: Some(_),
+                ..
+            })
+        ));
+        update(
+            &mut f.state,
+            AppEvent::Attention(
+                current,
+                Ok(vec![
+                    serde_json::json!({"kind":"schedule_issue","consecutive":2,"schedule_id":"sched"}),
+                    serde_json::json!({"kind":"needs_review","agent_id":f.a2.id}),
+                ]),
+            ),
+        );
+        let Some(Dialog::Attention { rows, .. }) = &f.state.dialog else {
+            panic!("missing attention")
+        };
+        assert!(rows[0].1.contains("x2"));
+        assert_eq!(rows[1].0, Some(f.a2.id.clone()));
+        press_key(&mut f.state, Key::Down);
+        press_key(&mut f.state, Key::Enter);
+        assert_eq!(f.state.selected_agent_id(), Some(f.a2.id));
     }
 
     #[test]
