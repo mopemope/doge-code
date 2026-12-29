@@ -358,8 +358,8 @@ first. Starting a script replaces its own previous result immediately.
 Every row is compared against the current checkout. A passing latest check
 does not clear another script's failure. In `--json diff`, `verification`
 and `evidence` describe the latest launch, and `checks` has one summary
-per retained script. This is a history of observed checks, not a required
-test suite.
+per retained script. The history covers only the scripts you ran.
+[Example with two checks](docs/orchestrator/supervision-screen.txt).
 
 **Independent review.** Run
 `dgc review request AGENT --provider codex --snapshot HASH`
@@ -376,7 +376,9 @@ attachment or the original transcript. It uses Codex `read-only` or
 Claude `plan`, with the provider's own settings and permissions. The worktree
 is shared and can change. Review the provider's requests before responding.
 The daemon rechecks the snapshot after provider initialization, before
-sending. No review is forwarded automatically or counted as verification.
+sending. During that review it refuses follow-up messages, including steering
+and interrupt-and-send. You can still respond to requests or interrupt the turn.
+No review is forwarded automatically or counted as verification.
 
 **Feedback.** On a patch row press `c`, type a note and press Enter to
 keep it locally. Use `u` to undo the last note, `s` to preview all notes,
@@ -566,6 +568,8 @@ across another daemon restart. With a held queue the agent refuses new
 messages. Inspect and cancel individual entries or use `dgc queue release AGENT`
 while idle to send the first message and drain the rest on subsequent turns.
 An empty queue needs no release. Run admission still requires an empty queue.
+Held queues use file version 2 so older daemons reject them on resume.
+Release or cancel held input before downgrading. Ordinary queues keep version 1.
 
 Before sending a new turn, dgc records the input and turn ID. This includes
 an immediate send, an interrupt replacement and review feedback. An idle

@@ -319,7 +319,12 @@ impl Changes {
         let mut now = HashSet::new();
         let mut added = Vec::new();
         for row in items {
-            let key = row.to_string();
+            // One completion may be observed first as idle, then stopped.
+            let key = if row["kind"] == "completed" {
+                json!(["completed", row["agent_id"], row["turn_id"]]).to_string()
+            } else {
+                row.to_string()
+            };
             if now.insert(key.clone())
                 && self
                     .previous
@@ -389,4 +394,19 @@ fn monitor_changes_deduplicate_and_notice_new_turns() {
     next[0]["turn_id"] = json!("b");
     next[1]["consecutive"] = json!(3);
     assert_eq!(changes.update(next).len(), 2);
+}
+
+#[test]
+fn monitor_changes_same_completion_while_stopping_rings_once() {
+    let mut changes = Changes::default();
+    let _ = changes.update(vec![]);
+    let completion = |agent: &str, state: &str| json!({"kind":"completed","agent_id":agent,"turn_id":"a","state":state});
+    assert_eq!(changes.update(vec![completion("alpha", "idle")]).len(), 1);
+    assert_eq!(
+        changes.update(vec![
+            completion("alpha", "stopped"),
+            completion("beta", "idle")
+        ]),
+        vec![completion("beta", "idle")]
+    );
 }

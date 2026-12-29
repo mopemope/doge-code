@@ -23,6 +23,9 @@
 
 ## 現在の作業
 
+- 2026-12-29 監督改善の最終レビュー対応。単一ファイル表示で開始行が省略されるケース、レビュー中の別指示混入、完了後の自動停止による通知重複を再現し、修正。保留キューは旧版での自動送信も防止。偽プロバイダーの [端末記録](supervision-screen.txt) に失敗・成功の併記を追加。
+  - Linux、Rust 1.99.0、実 CLI を PATH から外し、bash scripts/verify.sh test の run_review（12件）、monitor_changes（2件）、queue（35件）成功。途中で再ビルドと重なった全体実行で夏時間テストの自己起動が ENOENT。単独再実行と最終版の cargo fmt --all、bash scripts/verify.sh rust（fmt、Clippy、1,231件成功、補助3件は通常対象外）、guidance（40件）、tui-deps を確認。実サービスと macOS は未検証。
+
 - 2026-12-29 監督改善5件の統合検証。Linux で Rust 1.99.0、実 CLI なしの PATH、RUST_TEST_THREADS=2。cargo fmt --all、bash scripts/verify.sh rust（fmt、Clippy、1,229件）、guidance（40件）、tui-deps が成功。マージ #203〜222 を一時複製で再生し、全ページの連結、ファイル一覧、各変更の先頭・末尾ファイルの内容と先頭行番号が Git と一致。実サービスと macOS は未検証。導入時は protocol 11 にそろえて daemon を再起動。
 
 - 2026-12-29 `codex/orchestrator-supervision` [監督改善計画](../superpowers/plans/2026-12-29-orchestrator-supervision.md) 5/5 独立したレビューと検証結果の一覧。
@@ -295,6 +298,8 @@
 | 最終修正 | 子の既定モード、モデル検証、Codex elicitation と MCP 内部エラーの応答 | 完了 | `fix: pin sub-agent modes and tighten MCP edges` |
 
 ## 決定事項
+
+- 2026-12-29 保留を含むキューは v2。v1 の読み手が追加フィールドを無視して未確認の指示を送信することを防ぐ。通常キューと解放後は v1 を維持。単一ターンの独立レビューは Run の枠を使用しない別会話とし、元の未コミット変更も読める同じ worktree で起動する。Codex は read-only、Claude は plan。作業ツリーの隔離はなく、利用者が許可を判断する。検証の一覧は同じターンで最大32スクリプトの直近実行で、最新1件の判定を従来のフィールドに残す。
 
 - 2026-12-29 監督改善の通信変更にプロトコル11を使用。差分は各区分8 MiBまで全体を取得して照合し、24 KiBずつ返す。省略時に操作不可とする条件、未追跡の内容上限、既存の完全なハッシュ計算を維持。ページ間の履歴は保存せず再取得する。
 

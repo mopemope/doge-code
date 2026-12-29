@@ -63,3 +63,36 @@ daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
 │                                      ││> press i t│  +example line 01240                                                 │           │
 └──────────────────────────────────────┘└───────────└──────────────────────────────────────────────────────────────────────┘───────────┘
 daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+
+┌ dgc ─────────────────────────────────┐┌ stream ──────────────────────────────────────────────────────────────────────────────────────┐
+│▾ demo                                ││select an agent (↑↓, Enter) to see its stream                                                 │
+│  ▾ ws dgc/task_01a2bfdfe7d775238c67a…││                                                                                              │
+│    ■ claude Check output             ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││           ┌ Review diff ─────────────────────────────────────────────────────────┐           │
+│                                      ││           │agt_01a2bfdfe7d775238c67ab1941f94434   0 drafts                       │           │
+│                                      ││           │↑↓ row ←→ pan [ ] pages  c comment  u undo  v verify  s send  R reload│           │
+│                                      ││           │› Turn turn_01a2bfdfe7d775238c67ab1a1878f774  Succeeded               │           │
+│                                      ││           │  Tokens  input unknown  output 1  total unknown                      │           │
+│                                      ││           │  Checks  unit passed, lint failed                                    │           │
+│                                      ││           │  Latest verification  passed                                         │           │
+│                                      ││           │  unit  linux x86_64 /bin/sh  exit 0  signal -                        │           │
+│                                      ││           │  cwd  /tmp/dgc-shot-0f138zhf/state/data/worktrees/demo-a294672e8262/…│           │
+│                                      ││           │  command  exit 0                                                     │           │
+│                                      ││           │  Model report (unverified)  pong                                     │           │
+│                                      ││           │  Base c5434192b9125f81f940ed72648f0ceb4ef6ff5b → c5434192b9125f81f94…│           │
+│                                      ││           │  ── Committed ──                                                     │           │
+│                                      ││           │  ── Staged ──                                                        │           │
+│                                      ││           │  ── Unstaged ──                                                      │           │
+│                                      ││           │  ── Untracked ──                                                     │           │
+│                                      ││           │  dgc.json                                                            │           │
+│                                      ││           └──────────────────────────────────────────────────────────────────────┘           │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      ││                                                                                              │
+│                                      │└──────────────────────────────────────────────────────────────────────────────────────────────┘
+│                                      │┌ send: queue│steer│interrupt ─────────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                       │
+└──────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0

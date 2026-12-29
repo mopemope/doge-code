@@ -211,7 +211,7 @@ pub async fn diff(args: DiffArgs, json: bool) -> CliResult<ExitCode> {
             write_line!("{line}")?;
         }
         for (i, section) in Section::ALL.into_iter().enumerate() {
-            if d.pages > 1 {
+            if d.pages > 1 || d.first_rows[i] != 1 {
                 write_line!("\n{} (from row {})", section.label(), d.first_rows[i])?;
             } else {
                 write_line!("\n{}", section.label())?;

@@ -3456,6 +3456,8 @@ fn run_review_file_filter_keeps_global_rows_and_snapshot() {
     assert_eq!(names["diff"]["staged"], "a\nb name\n");
     let file = json(&a.run(&["diff", &agent, "--file", "b name", "--json"]));
     assert_eq!(file["diff"]["first_rows"][1], 8);
+    let human = stdout(&a.run(&["diff", &agent, "--file", "b name"]));
+    assert!(human.contains("Staged (from row 8)"), "{human}");
     assert!(
         file["diff"]["staged"]
             .as_str()
@@ -3532,7 +3534,7 @@ fn queue_control_legacy_ids_survive_and_release_once() {
         .join(&id)
         .join("queue.json");
     fs::write(
-        path,
+        &path,
         r#"{"version":1,"items":[{"behavior":"queue","text":"later"}]}"#,
     )
     .unwrap();
@@ -3542,9 +3544,17 @@ fn queue_control_legacy_ids_survive_and_release_once() {
     assert_success(&a.run(&["resume", &id, "--hold-queue"]));
     a.wait_state(&id, "idle");
     assert_eq!(list()["items"], old["items"]);
+    let stored = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    // Older daemons ignore extra item fields and resume every v1 queue.
+    assert_eq!(
+        stored()["version"],
+        2,
+        "v1 would send held messages on downgrade"
+    );
     assert_success(&a.run(&["queue", "release", &id]));
     a.wait_state(&id, "idle");
     assert_eq!(list()["count"], 0);
+    assert_eq!(stored()["version"], 1);
     assert!(!a.run(&["queue", "release", &id]).status.success());
 }
 
@@ -3680,4 +3690,41 @@ fn run_review_request_cross_provider_uses_fresh_read_only_codex() {
     assert_eq!(record["outcome"], "succeeded");
     assert_eq!(record["provider"], "codex");
     assert_eq!(record["matches_snapshot"], true);
+}
+
+#[test]
+fn run_review_request_refuses_followup_input_while_permission_is_pending() {
+    let (a, agent, _, _) = review_checkout();
+    write_wrapper(
+        &a.env.dir.path().join("bin"),
+        "claude",
+        CLAUDE_VERSION,
+        &scenario("claude_permission"),
+    );
+    let report = review_diff(&a, &agent);
+    let request = json(&a.run(&[
+        "--json",
+        "review",
+        "request",
+        &agent,
+        "--provider",
+        "claude",
+        "--snapshot",
+        report["diff"]["snapshot"].as_str().unwrap(),
+    ]));
+    let id = request["agent_id"].as_str().unwrap();
+    let p = a.wait_permission(id);
+    for behavior in ["queue", "steer", "interrupt"] {
+        let sent = a.run(&["send", id, "--behavior", behavior, "unrelated task"]);
+        assert!(
+            !sent.status.success() && stderr(&sent).contains("single_turn_attempt"),
+            "{behavior} {} {}",
+            stdout(&sent),
+            stderr(&sent)
+        );
+        assert_eq!(a.wait_permission(id)["id"], p["id"]);
+    }
+    assert_success(&a.run(&["permit", "allow", p["id"].as_str().unwrap()]));
+    a.wait_state(id, "stopped");
+    assert!(!stdout(&a.run(&["logs", id])).contains("unrelated task"));
 }

@@ -232,6 +232,15 @@ pub(super) async fn run_actor(
         }
     };
     let mut actor = Actor {
+        // Independent reviewers own no run slot, but their first answer must
+        // remain attributable to exactly the review that the user requested.
+        independent_review: matches!(
+            &start,
+            Start::Create {
+                review_guard: Some(_),
+                ..
+            }
+        ),
         binding,
         active,
         generation: Arc::new(()),
@@ -384,6 +393,7 @@ fn end_turn(
 const OUTCOME_WRITE_FAILED: &str = "could not record turn outcome; review required before resuming";
 
 struct Actor {
+    independent_review: bool,
     active: Option<TurnId>,
     binding: Option<Binding>,
     generation: Arc<()>,
@@ -761,7 +771,7 @@ impl Actor {
         text: String,
         behavior: SendBehavior,
     ) -> Result<SendOutcome, AgentError> {
-        if self.binding.is_some() {
+        if self.binding.is_some() || self.independent_review {
             return Err(AgentError::InvalidState {
                 state: "single_turn_attempt".into(),
             });

@@ -78,6 +78,8 @@ use crate::time::{now_rfc3339, parse_rfc3339, rfc3339_before_at};
 pub const EVENTS_CHANNEL_CAPACITY: usize = 1024;
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const QUEUE_VERSION: u32 = 1;
+// A v1-only reader ignores new item fields and would silently send held input.
+const HELD_QUEUE_VERSION: u32 = 2;
 const QUEUE_FILE: &str = "queue.json";
 /// Most event log handles kept open for agents that are not live (read
 /// through `events_page`), beyond the handles of live agents.
@@ -256,12 +258,19 @@ fn read_queue(path: &Path) -> Result<VecDeque<QueueItem>, AgentError> {
     file.read_to_end(&mut bytes).map_err(read_error)?;
     let parsed: QueueFile = serde_json::from_slice(&bytes)
         .map_err(|e| storage(format_args!("invalid {}: {e}", path.display())))?;
-    if parsed.version != QUEUE_VERSION {
+    if !matches!(parsed.version, QUEUE_VERSION | HELD_QUEUE_VERSION) {
         return Err(storage(format_args!(
             "{} has unsupported version {}",
             path.display(),
             parsed.version
         )));
+    }
+    if parsed
+        .items
+        .iter()
+        .any(|item| item.held != (parsed.version == HELD_QUEUE_VERSION))
+    {
+        return Err(storage("inconsistent queue hold state"));
     }
     Ok(parsed.items)
 }
@@ -290,7 +299,11 @@ fn save_queue(path: &Path, items: &VecDeque<QueueItem>) -> Result<(), AgentError
         ensure_private_dir(dir).map_err(storage)?;
     }
     let bytes = serde_json::to_vec(&QueueFileRef {
-        version: QUEUE_VERSION,
+        version: if items.front().is_some_and(|i| i.held) {
+            HELD_QUEUE_VERSION
+        } else {
+            QUEUE_VERSION
+        },
         items,
     })
     .map_err(storage)?;
