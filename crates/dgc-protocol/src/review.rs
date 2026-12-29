@@ -39,6 +39,9 @@ pub struct Diff {
     pub staged: String,
     pub unstaged: String,
     pub untracked: Vec<String>,
+    /// Small UTF-8 untracked file explicitly requested by literal name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
     pub truncated: bool,
     /// Absent when Git output or untracked content cannot be fully checked.
     pub snapshot: Option<String>,
@@ -256,6 +259,9 @@ pub struct ReviewStatus {
     pub model_report: Option<String>,
     pub reviews: Vec<IndependentReview>,
     pub reviews_incomplete: bool,
+    /// Older records were omitted after the newest reviews were read successfully.
+    #[serde(default)]
+    pub reviews_truncated: bool,
     pub findings: Option<Vec<Finding>>,
     pub open_findings: usize,
     pub checks: Vec<CheckSummary>,

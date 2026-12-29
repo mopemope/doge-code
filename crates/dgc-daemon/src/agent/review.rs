@@ -186,7 +186,7 @@ impl Runs {
             .as_deref()
             .or(ws.base_ref.as_deref())
             .unwrap_or("HEAD");
-        let diff = diff::capture(&ws, base, p.stat).await?;
+        let diff = diff::capture_preview(&ws, base, p.stat, p.file.as_deref()).await?;
         let mut result = Review {
             diff,
             turn_id: None,

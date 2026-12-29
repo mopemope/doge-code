@@ -170,6 +170,7 @@ impl Runs {
             .map_or((None, None), |(id, o)| (Some(id), o));
         let mut reviews = Vec::new();
         let mut reviews_incomplete = false;
+        let mut reviews_truncated = false;
         // Workspaces can contain unrelated agents. Only an explicit persisted
         // link to this exact attempt identifies an independent reviewer.
         for agent in agents
@@ -185,7 +186,7 @@ impl Runs {
                 }
             };
             if reviews.len() >= if compact { 1 } else { 16 } {
-                reviews_incomplete = true;
+                reviews_truncated = true;
                 break;
             }
             let matches = review.diff.snapshot.as_ref() == Some(&link.snapshot)
@@ -212,6 +213,7 @@ impl Runs {
                 model_report: report,
                 reviews,
                 reviews_incomplete,
+                reviews_truncated,
                 open_findings: findings.iter().filter(|entry| !entry.resolved).count(),
                 findings: (!compact).then_some(findings),
                 checks: review.checks,

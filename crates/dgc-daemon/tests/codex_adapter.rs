@@ -63,6 +63,7 @@ fn fake_adapter(name: &str) -> CodexAdapter {
 
 fn spec(dir: &TempDir, mode: Option<&str>, resume: Option<&str>) -> AgentSpec {
     AgentSpec {
+        effort: None,
         agent_id: AgentId::generate(),
         cwd: dir.path().to_path_buf(),
         model: Some(MODEL.to_owned()),
@@ -1854,4 +1855,56 @@ async fn codex_missing_binary_fails_agent() {
         "{last_error}"
     );
     assert!(!h.error_messages(&agent.id).is_empty());
+}
+
+#[tokio::test]
+async fn m18_codex_interactive() {
+    let dir = tempdir().unwrap();
+    let adapter = fake_adapter("interactive");
+    let mut config = spec(&dir, None, None);
+    config.effort = Some("high".into());
+    let mut session = start(&adapter, config).await;
+    session.send_user(PONG).await.unwrap();
+    let events = events_until(&mut session, |e| {
+        matches!(
+            e,
+            ProviderEvent::PermissionRequested { .. } | ProviderEvent::Exited { .. }
+        )
+    })
+    .await;
+    let ProviderEvent::PermissionRequested {
+        details,
+        provider_request_id,
+        ..
+    } = events.last().unwrap()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(
+        details.questions.as_ref().unwrap()[0].options[0].label,
+        "Blue"
+    );
+    for expected in ["[>] Build", "Working"] {
+        assert!(events.iter().any(|e|matches!(e,ProviderEvent::Event(EventKind::Progress{text}) if text.contains(expected))));
+    }
+    session
+        .respond_permission(
+            provider_request_id,
+            dgc_daemon::provider::PermissionResponse {
+                decision: Decision::Allow,
+                answers: Some(vec![dgc_protocol::model::QuestionAnswer {
+                    labels: vec!["Blue".into()],
+                    other: None,
+                }]),
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        turn_events(&mut session)
+            .await
+            .contains(&text("pong", true))
+    );
+    shutdown_quietly(session).await;
 }

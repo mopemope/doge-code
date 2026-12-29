@@ -335,6 +335,12 @@ pub async fn diff(args: DiffArgs, json: bool) -> CliResult<ExitCode> {
                 write_line!("{}", escape_line(line))?;
             }
         }
+        if let Some(body) = &d.preview {
+            write_line!("\nUntracked preview")?;
+            for line in body.lines() {
+                write_line!("+{}", escape_line(line))?;
+            }
+        }
         if let Some(snapshot) = &d.snapshot {
             write_line!("\nSnapshot {snapshot}")?;
         }
@@ -426,6 +432,8 @@ fn print_report(report: &ReviewStatus) -> CliResult<()> {
     }
     if report.reviews_incomplete {
         write_line!("  Independent review list incomplete")?;
+    } else if report.reviews_truncated {
+        write_line!("  Older independent reviews omitted")?;
     } else if report.reviews.is_empty() {
         write_line!("  No independent review recorded")?;
     }

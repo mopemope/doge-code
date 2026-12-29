@@ -506,6 +506,7 @@ pub struct NewAgentForm {
     profile_index: usize,
     pub provider: ProviderKind,
     pub model: LineEditor,
+    pub effort: Option<&'static str>,
     pub mode: LineEditor,
     pub title: LineEditor,
     pub prompt: LineEditor,
@@ -524,6 +525,7 @@ impl NewAgentForm {
             profile_index: 0,
             provider: ProviderKind::Claude,
             model: LineEditor::default(),
+            effort: None,
             mode: LineEditor::default(),
             title: LineEditor::default(),
             prompt: LineEditor::default(),
@@ -571,11 +573,26 @@ impl NewAgentForm {
                     )
                 });
         self.provider = provider;
+        self.effort = None;
         self.model.set_text(model.as_deref().unwrap_or_default());
         self.mode.set_text(mode.as_deref().unwrap_or_default());
     }
 
+    pub fn cycle_effort(&mut self) {
+        if self.provider == ProviderKind::Codex {
+            self.effort = match self.effort {
+                None => Some("minimal"),
+                Some("minimal") => Some("low"),
+                Some("low") => Some("medium"),
+                Some("medium") => Some("high"),
+                Some("high") => Some("xhigh"),
+                _ => None,
+            };
+        }
+    }
+
     pub fn toggle_provider(&mut self) {
+        self.effort = None;
         self.provider = match self.provider {
             ProviderKind::Claude => ProviderKind::Codex,
             ProviderKind::Codex => ProviderKind::Claude,

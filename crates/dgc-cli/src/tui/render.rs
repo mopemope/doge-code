@@ -53,11 +53,12 @@ pub fn render(state: &AppState, frame: &mut Frame) {
         right = area;
         right.height = area.height.saturating_sub(1);
     }
-    let input_height = if state.permission_hint().is_some() {
-        4
+    let extra = if state.focus == Focus::Input || state.selected_agent_id() == state.input_target {
+        state.input.text().matches('\n').take(3).count() as u16
     } else {
-        3
+        0
     };
+    let input_height = 3 + extra + u16::from(state.permission_hint().is_some());
     let [stream, input] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(input_height)]).areas(right);
 
@@ -330,16 +331,51 @@ fn render_stream(state: &AppState, frame: &mut Frame, area: Rect) {
 fn stream_tail(state: &AppState, width: usize, height: usize) -> Vec<Line<'static>> {
     let lines = state.stream.lines();
     let end = lines.len().saturating_sub(state.stream.scroll());
-    let mut rows: Vec<String> = Vec::new();
-    'collect: for line in lines.iter().take(end).rev() {
+    let mut rows = Vec::new();
+    let mut styles = Vec::with_capacity(end);
+    let mut fenced = false;
+    let mut markdown = false;
+    for line in lines.iter().take(end) {
+        let mut body = line.trim_start();
+        if line.starts_with('[') {
+            fenced = false;
+            markdown = false;
+            if let Some((_, content)) = line.split_once("] ")
+                && let Some(text) = content
+                    .strip_prefix("assistant: ")
+                    .or_else(|| content.strip_prefix("progress: "))
+            {
+                markdown = true;
+                body = text;
+            }
+        }
+        let style = if !markdown {
+            Style::default()
+        } else if body.starts_with("```") {
+            fenced = !fenced;
+            dim()
+        } else if fenced {
+            Style::default().fg(Color::Green)
+        } else if body.starts_with('#') {
+            bold().fg(Color::Cyan)
+        } else if body.starts_with("- ") || body.starts_with("* ") {
+            Style::default().fg(Color::Cyan)
+        } else if body.starts_with("> ") {
+            dim()
+        } else {
+            Style::default()
+        };
+        styles.push(style);
+    }
+    'collect: for (line, style) in lines.iter().zip(styles).rev() {
         for row in wrap_line(line, width).into_iter().rev() {
-            rows.push(row);
+            rows.push(Line::styled(row, style));
             if rows.len() >= height {
                 break 'collect;
             }
         }
     }
-    rows.into_iter().rev().map(Line::from).collect()
+    rows.into_iter().rev().collect()
 }
 
 // ---- input ----
@@ -413,10 +449,10 @@ fn render_input(state: &AppState, frame: &mut Frame, area: Rect) -> Option<(u16,
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    let text_row = lines.len();
+    let mut text_row = lines.len();
     let prompt = "> ";
     let room = usize::from(inner.width).saturating_sub(prompt.len());
-    let (view, cursor) = editor_view(&state.input, room);
+    let mut cursor = 0;
     // The draft belongs to `input_target`: another selection shows none.
     let own_draft = focused || state.selected_agent_id() == state.input_target;
     if (state.input.is_empty() || !own_draft) && !focused {
@@ -425,7 +461,18 @@ fn render_input(state: &AppState, frame: &mut Frame, area: Rect) -> Option<(u16,
             dim(),
         ));
     } else {
-        lines.push(Line::from(format!("{prompt}{view}")));
+        let (current, rows) = state
+            .input
+            .visible_lines(usize::from(inner.height).saturating_sub(text_row));
+        text_row += current;
+        for (i, row) in rows.iter().enumerate() {
+            let (view, col) = editor_view(row, room);
+            if current == i {
+                cursor = col;
+            }
+            let marker = if current == i { prompt } else { "  " };
+            lines.push(Line::from(format!("{marker}{view}")));
+        }
     }
     frame.render_widget(Paragraph::new(lines), inner);
     let row = u16::try_from(text_row).ok()?;
@@ -974,8 +1021,12 @@ fn review_body(pane: &super::review::Pane, width: usize, height: usize) -> Dialo
     }
     match &pane.mode {
         Mode::Browse => lines.push(Line::styled(
-            "↑↓ row ←→ pan [ ] pages  c comment  u undo  v verify  s send  R reload  Esc",
+            "c note u undo s send m message v verify C/L review t status f preview R reload",
             dim(),
+        )),
+        Mode::Request(provider) => lines.push(Line::styled(
+            format!("Start independent {provider} review? Enter confirm  Esc back"),
+            Style::default().fg(WARN),
         )),
         Mode::Discard => lines.push(Line::styled(
             "Discard drafts? Enter discard  Esc back",
@@ -1000,10 +1051,13 @@ fn review_body(pane: &super::review::Pane, width: usize, height: usize) -> Dialo
             let start = pane.offset.min(preview.len().saturating_sub(room));
             lines.extend(preview.into_iter().skip(start).take(room));
         }
-        Mode::Verify(editor) | Mode::Comment(editor) => {
+        Mode::Verify(editor) | Mode::Comment(editor) | Mode::Message(editor) => {
+            let message = matches!(pane.mode, Mode::Message(_));
             let verify = matches!(pane.mode, Mode::Verify(_));
             lines.push(Line::styled(
-                if verify {
+                if message {
+                    "Enter sends a follow-up to this task   Esc cancel"
+                } else if verify {
                     "Enter runs the named trusted script   Esc cancel"
                 } else {
                     "Enter saves locally   Esc cancel"
@@ -1011,7 +1065,13 @@ fn review_body(pane: &super::review::Pane, width: usize, height: usize) -> Dialo
                 dim(),
             ));
             let (line, col) = field_line(
-                if verify { "Script" } else { "Note" },
+                if message {
+                    "Message"
+                } else if verify {
+                    "Script"
+                } else {
+                    "Note"
+                },
                 editor,
                 true,
                 "",
@@ -1210,13 +1270,18 @@ fn agent_body(form: &NewAgentForm, width: usize) -> DialogBody {
         },
     ));
     let provider_focused = form.field == AgentField::Provider;
+    let effort = if form.provider == ProviderKind::Codex {
+        format!("  ^E effort {}", form.effort.unwrap_or("default"))
+    } else {
+        String::new()
+    };
     let provider = match form.provider {
         ProviderKind::Claude => "claude",
         ProviderKind::Codex => "codex",
     };
     lines.push(Line::styled(
         format!(
-            "{}{:<9}{provider}  (Tab to switch)",
+            "{}{:<9}{provider}  (Tab to switch){effort}",
             if provider_focused { "> " } else { "  " },
             "provider"
         ),

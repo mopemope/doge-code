@@ -148,6 +148,7 @@ pub(super) async fn run_actor(
         agent_id: agent.id.clone(),
         cwd,
         model: agent.model.clone(),
+        effort: agent.labels.get("dgc.effort").cloned(),
         mode: agent.mode.clone(),
         resume_session_id,
         mcp,
@@ -1231,9 +1232,7 @@ fn validate_permission_response(
         }
     }
     if response.answers.is_some()
-        && (provider != ProviderKind::Claude
-            || permission.kind != PermissionKind::Question
-            || response.decision != Decision::Allow)
+        && (permission.kind != PermissionKind::Question || response.decision != Decision::Allow)
     {
         return Err("answers require a one-time question response");
     }

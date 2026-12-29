@@ -42,11 +42,11 @@
 
 ### M18 対話画面
 
-- [ ] `dgc-daemon/tests/codex_adapter.rs` に合成通信の質問・計画・途中経過・推論強度のテスト。公式 [App Server](https://learn.chatgpt.com/docs/app-server) と既存記録を照合。
-- [ ] `provider/codex.rs` で質問を既存の承認経路に接続し、未対応と秘密入力は拒否。進捗と最終回答を分離。モデルと推論強度を明示選択可能にする。
-- [ ] `dgc-cli/src/tui/{state,update,render,input}.rs` に集中表示、複数行編集、ファイル補完、Markdown 表示を追加。既存の権限ダイアログを優先する。
-- [ ] `agent/review/diff.rs` で新規テキストを安全にプレビューし、変更後・シンボリックリンク・巨大入力をテスト。TUI から行コメント、検証、レビューを実行できるようにする。
-- [ ] `bash scripts/verify.sh test m18_`、tui::、codex_ を確認。端末記録を保存し `feat(tui)` で記録。
+- [x] `dgc-daemon/tests/codex_adapter.rs` に合成通信の質問・計画・途中経過・推論強度のテスト。公式 [App Server](https://learn.chatgpt.com/docs/app-server) と既存記録を照合。
+- [x] `provider/codex.rs` で質問を既存の承認経路に接続し、未対応と秘密入力は拒否。進捗と最終回答を分離。モデルと推論強度を明示選択可能にする。
+- [x] `dgc-cli/src/tui/{state,update,render,input}.rs` に集中表示、複数行編集、ファイル補完、Markdown 表示を追加。既存の権限ダイアログを優先する。
+- [x] `agent/review/diff.rs` で新規テキストを安全にプレビューし、変更後・シンボリックリンク・巨大入力をテスト。TUI から行コメント、検証、レビューを実行できるようにする。
+- [x] `bash scripts/verify.sh test m18_`、tui::、codex_ を確認。端末記録を保存し `feat(tui)` で記録。
 
 ### 最終確認
 

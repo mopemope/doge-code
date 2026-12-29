@@ -679,6 +679,14 @@ impl Runs {
                 return Err(invalid("development needs one task and at least one check"));
             }
             template.model = dev.model.clone();
+            if let Some(effort) = &dev.effort {
+                if p.provider != dgc_protocol::model::ProviderKind::Codex
+                    || !dgc_protocol::model::valid_effort(effort)
+                {
+                    return Err(invalid("invalid Codex reasoning effort"));
+                }
+                template.labels.insert("dgc.effort".into(), effort.clone());
+            }
             if dev.plan {
                 template.mode = Some(
                     match p.provider {

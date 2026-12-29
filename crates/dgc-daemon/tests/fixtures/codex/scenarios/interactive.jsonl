@@ -1,0 +1,21 @@
+// Synthetic Codex plan, commentary, unsupported secret, question and reply.
+{"expect_args":["app-server"]}
+{"expect":{"method":"initialize","id":"${ANY}"}}
+{"capture":"init","path":"/id"}
+{"send":{"id":"${init}","result":{"userAgent":"codex/0.173.0"}}}
+{"expect":{"method":"initialized"}}
+{"expect":{"method":"thread/start","id":"${ANY}"}}
+{"capture":"thread","path":"/id"}
+{"send":{"id":"${thread}","result":{"thread":{"id":"thread-1"}}}}
+{"expect":{"method":"turn/start","id":"${ANY}","params":{"threadId":"thread-1","effort":"high"}}}
+{"capture":"turn","path":"/id"}
+{"send":{"id":"${turn}","result":{"turn":{"id":"turn-1","status":"inProgress"}}}}
+{"send":{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"inProgress"}}}}
+{"send":{"method":"turn/plan/updated","params":{"threadId":"thread-1","turnId":"turn-1","plan":[{"step":"Build","status":"inProgress"}]}}}
+{"send":{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","phase":"commentary","id":"msg","text":"Working"}}}}
+{"send":{"id":6,"method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"q","questions":[{"header":"Secret","question":"Password","id":"pw","isSecret":true}]}}}
+{"expect":{"id":6,"error":{"code":-32601}}}
+{"send":{"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"q2","questions":[{"header":"Color","question":"Which?","id":"color","options":[{"label":"Blue","description":"Sea"}]}]}}}
+{"expect":{"id":7,"result":{"answers":{"color":{"answers":["Blue"]}}}}}
+{"send":{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","phase":"final_answer","id":"msg2","text":"pong"}}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}}

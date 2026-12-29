@@ -1145,6 +1145,30 @@ fn go_to_next_waiting_agent(state: &mut AppState, fx: &mut Vec<Effect>) {
 }
 
 fn input_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
+    if key.ctrl && !key.alt {
+        match key.key {
+            Key::Char('n') => {
+                state.input.newline();
+                return;
+            }
+            Key::Char('f') => {
+                if crate::endpoint::remote() {
+                    state.set_error("Path completion is local only".into());
+                    return;
+                }
+                if let Some(root) = state
+                    .input_target()
+                    .and_then(|a| state.tree.workspace(&a.workspace_id))
+                    .map(|w| w.path.clone())
+                    && let Err(msg) = state.input.complete_path(&root)
+                {
+                    state.set_error(msg);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     if common_key(state, &key) {
         return;
     }
@@ -1609,6 +1633,7 @@ fn agent_form_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match key.key {
         Key::Esc => state.close_dialog(),
         Key::Enter => submit_agent(state, fx),
+        Key::Char('e') if key.ctrl && !key.alt => form.cycle_effort(),
         Key::Tab | Key::BackTab if form.field == AgentField::Profile => {
             form.cycle_profile(key.key == Key::Tab);
         }
@@ -1656,7 +1681,11 @@ fn submit_agent(state: &mut AppState, fx: &mut Vec<Effect>) {
         model,
         mode: non_empty(form.mode.text()),
         initial_prompt: prompt,
-        labels: Default::default(),
+        labels: form
+            .effort
+            .map(|value| ("dgc.effort".into(), value.into()))
+            .into_iter()
+            .collect(),
         parent_id: None,
         mcp: form.mcp_enabled(),
     };
@@ -2278,6 +2307,22 @@ mod tests {
         // An empty or blank message sends nothing.
         type_text(&mut f.state, "  ");
         assert_eq!(press_key(&mut f.state, Key::Enter), vec![]);
+    }
+
+    #[test]
+    fn m18_multiline_requires_explicit_send() {
+        let mut f = Fixture::new();
+        f.select_a1();
+        press_key(&mut f.state, Key::Enter);
+        type_text(&mut f.state, "one");
+        assert!(key(&mut f.state, KeyInput::ctrl('n')).is_empty());
+        type_text(&mut f.state, "two");
+        let fx = press_key(&mut f.state, Key::Enter);
+        let [Effect::Call { params, .. }] = fx.as_slice() else {
+            panic!("send")
+        };
+        assert_eq!(params["text"], "one\ntwo");
+        assert_eq!(params["agent_id"], json!(f.a1.id));
     }
 
     #[test]

@@ -69,7 +69,12 @@ pub const CALL_TIMEOUTS: CallTimeouts = CallTimeouts {
 impl CallTimeouts {
     /// The limit for `method`.
     pub fn of(&self, method: &str) -> Duration {
-        if is_mutating(method) || method == dgc_protocol::methods::REVIEW_DIFF {
+        if is_mutating(method)
+            || matches!(
+                method,
+                dgc_protocol::methods::REVIEW_DIFF | dgc_protocol::methods::REVIEW_STATUS
+            )
+        {
             self.mutating
         } else {
             self.read
@@ -90,6 +95,7 @@ pub fn is_mutating(method: &str) -> bool {
             | dgc_protocol::methods::RUN_START
             | dgc_protocol::methods::REVIEW_SEND
             | dgc_protocol::methods::REVIEW_VERIFY
+            | dgc_protocol::methods::REVIEW_REQUEST
             | dgc_protocol::methods::RUN_STOP
             | dgc_protocol::methods::RUN_RETRY
             | PERMISSION_RESPOND

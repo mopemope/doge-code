@@ -58,7 +58,7 @@ cargo build --locked --release -p dgc-cli       # builds target/release/dgc
 
 After installing a new `dgc`, run `dgc daemon stop` (it waits up to 18.5 s
 for the daemon's bounded shutdown). A scheduled run still starting its agent
-or a purge in progress can take longer. This release uses socket protocol 12. Upgrade both ends and restart before using the stricter workflow and delivery checks.
+or a purge in progress can take longer. This release uses socket protocol 13. Upgrade both ends and restart before using the stricter workflow and delivery checks.
 Protocol 11 adds paged review data, independent review sessions and
 queue controls. Protocol 10 added session approval availability.
 Every command that connects to the daemon requires the restart when upgrading
@@ -108,6 +108,11 @@ changes stay in place. Use `--base REF` for another starting point.
 `--worktree` makes the default explicit. Codex is the default provider.
 `--profile NAME`, `--provider claude`, `--model NAME` and `--plan` (planning
 prompt with Claude plan or Codex read-only) select launch settings.
+For Codex, `--effort minimal|low|medium|high|xhigh` sets reasoning effort
+for each turn. The provider decides which values the selected model supports.
+Omit it for provider defaults. In the new-agent form, choose Codex with
+Tab, edit the model field and cycle effort with Ctrl-E. Changing the provider
+or profile resets effort.
 
 ```sh
 dgc dev --request-id bug-42 --check check "Fix the failing test"
@@ -561,6 +566,19 @@ Press `D` on an attempt in `B`, or on an agent or workspace in the tree.
 Use Up/Down, Page Up/Down, Home/End and Left/Right to read the patch.
 `R` reloads, Esc returns. [Recorded example](docs/orchestrator/run-review-screen.txt).
 Restart an older daemon after upgrading to pick up the new methods.
+
+In this pane, use `c` to draft a line comment, `u` to undo, `s` then Enter
+to send the drafts and `v` to run a named trusted script. Use `m` with no
+drafts to send a follow-up to a stopped task. Press `C` (Codex) or `L`
+(Claude), then Enter to request an independent review. Esc cancels.
+Use `t` for review results and `R` for the current patch. Actions require
+a run agent with a complete snapshot.
+
+On an untracked filename, `f` loads the same preview as
+`dgc diff AGENT --file PATH --snapshot HASH`. Only a complete snapshot
+with a regular UTF-8 file up to 24 KiB and no NUL bytes includes the body.
+Preview lines are informational. Anchor comments to the filename.
+[Development session recording](docs/orchestrator/development-screen.txt).
 
 - `dgc workspace path WS` prints the active checkout path. `dgc show AGENT`
   includes the path and branch when available.
@@ -1060,7 +1078,7 @@ Plan text is limited to 64 KiB.
 If Claude sent no plan text, the request still accepts approval or denial.
 
 - `dgc permit answer ID --choice 1=blue --choice 2=a --choice 2=b --other 3="green, but darker"`
-  answers a Claude question request. Use the 1-based question number and the
+  answers a Claude or Codex question request. Use the 1-based question number and the
   exact choice label. Each question needs an answer. Repeat `--choice` for a
   multi-select question. `--other` can accompany choices on a multi-select
   question or serve as the sole answer to either kind of question.
@@ -1082,7 +1100,7 @@ Requests stay pending until answered, cancelled by the provider, interrupted,
 or the daemon stops. A summary longer than 4 KiB is cut and ends with
 `…(truncated, N bytes total)`. The provider's payload is in
 `permit show ID --json` (`raw`, up to 64 KiB; larger payloads are replaced by
-`{"truncated":true}`). Claude's questions and plan text appear in the
+`{"truncated":true}`). Questions and Claude plan text appear in the
 structured `questions` and `body` fields. A Codex request for extra sandbox
 permissions (network access, file system paths) is listed with kind `other` and a
 `permissions: ...` summary; `allow` grants them for the turn,
@@ -1455,7 +1473,17 @@ agent or another agent keeps changing the checkout, confirmation can keep
 reporting “the state changed”. Interrupt or stop the source agent first. Pending
 permission dialogs wait while the handoff dialog is open.
 
-Sending: `i` focuses the input; `Enter` sends the line to the agent that was
+Press `z` in tree focus to expand the conversation. The stream highlights
+Markdown headings, bullets, quotes and fenced code in answers and progress.
+Codex plans and commentary are progress events, separate from final answers.
+
+In conversation input, Ctrl-N inserts a line break. Up to four lines are
+visible at once. Type `@src/ma` and press Ctrl-F to complete a local
+workspace path. Only the name is inserted. Multiple matches appear in the
+status bar. Completion skips symlinks, `.git`, whitespace and control
+characters and stops at 4096 directory entries. It is disabled remotely.
+
+Sending: `i` focuses the input. `Enter` sends the draft to the agent that was
 selected when you pressed `i` (the input title shows it: `→ agt_…xxxxxx TITLE`).
 An unsent draft belongs to the agent it was typed for: after `Esc`, selecting
 another agent shows that agent's own draft (empty if none) and never sends the
@@ -1481,6 +1509,13 @@ text stays with that removed agent and is not shown again.
 
 ### Permission dialog
 
+Codex `item/tool/requestUserInput` uses this dialog and `dgc permit answer`.
+Each question takes a single answer. Use Other for free text. Denying or
+cancelling returns no answers. dgc refuses secret or unsupported questions,
+including duplicate IDs, more than four questions, over eight choices per
+question or request parameters larger than 16 KiB. The provider can withdraw
+a request. dgc never picks an answer on a timer.
+
 The status bar counts pending approvals, questions and plans separately.
 Each running TUI sends a terminal bell once per pending request ID, including
 requests found at startup. Reconnecting does not ring again for the same ID.
@@ -1501,13 +1536,13 @@ request details. For Claude, Bash shows the command, file tools (Write, Edit,
 `notebook_path` or `path`, or the input as compact JSON. For Codex it shows the
 command, a file change summary, or the requested permissions. The provider's
 payload is in `dgc permit show ID --json` (`raw`, up to 64 KiB; larger payloads are
-replaced by `{"truncated":true}`). Claude questions and plan text are carried
+replaced by `{"truncated":true}`). Questions and Claude plan text are carried
 in the structured `questions` and `body` fields. A `↪` in the left margin marks
 a wrapped continuation.
 
 | Request | Approval or answer | Review controls |
 |---|---|---|
-| Claude question | `Enter` submits after every question has an answer. | `1`–`9` selects a single answer or moves the cursor in a multiple-choice question. `Space` toggles that choice. `Tab` / `Shift-Tab` moves between questions. `o` opens Other. |
+| Claude or Codex question | `Enter` submits after every question has an answer. | `1`–`9` selects a single answer or moves the cursor in a multiple-choice question. `Space` toggles that choice. `Tab` / `Shift-Tab` moves between questions. `o` opens Other. |
 | Claude plan | `a` approves this plan. | The escaped plan path, when present, appears before the body. A missing body shows `Claude sent no plan text`. A body capped at 64 KiB ends with a truncation notice. |
 | Other request | `a` allows once. Only requests supporting session approval show and accept `s`. | The daemon marks summaries it capped at 4 KiB. |
 
@@ -1844,6 +1879,8 @@ can probe an unconfigured provider with `--version`.
 - **M16** checks review verdicts, required tests and PR identity.
 
 - **M17** adds [development tasks](#development-tasks).
+
+- **M18** adds Codex questions, progress and [interactive review](docs/orchestrator/development-screen.txt).
 
 ## License
 

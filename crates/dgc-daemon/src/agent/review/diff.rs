@@ -93,9 +93,16 @@ fn hash_bytes(hash: &mut Sha256, data: &[u8]) {
 }
 
 // Pin the parent inside the checkout and reject symlink leaves and pipes.
-fn hash_files(root: &Path, names: &[String], mut hash: Sha256) -> io::Result<String> {
+fn hash_files(
+    root: &Path,
+    names: &[String],
+    mut hash: Sha256,
+    selected: Option<&str>,
+) -> io::Result<(String, Option<String>)> {
+    let mut preview = None;
     let mut remaining = 32 * 1024 * 1024u64;
     for name in names {
+        let show = selected == Some(name.as_str());
         let path = Path::new(name);
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         let dir = crate::script::file::open_cwd(root, parent).map_err(io::Error::other)?;
@@ -124,12 +131,22 @@ fn hash_files(root: &Path, names: &[String], mut hash: Sha256) -> io::Result<Str
         use std::os::unix::fs::PermissionsExt;
         hash.update(meta.permissions().mode().to_le_bytes());
         hash.update(meta.len().to_le_bytes());
-        if io::copy(&mut file.take(meta.len() + 1), &mut hash)? != meta.len() {
+        let mut reader = file.take(meta.len() + 1);
+        if show && meta.len() <= 24 * 1024 {
+            let mut bytes = Vec::new();
+            if reader.read_to_end(&mut bytes)? as u64 != meta.len() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            hash.update(&bytes);
+            if !bytes.contains(&0) {
+                preview = String::from_utf8(bytes).ok();
+            }
+        } else if io::copy(&mut reader, &mut hash)? != meta.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         remaining -= meta.len();
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok((format!("{:x}", hash.finalize()), preview))
 }
 
 pub(in crate::agent) async fn capture(
@@ -137,12 +154,26 @@ pub(in crate::agent) async fn capture(
     base: &str,
     stat: bool,
 ) -> Result<Diff, RpcError> {
-    tokio::time::timeout(GIT_TIMEOUT, collect(ws, base, stat))
+    capture_preview(ws, base, stat, None).await
+}
+
+pub(super) async fn capture_preview(
+    ws: &Workspace,
+    base: &str,
+    stat: bool,
+    selected: Option<&str>,
+) -> Result<Diff, RpcError> {
+    tokio::time::timeout(GIT_TIMEOUT, collect(ws, base, stat, selected))
         .await
         .map_err(|_| invalid("git review timed out"))?
 }
 
-async fn collect(ws: &Workspace, base: &str, stat: bool) -> Result<Diff, RpcError> {
+async fn collect(
+    ws: &Workspace,
+    base: &str,
+    stat: bool,
+    selected: Option<&str>,
+) -> Result<Diff, RpcError> {
     let root = &ws.path;
     if root.is_symlink() || read(root, "rev-parse", &["--show-prefix"]).await? != b"\n" {
         return Err(invalid("expected the workspace Git root"));
@@ -224,6 +255,7 @@ async fn collect(ws: &Workspace, base: &str, stat: bool) -> Result<Diff, RpcErro
         .filter(|b| !b.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
+    let mut preview = None;
     let snapshot = if !complete
         || truncated
         || stat
@@ -234,15 +266,21 @@ async fn collect(ws: &Workspace, base: &str, stat: bool) -> Result<Diff, RpcErro
     } else {
         let root = root.clone();
         let files = untracked.clone();
-        tokio::task::spawn_blocking(move || hash_files(&root, &files, hash))
+        let selected = selected.map(str::to_owned);
+        tokio::task::spawn_blocking(move || hash_files(&root, &files, hash, selected.as_deref()))
             .await
             .ok()
             .and_then(Result::ok)
+            .map(|(digest, body)| {
+                preview = body;
+                digest
+            })
     };
     let [committed, staged, unstaged] = parts
         .try_into()
         .map_err(|_| invalid("missing diff section"))?;
     Ok(Diff {
+        preview,
         page: 1,
         pages: 1,
         first_rows: [1; 4],

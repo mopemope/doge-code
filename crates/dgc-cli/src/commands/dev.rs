@@ -21,6 +21,9 @@ pub struct Dev {
     profile: Option<String>,
     #[arg(long)]
     model: Option<String>,
+    /// Codex reasoning effort for this task and subsequent turns.
+    #[arg(long,value_parser=["minimal","low","medium","high","xhigh"])]
+    effort: Option<String>,
     /// Use read-only Codex or Claude plan mode.
     #[arg(long)]
     plan: bool,
@@ -171,6 +174,7 @@ pub async fn start(mut args: Dev, source: Option<AgentId>, json: bool) -> CliRes
                 development: Some(Development {
                     checks: args.checks,
                     model: args.model,
+                    effort: args.effort,
                     plan: args.plan,
                     from_agent: source,
                 }),

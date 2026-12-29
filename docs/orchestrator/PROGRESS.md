@@ -23,6 +23,8 @@
 
 ## 現在の作業
 
+- 2026-12-29 [M18](../superpowers/plans/2026-12-29-orchestrator-m16-m18.md) Codex の質問・計画・推論強度、Markdown の強調、改行と補完、未追跡ファイルの本文表示、独立レビューの開始と結果表示を追加。[端末記録](development-screen.txt)。m18_ 10件、tui:: 370件、codex_ 47件が成功。実サービス、macOS は未実施。
+
 - 2026-12-29 [M17](../superpowers/plans/2026-12-29-orchestrator-m16-m18.md) 単独タスク開始、追加ターン、検証、独立レビュー、再起動後の履歴と変更失効を m17_ で確認。Clippy、guidance 40件、workflow.toml dry-run 4段階が成功。
 
 - 2026-12-29 [M16](../superpowers/plans/2026-12-29-orchestrator-m16-m18.md) protocol 12。旧版で回帰3件の失敗を確認。修正後 m16_ 3件、m15_ 2件、health_ 6件、run_review 14件、workflow 3件が成功。
@@ -343,6 +345,8 @@
 | M15 | [delivery watch / show](../../README.md#following-github-delivery) | 合成 gh 応答で同一 PR の base 不一致、再実行、キャンセル、指摘、整理候補を検証。実際の #227 のマージ後 SHA で成功6件と設定によるスキップ1件を照合 |
 
 ## 決定事項
+
+- M18 protocol 13。途中報告は最終回答と別の Progress。秘密入力を拒否し、質問は既存の全行閲覧・全問回答ルールを維持。未追跡ファイルの本文は明示選択時だけ同じ FD でハッシュした 24 KiB 以下のテキストを表示。古いレビューの件数省略と読取失敗を区別。
 
 - M17 既存の Run に必須検証と起動設定を保存。既定は Codex、専用 worktree、必須 check。既存会話からはクリーンな HEAD を新しい会話に引き継ぐ。
 

@@ -72,6 +72,7 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// What a session is started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSpec {
+    pub effort: Option<String>,
     pub agent_id: AgentId,
     /// Working directory (the workspace path).
     pub cwd: PathBuf,
