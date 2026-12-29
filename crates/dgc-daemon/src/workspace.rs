@@ -339,10 +339,9 @@ pub(crate) async fn resolve_commit(root: &Path, base: &str) -> Result<String, Wo
     Ok(commit)
 }
 
-/// Materialize only Git objects. Never merge into a user's checkout, branch or index.
-pub(crate) async fn integration_commit(
+/// Pin a clean commit while the caller excludes agent and script starts.
+pub(crate) async fn prerequisite_head(
     path: &Path,
-    base: &str,
     original: &str,
 ) -> Result<String, WorkspaceError> {
     let fail = || {
@@ -378,12 +377,26 @@ pub(crate) async fn integration_commit(
     {
         return Err(fail());
     }
+    Ok(head)
+}
+
+/// Materialize only Git objects. Never merge into a user's checkout, branch or index.
+pub(crate) async fn integration_commit(
+    path: &Path,
+    base: &str,
+    head: &str,
+) -> Result<String, WorkspaceError> {
     if head == base {
-        return Ok(head);
+        return Ok(head.to_owned());
     }
+    let fail = || {
+        WorkspaceError::InvalidState(
+            "integration conflict or Git could not create the merge commit".into(),
+        )
+    };
     let merge = git(
         path,
-        &[os("merge-tree"), os("--write-tree"), os(base), os(&head)],
+        &[os("merge-tree"), os("--write-tree"), os(base), os(head)],
     )
     .await?;
     let tree = merge.stdout.trim();
@@ -405,7 +418,7 @@ pub(crate) async fn integration_commit(
             os("-p"),
             os(base),
             os("-p"),
-            os(&head),
+            os(head),
             os("-m"),
             os("dgc integration check"),
         ],

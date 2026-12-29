@@ -201,8 +201,9 @@ impl Runs {
                 let _guard = self.admission.lock().await;
                 let run = self.agents.run_record(&id)?;
                 let origin = run.origin.ok_or_else(|| invalid("not a parallel run"))?;
+                let heads = self.prerequisites(&origin.project_id, &[id]).await?;
                 let base = self
-                    .combine(&origin.project_id, origin.base_commit, &[id])
+                    .combine(&origin.project_id, origin.base_commit, &heads)
                     .await?;
                 encode(
                     &self
@@ -388,12 +389,12 @@ impl Runs {
             .resume_under_gate(&gate, id, start, Some(target), reply)?)
     }
 
-    async fn combine(
+    async fn prerequisites(
         &self,
         project: &dgc_protocol::ids::ProjectId,
-        mut base: String,
         ids: &[RunId],
-    ) -> Result<String, RpcError> {
+    ) -> Result<Vec<(AttemptId, String)>, RpcError> {
+        let mut heads = Vec::new();
         if ids.len() > 32 {
             return Err(invalid("too many prerequisites"));
         }
@@ -417,6 +418,7 @@ impl Runs {
                 }
                 let gate = self.agents.workspace_start_gate(&task.input.workspace_id);
                 let _starts = gate.write().await;
+                let _scripts = self.scripts.exclude_starts().await;
                 self.check_quiet(task)?;
                 let ws = self.agents.active_workspace(&task.input.workspace_id)?;
                 if ws.project_id != *project
@@ -426,14 +428,30 @@ impl Runs {
                     return Err(invalid("prerequisite workspace changed"));
                 }
                 self.workspaces.check_review_checkout(&ws).await?;
-                base = crate::workspace::integration_commit(&ws.path, &base, &origin.base_commit)
-                    .await?;
+                let head =
+                    crate::workspace::prerequisite_head(&ws.path, &origin.base_commit).await?;
+                heads.push((a.id.clone(), head));
+            }
+        }
+        Ok(heads)
+    }
+
+    async fn combine(
+        &self,
+        project: &dgc_protocol::ids::ProjectId,
+        mut base: String,
+        heads: &[(AttemptId, String)],
+    ) -> Result<String, RpcError> {
+        if !heads.is_empty() {
+            let repo = self.workspaces.get_project(project)?;
+            for (_, head) in heads {
+                base = crate::workspace::integration_commit(&repo.path, &base, head).await?;
             }
         }
         Ok(base)
     }
 
-    async fn reserve(&self, p: StartRun) -> Result<RunId, RpcError> {
+    async fn reserve(&self, mut p: StartRun) -> Result<RunId, RpcError> {
         if p.request_id.trim().is_empty()
             || p.request_id.len() > 256
             || p.base.trim().is_empty()
@@ -446,6 +464,22 @@ impl Runs {
                 "supply request_id, explicit base and 1..32 nonempty tasks",
             ));
         }
+        // An ordinary receipt is immutable. Workflow advancement also consumes
+        // the recorded result, so bind it to the same source attempts and Git
+        // commits used to construct this step, never a synthetic merge timestamp.
+        let _admission = self.admission.lock().await;
+        let pinned = if let Some(digest) = &mut p.workflow_digest
+            && !p.depends_on.is_empty()
+        {
+            use sha2::{Digest, Sha256};
+            let heads = self.prerequisites(&p.project_id, &p.depends_on).await?;
+            let bytes = serde_json::to_vec(&(&*digest, &heads))
+                .map_err(|_| invalid("cannot identify workflow prerequisites"))?;
+            *digest = format!("{:x}", Sha256::digest(bytes));
+            Some(heads)
+        } else {
+            None
+        };
         // Lookup before resolving a moving or deleted ref. Recheck after
         // resolution under the same ledger lock as the durable write.
         if let Some(run) = self
@@ -481,10 +515,11 @@ impl Runs {
             return Err(invalid("run profiles cannot enable MCP or auto-approval"));
         }
         let base_commit = self.workspaces.run_base(&p.project_id, &p.base).await?;
-        let _guard = self.admission.lock().await;
-        let base_commit = self
-            .combine(&p.project_id, base_commit, &p.depends_on)
-            .await?;
+        let heads = match pinned {
+            Some(heads) => heads,
+            None => self.prerequisites(&p.project_id, &p.depends_on).await?,
+        };
+        let base_commit = self.combine(&p.project_id, base_commit, &heads).await?;
         let shared = &self.agents.shared;
         let _guard = lock(&shared.ledger);
         if let Some(run) = shared
@@ -709,7 +744,7 @@ fn replay(run: &Run, p: &StartRun) -> Result<RunId, RpcError> {
     } else {
         Err(RpcError::new(
             INVALID_PARAMS,
-            "request_id already reserved with different input",
+            "request_id already reserved with different input or prerequisite changed; use a new request ID",
         ))
     }
 }

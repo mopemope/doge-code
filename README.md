@@ -389,7 +389,10 @@ Remove `--dry-run` to advance all ready steps once. Repeat the same command
 and request ID after a prerequisite finishes or the daemon restarts. A run
 receipt is reused across invocations. The first step pins the base commit.
 Changing the plan, input, project or resolved profile settings requires a
-new request ID. `--prompt` supplies a fallback for steps with no prompt.
+new request ID. When reusing a downstream step, dgc checks the attempt IDs
+and committed heads of its prerequisites. If the implementation changed
+after review, use a new request ID to obtain a fresh review. `--prompt`
+supplies a fallback for steps with no prompt.
 Use 1–32 steps with distinct names. Names and request keys accept 1–64
 ASCII letters, digits, underscores and hyphens. Unknown dependencies and
 cycles fail before launch. Dry runs only check the local plan and its order.

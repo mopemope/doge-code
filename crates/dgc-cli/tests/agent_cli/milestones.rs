@@ -210,7 +210,7 @@ depends_on=["review"]
     fs::write(&file, plan).unwrap();
     let first = json(&invoke(&[]));
     let id = first["steps"][0]["run_id"].as_str().unwrap();
-    parallel_wait(&a, id, &["succeeded"]);
+    let implementation = parallel_wait(&a, id, &["succeeded"]);
     a.wait_state(first["steps"][0]["agent_id"].as_str().unwrap(), "stopped");
     assert_success(&a.run(&["daemon", "stop"]));
     let second = json(&invoke(&[]));
@@ -221,6 +221,24 @@ depends_on=["review"]
     let third = json(&invoke(&[]));
     assert_eq!(third["steps"][2]["status"], "needs_confirmation", "{third}");
     assert_eq!(json(&invoke(&["--confirm", "final"]))["complete"], true);
+    // A successful downstream review covered the original commit only.
+    let ws = implementation["tasks"][0]["workspace_id"].as_str().unwrap();
+    let dir = PathBuf::from(stdout(&a.run(&["workspace", "path", ws])).trim());
+    fs::write(dir.join("changed"), "new implementation").unwrap();
+    git(&dir, &["add", "changed"]);
+    git(&dir, &["commit", "-qm", "later changes"]);
+    assert_success(&a.run(&["daemon", "stop"]));
+    let stale = invoke(&["--confirm", "final"]);
+    assert!(
+        !stale.status.success(),
+        "stale review accepted: {}",
+        stdout(&stale)
+    );
+    assert!(
+        stderr(&stale).contains("prerequisite changed"),
+        "{}",
+        stderr(&stale)
+    );
     fs::write(&file, plan.replace("implement", "different")).unwrap();
     assert!(!invoke(&[]).status.success());
     assert_eq!(
