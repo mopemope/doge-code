@@ -89,6 +89,8 @@ pub struct Usage {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
     pub turn_id: TurnId,
     pub snapshot: String,
     #[serde(default)]

@@ -158,6 +158,19 @@ pub struct Store {
     pub(crate) fail_purge_sync_at: std::sync::Arc<AtomicU64>,
 }
 
+pub(crate) enum CheckKey {
+    Agent(AgentId),
+    Verification(dgc_protocol::ids::TurnId),
+}
+impl CheckKey {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Agent(a) => a.as_str(),
+            Self::Verification(t) => t.as_str(),
+        }
+    }
+}
+
 impl Store {
     /// Open the store under `state_dir`, creating it and the entity directories
     /// with mode 0700. Symlinked or foreign-owned directories are refused.
@@ -168,6 +181,7 @@ impl Store {
             WORKSPACES_DIR,
             AGENTS_DIR,
             RUNS_DIR,
+            "integrations",
             "receipts",
             "checks",
             SCHEDULES_DIR,
@@ -462,7 +476,7 @@ impl Store {
 
     /// Verification is exclusive per workspace until the exit is recorded.
     /// Both the initial invalidation and the final result replace one script.
-    pub(crate) fn put_check(&self, id: &AgentId, check: &Evidence) -> Result<(), StoreError> {
+    pub(crate) fn put_check(&self, id: &CheckKey, check: &Evidence) -> Result<(), StoreError> {
         let mut previous = self.get_checks(id)?;
         previous.retain(|old| old.turn_id == check.turn_id && old.script != check.script);
         previous.truncate(31);
@@ -476,7 +490,7 @@ impl Store {
         )
     }
 
-    pub(crate) fn get_checks(&self, id: &AgentId) -> Result<Vec<Evidence>, StoreError> {
+    pub(crate) fn get_checks(&self, id: &CheckKey) -> Result<Vec<Evidence>, StoreError> {
         let dir = self.state_dir.join("checks");
         open_owned_dir(&dir).map_err(io_err(&dir))?;
         let Some(history) = self.get::<CheckHistory>("checks", id.as_str())? else {
@@ -538,6 +552,23 @@ impl Store {
 
     pub(crate) fn run_process(&self, id: &AgentId) -> Result<Option<RunProcess>, StoreError> {
         self.get(&self.process_dir(id)?, "run-process")
+    }
+
+    pub(crate) fn integrations(
+        &self,
+    ) -> Result<Vec<crate::agent::integration::Integration>, StoreError> {
+        let dir = self.state_dir.join("integrations");
+        open_owned_dir(&dir).map_err(io_err(&dir))?;
+        self.list(
+            "integrations",
+            |r: &crate::agent::integration::Integration| r.workspace_id.as_str(),
+        )
+    }
+    pub(crate) fn save_integration(
+        &self,
+        r: &crate::agent::integration::Integration,
+    ) -> Result<(), StoreError> {
+        self.put("integrations", r.workspace_id.as_str(), r)
     }
 
     pub(crate) fn receipt<T: DeserializeOwned>(&self, hash: &str) -> Result<Option<T>, StoreError> {

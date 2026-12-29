@@ -3734,6 +3734,8 @@ mod quality;
 
 #[path = "agent_cli/capacity.rs"]
 mod capacity;
+#[path = "agent_cli/integrations.rs"]
+mod integrations;
 #[path = "agent_cli/milestones.rs"]
 mod milestones;
 #[path = "agent_cli/receipts.rs"]

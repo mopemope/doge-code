@@ -291,6 +291,7 @@ impl DaemonDispatcher {
             RpcMethod::AgentCreate
                 | RpcMethod::AgentChild
                 | RpcMethod::Receipt
+                | RpcMethod::IntegrationCheck
                 | RpcMethod::RunIntegrate
                 | RpcMethod::AgentQueue
                 | RpcMethod::AgentResume
@@ -354,6 +355,8 @@ impl DaemonDispatcher {
             | RpcMethod::RunCapacity
             | RpcMethod::Receipt
             | RpcMethod::ReceiptShow
+            | RpcMethod::Integrations
+            | RpcMethod::IntegrationCheck
             | RpcMethod::RunCompare
             | RpcMethod::RunIntegrate
             | RpcMethod::ReviewDiff

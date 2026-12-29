@@ -132,7 +132,11 @@ fn hash_files(root: &Path, names: &[String], mut hash: Sha256) -> io::Result<Str
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(super) async fn capture(ws: &Workspace, base: &str, stat: bool) -> Result<Diff, RpcError> {
+pub(in crate::agent) async fn capture(
+    ws: &Workspace,
+    base: &str,
+    stat: bool,
+) -> Result<Diff, RpcError> {
     tokio::time::timeout(GIT_TIMEOUT, collect(ws, base, stat))
         .await
         .map_err(|_| invalid("git review timed out"))?

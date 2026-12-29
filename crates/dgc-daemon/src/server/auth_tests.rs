@@ -103,6 +103,8 @@ fn socket_auth_classifies_every_rpc_method_for_each_context() {
         RUN_CAPACITY,
         RECEIPT,
         RECEIPT_SHOW,
+        INTEGRATIONS,
+        INTEGRATION_CHECK,
         RUN_INTEGRATE,
         REVIEW_DIFF,
         REVIEW_REQUEST,

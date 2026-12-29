@@ -32,6 +32,8 @@ impl From<RpcMethod> for Access {
             | RunCapacity
             | Receipt
             | ReceiptShow
+            | Integrations
+            | IntegrationCheck
             | RunIntegrate
             | ReviewDiff
             | ReviewRequest

@@ -73,6 +73,8 @@ rpc_methods! {
     RunCapacity => RUN_CAPACITY = "run.capacity",
     Receipt => RECEIPT = "receipt.submit",
     ReceiptShow => RECEIPT_SHOW = "receipt.show",
+    Integrations => INTEGRATIONS = "run.integrations",
+    IntegrationCheck => INTEGRATION_CHECK = "run.integrationCheck",
     RunIntegrate => RUN_INTEGRATE = "run.integrate",
     ReviewDiff => REVIEW_DIFF = "review.diff",
     ReviewRequest => REVIEW_REQUEST = "review.request",

@@ -13,7 +13,8 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dgc_protocol::ids::{AgentId, TurnId, WorkspaceId};
+use crate::store::CheckKey;
+use dgc_protocol::ids::{TurnId, WorkspaceId};
 use dgc_protocol::methods::{
     MAX_SCRIPT_LOG_BYTES, ScriptFileState, ScriptListResult, ScriptLogsResult, ScriptState,
     ScriptStatus, ScriptTrustState,
@@ -21,6 +22,7 @@ use dgc_protocol::methods::{
 use dgc_protocol::model::{Workspace, WorkspaceState};
 use dgc_protocol::review::Evidence;
 use dgc_protocol::rpc::{INTERNAL, INVALID_PARAMS, INVALID_STATE};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStderr, ChildStdout};
 use tokio::sync::{RwLock, RwLockWriteGuard, watch};
@@ -276,7 +278,7 @@ impl ScriptManager {
         &self,
         id: &WorkspaceId,
         name: &str,
-        check: Option<(AgentId, TurnId, String)>,
+        check: Option<(CheckKey, TurnId, String)>,
     ) -> Result<(), ScriptError> {
         let gate = self.start_gate.read().await;
         if *gate {
@@ -342,6 +344,7 @@ impl ScriptManager {
                 return Err(ScriptError::InvalidParams("verification command too long"));
             }
             let record = Evidence {
+                config_hash: Some(format!("{:x}", Sha256::digest(&file.bytes))),
                 turn_id,
                 snapshot,
                 finished_snapshot: None,
@@ -532,7 +535,7 @@ async fn supervise(
     writer: LogWriter,
     stop: watch::Receiver<Option<Duration>>,
     execution: watch::Sender<Execution>,
-    evidence: Option<(Store, AgentId, Evidence, Workspace)>,
+    evidence: Option<(Store, CheckKey, Evidence, Workspace)>,
 ) {
     let stopped = stop.clone();
     let pid = process.pid();
@@ -589,7 +592,7 @@ async fn supervise(
         check.exit_code = status.and_then(|s| s.code());
         check.signal = status.and_then(|s| s.signal());
         if store.put_check(&agent, &check).is_err() {
-            tracing::warn!(agent_id=%agent,"could not record verification exit");
+            tracing::warn!(check_id=%agent.as_str(),"could not record verification exit");
         }
     }
     execution.send_replace(Execution::Exited { status, ended_at });
