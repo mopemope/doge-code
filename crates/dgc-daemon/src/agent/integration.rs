@@ -3,14 +3,12 @@ use super::{ledger::unavailable, review, runs::Runs};
 use crate::store::CheckKey;
 use dgc_protocol::{
     ids::{AttemptId, RunId, TurnId, WorkspaceId},
-    methods::ScriptTrustState,
     model::Workspace,
     review::Verdict,
     rpc::{INVALID_STATE, RpcError},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Integration {
@@ -183,14 +181,7 @@ impl Runs {
             } else {
                 None
             };
-            let config = self
-                .scripts
-                .list(&r.workspace_id)
-                .await
-                .ok()
-                .filter(|s| s.trust == ScriptTrustState::Trusted)
-                .and_then(|s| s.content)
-                .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
+            let config = self.scripts.trusted_config_hash(&r.workspace_id).await;
             let mut checks = Vec::new();
             let mut latest = std::collections::HashMap::new();
             for (script, id) in &r.history {

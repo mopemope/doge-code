@@ -111,7 +111,9 @@ pub async fn start(mut args: Dev, source: Option<AgentId>, json: bool) -> CliRes
         if args.base.is_some() {
             return Err("cannot override the source checkout base".into());
         }
-        let diff: Review = c.call(REVIEW_DIFF, &json!({"target":id})).await?;
+        let diff: Review = c
+            .call(REVIEW_DIFF, &json!({"target":id,"base":"HEAD"}))
+            .await?;
         let diff = diff.diff;
         if diff.snapshot.is_none()
             || diff.pages > 1
@@ -133,14 +135,15 @@ pub async fn start(mut args: Dev, source: Option<AgentId>, json: bool) -> CliRes
             .ok_or("start in a Git checkout")?;
         let known = dgc_client::list_workspaces(&mut c, WorkspaceListParams::default()).await?;
         if let Some(ws) = known.iter().find(|w| w.path == root) {
-            let base = match args.base {
-                Some(base) => base,
-                None if ws.owned => {
-                    let r: Review = c.call(REVIEW_DIFF, &json!({"target":ws.id})).await?;
-                    r.diff.head
-                }
-                None => "HEAD".into(),
-            };
+            let mut base = args.base.unwrap_or_else(|| "HEAD".into());
+            if ws.owned {
+                // Resolve HEAD and relative refs in the selected worktree,
+                // before run creation switches to the project directory.
+                let r: Review = c
+                    .call(REVIEW_DIFF, &json!({"target":ws.id,"base":base}))
+                    .await?;
+                base = r.diff.base;
+            }
             (ws.project_id.clone(), base)
         } else {
             let p: Project = c
@@ -230,6 +233,28 @@ async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value,
         .unwrap_or_else(|| vec!["check".into()]);
     let mut result = json!({"run_id":r.id,"task_id":t.id,"workspace_id":t.workspace_id,"agent_id":id,"attempt_id":a.attempt.id,"required_checks":required,"complete":false,"state":a.status});
     let code = match a.status {
+        _ if t.slot == Some(dgc_protocol::run::Slot::StopUnconfirmed) => {
+            result["state"] = json!("stop_unconfirmed");
+            5
+        }
+        _ if t.slot == Some(dgc_protocol::run::Slot::Resumed)
+            || (a.status == AttemptStatus::Succeeded && t.slot.is_some()) =>
+        {
+            let agent: dgc_protocol::model::Agent =
+                c.call(AGENT_GET, &AgentIdParams { id: id.clone() }).await?;
+            use dgc_protocol::model::AgentState;
+            result["state"] = match agent.state {
+                AgentState::WaitingPermission => {
+                    result["state"] = json!("waiting_permission");
+                    return Ok((result, 4));
+                }
+                AgentState::Idle if !agent.stop_when_idle => json!("follow_up"),
+                // One-shot turns publish Idle before closing the provider. Read
+                // the final outcome only once the run ledger releases the slot.
+                _ => json!("running"),
+            };
+            1
+        }
         AttemptStatus::Failed => 3,
         AttemptStatus::WaitingPermission => 4,
         AttemptStatus::NeedsReview => 5,
@@ -304,26 +329,6 @@ async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value,
             result["state"] = json!(state);
             result["complete"] = json!(code == 0);
             code
-        }
-        _ if t.slot == Some(dgc_protocol::run::Slot::StopUnconfirmed) => {
-            result["state"] = json!("stop_unconfirmed");
-            5
-        }
-        AttemptStatus::Succeeded if t.slot.is_some() => {
-            let agent: dgc_protocol::model::Agent =
-                c.call(AGENT_GET, &AgentIdParams { id: id.clone() }).await?;
-            use dgc_protocol::model::AgentState;
-            result["state"] = match agent.state {
-                AgentState::WaitingPermission => {
-                    result["state"] = json!("waiting_permission");
-                    return Ok((result, 4));
-                }
-                AgentState::Idle if !agent.stop_when_idle => json!("follow_up"),
-                // One-shot turns publish Idle before closing the provider. Read
-                // the final outcome only once the run ledger releases the slot.
-                _ => json!("running"),
-            };
-            1
         }
         _ => {
             result["state"] = json!("running");

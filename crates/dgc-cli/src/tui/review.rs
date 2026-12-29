@@ -40,6 +40,9 @@ pub struct Pane {
     pub(super) notice: Option<String>,
     pub(super) offset: usize,
     pub(super) pending: Option<RunId>,
+    // Retain the submitted text on uncertain delivery. Only an explicit
+    // edit and Enter can send it again, and never against another target.
+    draft: Option<LineEditor>,
     snapshot: Option<String>,
     can_act: bool,
     untracked: std::collections::BTreeMap<usize, String>,
@@ -62,6 +65,7 @@ impl Pane {
             mode: Mode::Browse,
             notice: None,
             pending: None,
+            draft: None,
             snapshot: None,
             can_act: false,
             untracked: Default::default(),
@@ -157,15 +161,21 @@ impl Pane {
                     if status.snapshot != self.snapshot || status.agent_id.as_str() != self.target {
                         return Err("Changed. R reload".into());
                     }
-                    self.notice = Some(format!("{} open findings · R diff", status.open_findings));
+                    self.notice = Some(if status.reviews_incomplete {
+                        "Incomplete review history · request a new review · R diff".into()
+                    } else {
+                        format!("{} open findings · R diff", status.open_findings)
+                    });
                     self.rows.clear();
                     self.untracked.clear();
                     self.selected = 0;
                     self.offset = 0;
                     self.page = 1;
                     self.pages = 1;
-                    for r in status.reviews {
-                        let current = if r.matches_snapshot {
+                    for (index, r) in status.reviews.into_iter().enumerate() {
+                        let current = if status.reviews_incomplete || index > 0 {
+                            "history"
+                        } else if r.matches_snapshot {
                             "current"
                         } else {
                             "stale"
@@ -194,6 +204,7 @@ impl Pane {
                 }
                 REVIEW_SEND if value["sent"] == true => {
                     self.notes.clear();
+                    self.draft = None;
                     self.can_act = false;
                     self.notice = Some("Feedback sent. R reload".into());
                 }
@@ -207,7 +218,14 @@ impl Pane {
         });
         if let Err(e) = result {
             self.can_act = false;
-            self.notice = Some(escape_line(&e));
+            self.notice = Some(if self.draft.is_some() {
+                format!(
+                    "Draft kept · check logs before retry · m edit · {}",
+                    escape_line(&e)
+                )
+            } else {
+                escape_line(&e)
+            });
         }
     }
 
@@ -220,14 +238,14 @@ impl Pane {
 
     pub(super) fn key(&mut self, key: KeyInput, fx: &mut Vec<Effect>) -> bool {
         if self.pending.is_some() {
-            return key.key == Key::Esc && self.notes.is_empty();
+            return key.key == Key::Esc && self.notes.is_empty() && self.draft.is_none();
         }
         if key.key == Key::Esc {
             if matches!(self.mode, Mode::Send) {
                 self.offset = 0;
             }
             self.mode = match self.mode {
-                Mode::Browse if self.notes.is_empty() => return true,
+                Mode::Browse if self.notes.is_empty() && self.draft.is_none() => return true,
                 Mode::Browse => Mode::Discard,
                 _ => Mode::Browse,
             };
@@ -260,7 +278,8 @@ impl Pane {
                     self.mode = Mode::Browse;
                 }
                 Mode::Message(e) if !e.text().trim().is_empty() => {
-                    let message = e.take();
+                    let message = e.text().to_owned();
+                    self.draft = Some(std::mem::take(e));
                     self.call(REVIEW_SEND,json!({"agent_id":self.target,"message":message,"snapshot":self.snapshot,"notes":[]}),fx);
                     self.mode = Mode::Browse;
                 }
@@ -316,8 +335,8 @@ impl Pane {
                     );
                 }
             }
-            Key::Char('m') if self.can_act && self.notes.is_empty() => {
-                self.mode = Mode::Message(LineEditor::default())
+            Key::Char('m') if (self.can_act || self.draft.is_some()) && self.notes.is_empty() => {
+                self.mode = Mode::Message(self.draft.take().unwrap_or_default())
             }
             Key::Char('C') if self.can_act => self.mode = Mode::Request("codex"),
             Key::Char('L') if self.can_act => self.mode = Mode::Request("claude"),
@@ -341,7 +360,11 @@ impl Pane {
             Key::Char('u') => {
                 self.notes.pop();
             }
-            Key::Char('c') if self.can_act && self.rows[self.selected].anchor.is_some() => {
+            Key::Char('c')
+                if self.draft.is_none()
+                    && self.can_act
+                    && self.rows[self.selected].anchor.is_some() =>
+            {
                 self.mode = Mode::Comment(LineEditor::default())
             }
             Key::Char('v') if self.can_act => self.mode = Mode::Verify(LineEditor::default()),
@@ -358,6 +381,54 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delivery_review_missing_latest_is_never_shown_as_current() {
+        use dgc_protocol::ids::{AgentId, TurnId};
+        let id = AgentId::generate();
+        let turn = TurnId::generate();
+        let mut pane = Pane::new(id.to_string(), None, &mut vec![]);
+        pane.snapshot = Some("snapshot".into());
+        let row = json!({"verdict":"approved","issues":[],"agent_id":AgentId::generate(),"target_id":id,"target_turn_id":turn,"reviewer_turn_id":TurnId::generate(),"provider":"codex","state":"stopped","snapshot":"snapshot","matches_snapshot":true,"outcome":"succeeded"});
+        for incomplete in [true, false] {
+            let token = RunId::generate();
+            pane.pending = Some(token.clone());
+            pane.done(token,REVIEW_STATUS,Ok(json!({"agent_id":id,"turn_id":turn,"latest_turn":turn,"latest_outcome":"succeeded","snapshot":"snapshot","reviews":[row,row],"reviews_incomplete":incomplete,"open_findings":0,"checks":[]})));
+            assert_eq!(
+                pane.rows
+                    .iter()
+                    .filter(|r| r.text.contains("current approved"))
+                    .count(),
+                usize::from(!incomplete)
+            );
+            assert_eq!(
+                pane.notice.as_deref().unwrap().contains("Incomplete"),
+                incomplete
+            );
+        }
+    }
+    #[test]
+    fn delivery_review_failed_message_keeps_draft_without_resending() {
+        let mut fx = vec![];
+        let mut pane = Pane::new("agent".into(), None, &mut fx);
+        fx.clear();
+        pane.pending = None;
+        pane.can_act = true;
+        pane.snapshot = Some("initial".into());
+        for k in [Key::Char('m'), Key::Char('x'), Key::Enter] {
+            pane.key(KeyInput::new(k), &mut fx);
+        }
+        assert_eq!(fx.len(), 1);
+        assert!(!pane.key(KeyInput::new(Key::Esc), &mut fx));
+        pane.done(
+            pane.pending.clone().unwrap(),
+            REVIEW_SEND,
+            Err("changed".into()),
+        );
+        pane.key(KeyInput::new(Key::Enter), &mut fx);
+        assert_eq!(fx.len(), 1);
+        pane.key(KeyInput::new(Key::Char('m')), &mut fx);
+        assert_eq!(pane.editor().unwrap().text(), "x");
+    }
     #[test]
     fn m18_review_request_needs_confirmation() {
         let mut fx = vec![];

@@ -9,7 +9,7 @@ use crate::store::ReviewLink;
 use dgc_protocol::{
     event::{EventKind, TurnOutcome},
     ids::{AgentId, RunId, TurnId, WorkspaceId},
-    methods::{AgentCreateParams, AgentEventsParams, AgentIdParams, MAX_EVENTS_LIMIT},
+    methods::{AgentCreateParams, AgentIdParams},
     model::{ProviderKind, Workspace},
     review::*,
     rpc::{INVALID_PARAMS, INVALID_STATE, RpcError},
@@ -168,15 +168,7 @@ fn assess(text: &str) -> Option<Assessment> {
 }
 impl Runs {
     pub(super) fn latest_result(&self, id: &AgentId) -> Option<(TurnId, Option<TurnOutcome>)> {
-        let events = self
-            .agents
-            .events_page(&AgentEventsParams {
-                agent_id: id.clone(),
-                since_seq: 0,
-                limit: MAX_EVENTS_LIMIT,
-                tail: Some(MAX_EVENTS_LIMIT),
-            })
-            .ok()?;
+        let events = self.agents.review_events(id).ok()?;
         crate::answer::latest_turn(&events)
     }
 
@@ -217,12 +209,7 @@ impl Runs {
                 AttemptState::NeedsReview => Some(TurnOutcome::Unknown),
                 _ => None,
             };
-            let events = self.agents.events_page(&AgentEventsParams {
-                agent_id: id.clone(),
-                since_seq: 0,
-                limit: MAX_EVENTS_LIMIT,
-                tail: Some(MAX_EVENTS_LIMIT),
-            })?;
+            let events = self.agents.review_events(&id)?;
             let latest = crate::answer::latest_turn(&events);
             for event in events
                 .into_iter()
@@ -248,11 +235,20 @@ impl Runs {
                 .map_err(|_| invalid("verification evidence unavailable"))?;
 
             checks.retain(|e| latest.as_ref().is_some_and(|(turn, _)| e.turn_id == *turn));
+            let config = if checks.is_empty() {
+                None
+            } else {
+                self.scripts.trusted_config_hash(&ws.id).await
+            };
             result.checks = checks
                 .iter()
                 .map(|e| CheckSummary {
                     script: e.script.clone(),
-                    verdict: verdict(Some(e), &result.diff),
+                    verdict: if config.is_some() && config == e.config_hash {
+                        verdict(Some(e), &result.diff)
+                    } else {
+                        Verdict::Stale
+                    },
                     snapshot: e.snapshot.clone(),
                     started_at: e.started_at,
                     ended_at: e.ended_at,
@@ -262,7 +258,7 @@ impl Runs {
                 })
                 .collect();
             result.evidence = checks.into_iter().next();
-            result.verification = verdict(result.evidence.as_ref(), &result.diff);
+            result.verification = result.checks.first().map_or(Verdict::NotRun, |e| e.verdict);
         }
         if let Some(expected) = p.snapshot
             && result.diff.snapshot.as_ref() != Some(&expected)
@@ -397,12 +393,7 @@ impl Runs {
         matches_snapshot: bool,
         limit: usize,
     ) -> Result<IndependentReview, RpcError> {
-        let events = self.agents.events_page(&AgentEventsParams {
-            agent_id: reviewer.id.clone(),
-            since_seq: 0,
-            limit: MAX_EVENTS_LIMIT,
-            tail: Some(MAX_EVENTS_LIMIT),
-        })?;
+        let events = self.agents.review_events(&reviewer.id)?;
         // A later conversation on a resumed reviewer never replaces the review.
         let outcome = crate::answer::latest_turn(&events)
             .filter(|(id, _)| id == &link.reviewer_turn_id)

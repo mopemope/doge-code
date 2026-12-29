@@ -181,6 +181,16 @@ impl ScriptManager {
         lock(&self.runs)
     }
 
+    /// A checkout snapshot can omit ignored dgc.json files. Bind evidence
+    /// to the exact configuration that is still trusted for this project.
+    pub(crate) async fn trusted_config_hash(&self, id: &WorkspaceId) -> Option<String> {
+        let result = self.list(id).await.ok()?;
+        if result.trust != ScriptTrustState::Trusted {
+            return None;
+        }
+        Some(format!("{:x}", Sha256::digest(result.content?.as_bytes())))
+    }
+
     pub async fn list(&self, id: &WorkspaceId) -> Result<ScriptListResult, ScriptError> {
         let workspace = self.active_workspace(id)?;
         let project = self.workspaces.get_project(&workspace.project_id)?;

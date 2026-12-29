@@ -105,6 +105,8 @@ with status 1 without recording trust.
 Run from a local Git checkout. The project is registered on demand. Each
 task starts a single Run on a new branch from committed HEAD. Uncommitted
 changes stay in place. Use `--base REF` for another starting point.
+In a managed worktree, dgc resolves the ref in that worktree, including
+`HEAD` and `HEAD~1`.
 `--worktree` makes the default explicit. Codex is the default provider.
 `--profile NAME`, `--provider claude`, `--model NAME` and `--plan` (planning
 prompt with Claude plan or Codex read-only) select launch settings.
@@ -130,7 +132,8 @@ dgc task create --from-agent AGENT "Continue from the committed fix"
 Use the printed task, agent, workspace and attempt IDs. Repeat the same
 request ID and inputs for a lost launch receipt. Without an ID the CLI
 generates a new key. From-agent starts a fresh conversation at the clean
-source HEAD. The original conversation and workspace are retained.
+source HEAD. Committed patches can span multiple pages. The original
+conversation and workspace are retained.
 Send resumes for one turn. Retry needs a failed original attempt and
 follows Run retry rules. History shows attempts and recent turns for the
 current attempt. Status, verify and review use the latest checkout.
@@ -142,7 +145,9 @@ review, no open notes and all required checks passing. Repeat `--check` on
 dev to select required scripts (default `check`). Other results include
 1 for manual action, 3 for failure, 4 for permission, 5 for review, 6 for
 interruption and 124 for timeout. Wait follows one-shot follow-ups through
-provider shutdown. An idle manually resumed session needs user action.
+provider shutdown. A permission request on a resumed session takes priority
+over a failed original attempt. The original failure still requires a retry.
+An idle manually resumed session needs user action.
 No command advances a workflow implicitly.
 This repository provides [dgc.json](dgc.json) and [workflow.toml](workflow.toml).
 Configure a non-auto, non-MCP developer profile for the workflow, then
@@ -581,7 +586,10 @@ In this pane, use `c` to draft a line comment, `u` to undo, `s` then Enter
 to send the drafts and `v` to run a named trusted script. Use `m` with no
 drafts to send a follow-up to a stopped task. Press `C` (Codex) or `L`
 (Claude), then Enter to request an independent review. Esc cancels.
-Use `t` for review results and `R` for the current patch. Actions require
+Use `t` for review results and `R` for the current patch. Only the latest
+matching review with complete history is marked current. If sending a
+follow-up fails, check the logs before retrying. Press `m` to reopen the
+draft, or reload the patch with `R` first if it changed. Actions require
 a run agent with a complete snapshot.
 
 On an untracked filename, `f` loads the same preview as
@@ -625,7 +633,8 @@ This starts the named script asynchronously. Reload to inspect the latest
 check. Its private record includes the turn, script, command, directory,
 OS, architecture, shell, times, exit status and start/end snapshot hashes.
 Only an observed, uninterrupted exit 0 with matching start, end and current
-snapshots passes. A nonzero exit fails. Missing evidence, a stopped check,
+snapshots passes. The trusted `dgc.json` must also match the configuration
+used at launch, including when Git ignores that file. A nonzero exit fails. Missing evidence, a stopped check,
 an outdated snapshot and no check are distinct from a pass. A model's
 report never counts as verification.
 

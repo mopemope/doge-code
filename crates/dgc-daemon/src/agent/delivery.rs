@@ -33,6 +33,9 @@ impl Runs {
         }: Query,
     ) -> Result<Value, RpcError> {
         let Some(id) = run else { return Ok(json!({})) };
+        // Keep follow-ups and retries out of the interval between observing
+        // the task heads and recording the immutable PR association.
+        let admission = self.admission.lock().await;
         let record = self.agents.run_record(&id)?;
         if record.origin.is_none() {
             return Err(RpcError::new(INVALID_STATE, "expected a parallel run"));
@@ -76,7 +79,6 @@ impl Runs {
             }
         }
         let saved = {
-            let _lock = self.admission.lock().await;
             let old = store.delivery(&id).map_err(unavailable)?;
             if let Some(new) = link {
                 if new.pr == 0
@@ -99,6 +101,7 @@ impl Runs {
                 old
             }
         };
+        drop(admission);
         let mut candidates = vec![];
         if let Some(sha) =
             merge.filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))

@@ -1300,23 +1300,30 @@ fn notification(state: &mut State, method: &str, params: &Value) -> Vec<Provider
             }
             Vec::new()
         }
-        "turn/plan/updated"
-            if state.current_turn.is_some()
-                && params["turnId"].as_str() == state.current_turn.as_deref()
-                && params["threadId"].as_str() == state.thread_id.as_deref() =>
+        // The actor attributes untagged events to its active local turn.
+        // Only publish item text or mutate buffers for this exact provider turn.
+        "item/started"
+        | "item/agentMessage/delta"
+        | "item/completed"
+        | "thread/tokenUsage/updated"
+        | "turn/plan/updated"
+            if state.thread_id.is_none()
+                || state.current_turn.is_none()
+                || params["threadId"].as_str() != state.thread_id.as_deref()
+                || params["turnId"].as_str() != state.current_turn.as_deref() =>
         {
-            interactive::plan(params)
+            Vec::new()
         }
+        "turn/plan/updated" => interactive::plan(params),
         "turn/started" | "turn/completed" => turn_notification(state, method, params),
         "item/started" => item_started(state, params),
         "item/agentMessage/delta" => message_delta(state, params),
         "item/completed" => item_completed(state, params),
         "thread/tokenUsage/updated" => {
-            if let Some(turn_id) = params["turnId"].as_str()
-                && state.current_turn.as_deref() == Some(turn_id)
-            {
-                state.usage = Some((turn_id.to_owned(), params["tokenUsage"].clone()));
-            }
+            state.usage = state
+                .current_turn
+                .clone()
+                .map(|turn| (turn, params["tokenUsage"].clone()));
             Vec::new()
         }
         "error" => {
@@ -1985,6 +1992,10 @@ mod tests {
         {
             let mut msg = serde_json::from_str::<Value>(line).unwrap()["msg"]["params"].take();
             msg["turnId"] = json!("first");
+            // The production handshake establishes the thread before any samples.
+            state
+                .thread_id
+                .get_or_insert_with(|| msg["threadId"].as_str().unwrap().to_owned());
             for _ in 0..2 {
                 notification(&mut state, "thread/tokenUsage/updated", &msg);
             }
@@ -2077,6 +2088,31 @@ mod tests {
         assert_eq!(decision(Decision::Deny), "cancel");
     }
 
+    #[test]
+    fn delivery_review_other_turn_items_cannot_supply_an_answer() {
+        let mut s = State {
+            thread_id: Some("thread".into()),
+            current_turn: Some("turn".into()),
+            ..Default::default()
+        };
+        for params in [
+            json!({"threadId":"thread"}),
+            json!({"turnId":"turn"}),
+            json!({}),
+        ] {
+            let mut msg = params;
+            msg["item"] =
+                json!({"type":"agentMessage","id":"m","phase":"final_answer","text":"old"});
+            assert!(notification(&mut s, "item/completed", &msg).is_empty());
+        }
+        for (thread, turn) in [("other", "turn"), ("thread", "other")] {
+            let params = json!({"threadId":thread,"turnId":turn,"itemId":"m","delta":"old","item":{"type":"agentMessage","id":"m","phase":"final_answer","text":"old"}});
+            for method in ["item/started", "item/agentMessage/delta", "item/completed"] {
+                assert!(notification(&mut s, method, &params).is_empty());
+                assert!(s.messages.is_empty());
+            }
+        }
+    }
     #[test]
     fn m18_long_commentary_stays_out_of_answers() {
         let mut s = State::default();

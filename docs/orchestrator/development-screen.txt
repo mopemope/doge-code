@@ -144,3 +144,63 @@ Keys  C
 │                                 ││> Review the change                                                              │
 └─────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────────┘
 daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+
+Linux tmux 118x26 · stopped task · D then external edit before sending the follow-up
+
+Keys  m Please verify the new test Enter
+
+┌ dgc ────────────────────────────┐┌ agt_…84e4fc claude stopped Update tests ────────────────────────────────────────┐
+│▾ repo                           ││[1] state: starting                                                              │
+│  ▾ ws dgc/task_01a2c0dd3f11707d…││[2] user (queue): Update tests                                                   │
+│    ■ claude Update tests        ││[3] turn started                                                                 │
+│                                 ││[4] state: running                                                               │
+│                                 ││[5] ┌ Review diff ─────────────────────────────────────────────────────────┐     │
+│                                 ││    │agt_01a2c0dd3f11707daef74f259084e4fc   0 drafts                       │     │
+│                                 ││    │Draft kept · check logs before retry · m edit · daemon error -32009: …│     │
+│                                 ││[6] │c note u undo s send m message v verify C/L review t status f preview │     │
+│                                 ││[7] │› Turn turn_01a2c0dd3f11707daef74f26e930d802  Succeeded               │     │
+│                                 ││[8] │  Tokens  input unknown  output 1  total unknown                      │     │
+│                                 ││    │  Verification  not run                                               │     │
+│                                 ││    │  Model report (unverified)  ## Updated tests\n- Added a regression c…│     │
+│                                 ││    │  Base d2a04353ebf3128faab7bc9e1dfdb098c817e6dc → d2a04353ebf3128faab…│     │
+│                                 ││    │  ── Committed ──                                                     │     │
+│                                 ││    │  ── Staged ──                                                        │     │
+│                                 ││    │  ── Unstaged ──                                                      │     │
+│                                 ││    │  ── Untracked ──                                                     │     │
+│                                 ││    │  test.txt                                                            │     │
+│                                 ││    └──────────────────────────────────────────────────────────────────────┘     │
+│                                 ││                                                                                 │
+│                                 │└─────────────────────────────────────────────────────────────────────────────────┘
+│                                 │┌ send: queue│steer│interrupt → agt_…84e4fc Update tests ─────────────────────────┐
+│                                 ││> press i to type to the selected agent                                          │
+└─────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+
+Keys  m
+
+┌ dgc ────────────────────────────┐┌ agt_…84e4fc claude stopped Update tests ────────────────────────────────────────┐
+│▾ repo                           ││[1] state: starting                                                              │
+│  ▾ ws dgc/task_01a2c0dd3f11707d…││[2] user (queue): Update tests                                                   │
+│    ■ claude Update tests        ││[3] turn started                                                                 │
+│                                 ││[4] ┌ Review diff ─────────────────────────────────────────────────────────┐     │
+│                                 ││[5] │agt_01a2c0dd3f11707daef74f259084e4fc   0 drafts                       │     │
+│                                 ││    │Draft kept · check logs before retry · m edit · daemon error -32009: …│     │
+│                                 ││    │Enter sends a follow-up to this task   Esc cancel                     │     │
+│                                 ││[6] │> Message  Please verify the new test                                 │     │
+│                                 ││[7] │› Turn turn_01a2c0dd3f11707daef74f26e930d802  Succeeded               │     │
+│                                 ││[8] │  Tokens  input unknown  output 1  total unknown                      │     │
+│                                 ││    │  Verification  not run                                               │     │
+│                                 ││    │  Model report (unverified)  ## Updated tests\n- Added a regression c…│     │
+│                                 ││    │  Base d2a04353ebf3128faab7bc9e1dfdb098c817e6dc → d2a04353ebf3128faab…│     │
+│                                 ││    │  ── Committed ──                                                     │     │
+│                                 ││    │  ── Staged ──                                                        │     │
+│                                 ││    │  ── Unstaged ──                                                      │     │
+│                                 ││    │  ── Untracked ──                                                     │     │
+│                                 ││    │  test.txt                                                            │     │
+│                                 ││    └──────────────────────────────────────────────────────────────────────┘     │
+│                                 ││                                                                                 │
+│                                 │└─────────────────────────────────────────────────────────────────────────────────┘
+│                                 │┌ send: queue│steer│interrupt → agt_…84e4fc Update tests ─────────────────────────┐
+│                                 ││> press i to type to the selected agent                                          │
+└─────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────────────┘
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
