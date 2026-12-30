@@ -64,6 +64,10 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+// Whether the tested integration and every approval behind it still hold.
+fn unchanged(fresh: &Value, state: &Value) -> bool {
+    fresh["integration"] == state["integration"] && fresh["reason"] == "running"
+}
 impl Delivery {
     pub(super) fn new(target: Target, base: &str, steps: &[Step]) -> Result<Self, RpcError> {
         let parts: Vec<_> = target.repo.split('/').collect();
@@ -138,7 +142,9 @@ impl Delivery {
         self.detail = Some(reason.into());
     }
     pub(super) fn rearm(&mut self) {
-        if matches!(self.stage, Stage::Blocked | Stage::Unknown)
+        // After the repair limit this only observes GitHub again, for example
+        // a rerun of the same commit. It grants no further repair.
+        if matches!(self.stage, Stage::Blocked | Stage::Unknown | Stage::Failed)
             && let Some(stage) = self.resume.take()
         {
             self.stage = if stage == Stage::Passing {
@@ -316,7 +322,7 @@ impl Runs {
             return Ok(());
         }
         let fresh = self.evaluate(f, None, &[], None).await?;
-        if fresh["integration"] != state["integration"] || fresh["reason"] != "running" {
+        if !unchanged(&fresh, state) {
             return Ok(());
         }
         d.branch = Some(branch);
@@ -415,9 +421,8 @@ impl Runs {
                     }
                     Checks::Failed(_) => d.stop(Failed, "ci_repair_limit"),
                     Checks::Pass if d.stage != Passing => d.stage = Passing,
-                    // Local evidence was evaluated after the first read, and
-                    // the merge API compares only the head. Read the target
-                    // again so that nothing slow separates it from the merge.
+                    // The merge API compares only the head, so read the target
+                    // once more. Stops stay possible during the read.
                     Checks::Pass => {
                         drop(active);
                         let last = remote.read().await;
@@ -425,17 +430,32 @@ impl Runs {
                         if !self.current_delivery(f, &active)? {
                             return Ok(());
                         }
-                        if last.is_ok_and(|v| v.mergeable(&remote, base, n, head, &d.target)) {
-                            d.stage = Merging;
-                            d.next = 0;
-                            self.save_delivery(f, &d, &mut active)?;
-                            if !remote.merge(n, head).await {
-                                d.detail = Some("verify_merge".into());
+                        match last.map_or(Ok(Checks::Wait), |v| {
+                            v.recheck(&remote, base, n, head, &d.target)
+                        }) {
+                            Ok(Checks::Pass) => {
+                                // Findings, reviews and feedback live outside
+                                // the workflow record and are written under
+                                // admission. Hold it from this evaluation to
+                                // the durable intent so that an objection
+                                // either stops the merge or follows it.
+                                let admission = self.admission.lock().await;
+                                let fresh = self.evaluate(f, None, &[], None).await?;
+                                if !unchanged(&fresh, state) {
+                                    return Ok(());
+                                }
+                                d.stage = Merging;
+                                d.next = 0;
+                                self.save_delivery(f, &d, &mut active)?;
+                                drop(admission);
+                                if !remote.merge(n, head).await {
+                                    d.detail = Some("verify_merge".into());
+                                }
                             }
-                        } else if d.polls < 120 {
-                            d.stage = Watching;
-                        } else {
-                            d.stop(Blocked, "ci_timeout");
+                            Ok(Checks::Blocked) => d.stop(Blocked, "check_ci_or_reviews"),
+                            Ok(_) if d.polls < 120 => d.stage = Watching,
+                            Ok(_) => d.stop(Blocked, "ci_timeout"),
+                            Err(reason) => d.stop(Blocked, reason),
                         }
                     }
                 }
@@ -493,5 +513,23 @@ mod tests {
         d.receipt(&json!({"mergeCommit":{"oid":"a".repeat(40)}}));
         assert!(d.merged());
         assert_eq!(d.settled(), Some("complete"));
+    }
+
+    #[test]
+    fn workflow_ship_rearms_observation_after_the_repair_limit() {
+        let mut d = delivery(Stage::Watching);
+        d.repairs = (0..MAX_REPAIRS)
+            .map(|_| Repair {
+                base: "a".repeat(40),
+                job: "Test".into(),
+            })
+            .collect();
+        d.polls = 7;
+        d.stop(Stage::Failed, "ci_repair_limit");
+        assert_eq!(d.settled(), Some("failed"));
+        d.rearm();
+        assert_eq!(d.stage, Stage::Watching);
+        assert!(d.settled().is_none());
+        assert_eq!((d.polls, d.next, d.repairs.len()), (0, 0, MAX_REPAIRS));
     }
 }

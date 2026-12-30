@@ -241,3 +241,28 @@ fn workflow_cycle_requires_explicit_test_and_confirmation() {
         matches!(reply(&mut b,Ok(Value::Null)).as_slice(),[Effect::Call{params,..}] if params["action"]=="cycle" && params["cycle_check"]=="check")
     );
 }
+
+#[test]
+fn workflow_progress_points_stopped_delivery_to_the_cli() {
+    let screen = |b: &Board| {
+        let backend = ratatui::backend::TestBackend::new(76, 18);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| b.draw(frame)).unwrap();
+        let cells = terminal.backend().buffer().content().iter();
+        cells.map(|cell| cell.symbol()).collect::<String>()
+    };
+    let mut b = board();
+    b.page = Page::Progress;
+    b.draft = None;
+    b.state = json!({"id":"graph.1","phase":"active","reason":"action_required","auto_advance":false,
+        "steps":[{"name":"left","status":"succeeded"}]});
+    assert!(screen(&b).contains("g continue"));
+    b.state["delivery"] = json!({"status":"watching","repo":"a/b","repairs":0});
+    let text = screen(&b);
+    assert!(!text.contains("g continue") && text.contains("continue from the CLI"));
+    assert!(press(&mut b, Key::Char('g')).is_empty());
+    assert!(b.error.is_some());
+    b.error = None;
+    b.state["complete"] = json!(true);
+    assert!(!screen(&b).contains("continue"));
+}

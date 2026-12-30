@@ -317,8 +317,11 @@ GitHub. The daemon queries GitHub outside the workflow lock and checks the
 active record and integration again before writing an intent. The Git and
 gh subprocesses in `ship/github.rs` use the spawn registry, bounded reads
 and deadlines. Each remote mutation has a separate read-back phase.
+Each command owns its process group, which a timeout terminates.
 A push carries an exact lease on the observed remote SHA. A merge follows
-a second full read taken after the local evidence check. A stopped or
+a second full read. After it the driver evaluates local evidence again and
+holds the admission lock until the merge intent is durable, because findings
+and reviews are stored outside the workflow record. A stopped or
 merged stage releases the driver in the same record write, and an
 unexpected delivery error removes the workflow from the active set.
 A required CI failure adds a reserved repair step at the pushed SHA.

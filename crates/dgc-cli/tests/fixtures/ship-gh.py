@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 root = Path(__file__).resolve().parent
 bare = root / "origin.git"
@@ -41,13 +42,29 @@ assert fields["owner"] + "/" + fields["name"] == repo
 base = git("rev-parse", fields["base"])
 head = git("for-each-ref", "--format=%(objectname)", fields["source"])
 nodes = []
-# Report another target branch after the given number of further queries.
-retarget = root / "retarget"
-moved = False
-if retarget.exists():
-    left = int(retarget.read_text())
-    moved = left == 0
-    retarget.write_text(str(max(left - 1, 0)))
+
+
+def due(name):
+    """True once, after the number of further queries stored in the file."""
+    switch = root / name
+    if not switch.exists():
+        return False
+    left = int(switch.read_text())
+    if left:
+        switch.write_text(str(left - 1))
+        return False
+    switch.unlink()
+    return True
+
+
+# Report another target branch in a single reply.
+moved = due("retarget")
+# Hold a single reply until the test has changed local evidence.
+if due("delay"):
+    (root / "delayed").touch()
+    deadline = time.monotonic() + 15
+    while not (root / "release").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
 if pr.exists():
     req = json.loads(pr.read_text())
     ok = git("show", head + ":ci-proof.txt") == "fixed"

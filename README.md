@@ -978,9 +978,9 @@ dgc workflow wait feature.ticket44 --timeout 60m
   revisions and delivery state. Keep secrets out of the text.
 - Use up to 30 agent steps. Names starting with `dgc-ci-` are reserved.
   The daemon checks one matching GitHub origin push URL. Git URL rewrites,
-  changes under `.github/workflows` or `.github/actions`, a moved base,
-  unexpected branches or a changed PR head stop publication. The daemon
-  pushes a tested commit to a new `dgc/integration-<run>` branch. Each push
+  any commit that changes `.github/workflows` or `.github/actions` (even if
+  a later commit reverts it), a moved base, unexpected branches or a
+  changed PR head stop publication. The daemon pushes a tested commit to a new `dgc/integration-<run>` branch. Each push
   requires the remote branch to be absent or at the last observed SHA, and
   the new commit must descend from it. The daemon never rewrites history,
   approves reviews, bypasses branch protection or deletes branches.
@@ -988,11 +988,12 @@ dgc workflow wait feature.ticket44 --timeout 60m
   current PR, commit, branch, workflow and review threads. It requires two
   green observations at least 30 seconds apart before requesting a merge
   commit with an exact head SHA. The repository must allow merge commits.
-  The daemon reads the PR, base and checks again immediately before the
-  request. The merge API itself compares only the head, so a base changed
-  in that last moment is not refused. Use branch protection to enforce an
-  up-to-date base at merge time. Completion requires reading back the
-  merged PR. Monitor any subsequent base branch CI separately.
+  Before the request the daemon reads the PR, base and checks again, then
+  confirms the local approvals and findings. A changed target or a new
+  finding stops the merge. The merge API itself compares only the head, so
+  a base changed after that last read is not refused. Use branch protection
+  to enforce an up-to-date base at merge time. Completion requires reading
+  back the merged PR. Monitor any subsequent base branch CI separately.
 - A failed required job can start up to two repair tasks using the first
   step's profile. Each starts from the failed SHA and receives the job
   name to reproduce locally. Repairs can start while reviews are pending.
@@ -1008,10 +1009,12 @@ dgc workflow wait feature.ticket44 --timeout 60m
   remote operation may finish after a stop. Monitoring waits up to 120
   polls per head and stops after three consecutive read errors, including
   a merged PR without a merge commit. Other delivery errors stop automatic
-  advancement at once. To retry
-  observation after a stop, inspect GitHub first and repeat the same CLI
-  request. An uncertain push, PR creation or merge is checked against
-  GitHub before further progress and is never blindly resent.
+  advancement at once. A Git or `gh` call that exceeds 20 seconds is stopped
+  together with its hooks and helper processes. To retry observation after a
+  stop, inspect GitHub first and repeat the same CLI request. After the
+  repair limit this checks the same commit again, such as a CI rerun,
+  without further repairs. An uncertain push, PR creation or merge is
+  checked against GitHub before further progress and is never blindly resent.
 
 ### Parallel workflows in the TUI
 

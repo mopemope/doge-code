@@ -459,6 +459,13 @@ impl Board {
         ]));
         lines.push(hint(if self.automatic() {
             "↑↓ select  s stop auto  Enter inspect  Esc leave · daemon keeps running"
+        } else if self.state["delivery"].is_object() {
+            // Only the original CLI request can authorize publication again.
+            if self.state["complete"] == true {
+                "↑↓ select   Enter step   R refresh   Esc back"
+            } else {
+                "↑↓ select   Enter step   R refresh   Esc back · continue from the CLI"
+            }
         } else {
             "↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back"
         }));

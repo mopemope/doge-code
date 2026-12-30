@@ -1,6 +1,7 @@
 //! Bounded local CLI calls. gh owns authentication. Never persist process
 //! output or forward logs, remote comments or commands to the provider.
 use super::*;
+use crate::process::ChildProcess;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
 
@@ -31,23 +32,28 @@ pub(super) fn sha(v: &Value) -> Result<&str, RpcError> {
 }
 
 async fn exec(program: &str, path: &Path, args: &[&str]) -> Result<String, ()> {
-    let child = crate::workspace::local_command(program, path)
-        .configure(|cmd| {
-            cmd.args(args)
-                .env("GH_PROMPT_DISABLED", "1")
-                .env("GIT_NO_REPLACE_OBJECTS", "1")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-        })
-        .spawn(None)
-        .map_err(|_| ())?;
-    tokio::time::timeout(Duration::from_secs(20), async move {
-        let mut child = child;
+    exec_within(program, path, args, Duration::from_secs(20)).await
+}
+
+async fn exec_within(
+    program: &str,
+    path: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<String, ()> {
+    let command = crate::workspace::local_command(program, path).configure(|cmd| {
+        cmd.args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+    });
+    let mut child = ChildProcess::spawn_command(command).map_err(|_| ())?;
+    let stdout = child.take_stdout().ok_or(())?;
+    let result = tokio::time::timeout(limit, async {
         let mut out = String::new();
         const LIMIT: u64 = 512 * 1024;
-        child
-            .take_stdout()
-            .ok_or(())?
+        stdout
             .take(LIMIT + 1)
             .read_to_string(&mut out)
             .await
@@ -55,10 +61,16 @@ async fn exec(program: &str, path: &Path, args: &[&str]) -> Result<String, ()> {
         if out.len() as u64 > LIMIT || !child.wait().await.map_err(|_| ())?.success() {
             return Err(());
         }
-        Ok(out)
+        Ok::<String, ()>(out)
     })
     .await
-    .map_err(|_| ())?
+    .unwrap_or(Err(()));
+    if result.is_err() {
+        // Stop the group, not only git or gh. A pre-push hook or a transport
+        // must not keep running after the delivery has given up on it.
+        let _ = child.terminate(Duration::from_secs(2)).await;
+    }
+    result
 }
 
 impl Remote<'_> {
@@ -142,9 +154,15 @@ impl Remote<'_> {
         }) {
             return None;
         }
-        // Require a real descendant and keep the CI configuration outside
-        // the automated publication and repair scope.
-        (exec(
+        self.publishable(parent, head).await.then(|| url.to_owned())
+    }
+
+    // Require a real descendant and keep the CI configuration outside the
+    // automated publication and repair scope. A push publishes every commit,
+    // so an edit that a later commit reverts counts too. Full history also
+    // follows merged sides whose final tree matches the other parent.
+    async fn publishable(&self, parent: &str, head: &str) -> bool {
+        exec(
             "git",
             self.path,
             &["merge-base", "--is-ancestor", parent, head],
@@ -166,8 +184,22 @@ impl Remote<'_> {
                 ],
             )
             .await
-            .is_ok())
-        .then(|| url.to_owned())
+            .is_ok()
+            && exec(
+                "git",
+                self.path,
+                &[
+                    "rev-list",
+                    "--full-history",
+                    "--max-count=1",
+                    &format!("{parent}..{head}"),
+                    "--",
+                    ".github/workflows",
+                    ".github/actions",
+                ],
+            )
+            .await
+            .is_ok_and(|commits| commits.is_empty())
     }
 
     pub(super) async fn push(&self, head: &str, url: &str, expected: Option<&str>) -> bool {
@@ -265,25 +297,30 @@ impl Snapshot {
             _ => Err(()),
         }
     }
-    pub(super) fn mergeable(
+    /// The last read before a merge. An observed change of the target is an
+    /// error that needs a new request, unlike checks that are still running.
+    pub(super) fn recheck(
         &self,
         r: &Remote<'_>,
         base: &str,
         number: u64,
         head: &str,
         target: &Target,
-    ) -> bool {
-        self.same_base(base)
-            && self
-                .current(r, base, Some(number))
-                .is_ok_and(|(ref_head, pr)| {
-                    ref_head == Some(head)
-                        && pr.is_some_and(|p| {
-                            p["headRefOid"] == head
-                                && p["state"] == "OPEN"
-                                && checks(p, target, head) == Checks::Pass
-                        })
-                })
+    ) -> Result<Checks, &'static str> {
+        let Ok((ref_head, Some(p))) = self.current(r, base, Some(number)) else {
+            return Err("remote_changed");
+        };
+        if p["state"] == "MERGED" && p["headRefOid"] == head {
+            // Merged by someone else. The next poll records the receipt.
+            return Ok(Checks::Wait);
+        }
+        if !self.same_base(base) {
+            return Err("base_changed");
+        }
+        if ref_head != Some(head) || p["headRefOid"] != head || p["state"] != "OPEN" {
+            return Err("remote_changed");
+        }
+        Ok(checks(p, target, head))
     }
 }
 
@@ -535,22 +572,121 @@ mod tests {
         p["baseRefOid"] = json!(base);
         p["commits"]["nodes"][0]["commit"]["oid"] = json!(head);
         let good = json!({"nameWithOwner":"a/b","head":{"target":{"oid":head}},"base":{"target":{"oid":base}},"pullRequests":{"nodes":[p]}});
-        let ok = |v: Value| Snapshot(v).mergeable(&r, &base, 3, &head, &target());
-        assert!(ok(good.clone()));
-        for (pointer, value) in [
-            ("/pullRequests/nodes/0/baseRefName", json!("release")),
-            ("/pullRequests/nodes/0/state", json!("CLOSED")),
+        let last = |v: Value| Snapshot(v).recheck(&r, &base, 3, &head, &target());
+        assert_eq!(last(good.clone()), Ok(Checks::Pass));
+        for (pointer, value, expected) in [
+            (
+                "/pullRequests/nodes/0/baseRefName",
+                json!("release"),
+                Err("remote_changed"),
+            ),
+            (
+                "/pullRequests/nodes/0/state",
+                json!("CLOSED"),
+                Err("remote_changed"),
+            ),
+            ("/head/target/oid", json!(base), Err("remote_changed")),
+            ("/base/target/oid", json!(head), Err("base_changed")),
             (
                 "/pullRequests/nodes/0/reviewDecision",
                 json!("REVIEW_REQUIRED"),
+                Ok(Checks::Wait),
             ),
-            ("/base/target/oid", json!(head)),
-            ("/head/target/oid", json!(base)),
+            (
+                "/pullRequests/nodes/0/state",
+                json!("MERGED"),
+                Ok(Checks::Wait),
+            ),
         ] {
             let mut v = good.clone();
             *v.pointer_mut(pointer).unwrap() = value;
-            assert!(!ok(v), "{pointer}");
+            assert_eq!(last(v), expected, "{pointer}");
         }
+    }
+    async fn commit(path: &Path, args: &[&str]) -> String {
+        let mut argv = vec![
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+        ];
+        argv.extend_from_slice(args);
+        exec("git", path, &argv).await.unwrap().trim().to_owned()
+    }
+    #[tokio::test]
+    async fn workflow_ship_refuses_reverted_ci_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let r = Remote {
+            path,
+            repo: "a/b".into(),
+            base: "main".into(),
+            branch: "topic".into(),
+        };
+        let ci = path.join(".github/workflows/ci.yml");
+        std::fs::create_dir_all(ci.parent().unwrap()).unwrap();
+        exec("git", path, &["init", "-q"]).await.unwrap();
+        let mut commits = vec![];
+        for (source, workflow) in [("1", "a"), ("2", "a"), ("2", "b"), ("3", "a")] {
+            std::fs::write(path.join("source"), source).unwrap();
+            std::fs::write(&ci, workflow).unwrap();
+            exec("git", path, &["add", "."]).await.unwrap();
+            commit(path, &["commit", "-q", "-m", "step"]).await;
+            commits.push(commit(path, &["rev-parse", "HEAD"]).await);
+        }
+        let [base, normal, edited, reverted] = &commits[..] else {
+            panic!("expected four commits")
+        };
+        // The merge result equals its first parent, so only the merged side
+        // contains the edit.
+        let merged = commit(
+            path,
+            &[
+                "commit-tree",
+                &format!("{normal}^{{tree}}"),
+                "-p",
+                normal,
+                "-p",
+                reverted,
+                "-m",
+                "merge",
+            ],
+        )
+        .await;
+        assert!(r.publishable(base, normal).await);
+        assert!(!r.publishable(normal, base).await);
+        for head in [edited, reverted, &merged] {
+            assert!(!r.publishable(base, head).await);
+        }
+    }
+    #[tokio::test]
+    async fn workflow_ship_timeout_stops_the_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The background child stands in for a slow pre-push hook.
+        let result = exec_within(
+            "sh",
+            tmp.path(),
+            &["-c", "sleep 60 & echo $! >child; wait"],
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_err());
+        let pid: libc::pid_t = std::fs::read_to_string(tmp.path().join("child"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only checks for existence.
+        let alive = || unsafe { libc::kill(pid, 0) == 0 };
+        for _ in 0..100 {
+            if !alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("child outlived the timed-out command");
     }
     #[tokio::test]
     async fn workflow_ship_push_requires_the_observed_remote_sha() {
@@ -570,27 +706,8 @@ mod tests {
             .unwrap();
         let mut commits = vec![];
         for _ in 0..3 {
-            exec(
-                "git",
-                path,
-                &[
-                    "-c",
-                    "user.name=test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                    "-c",
-                    "commit.gpgSign=false",
-                    "commit",
-                    "-q",
-                    "--allow-empty",
-                    "-m",
-                    "step",
-                ],
-            )
-            .await
-            .unwrap();
-            let sha = exec("git", path, &["rev-parse", "HEAD"]).await.unwrap();
-            commits.push(sha.trim().to_owned());
+            commit(path, &["commit", "-q", "--allow-empty", "-m", "step"]).await;
+            commits.push(commit(path, &["rev-parse", "HEAD"]).await);
         }
         let [base, first, second] = &commits[..] else {
             panic!("expected three commits")

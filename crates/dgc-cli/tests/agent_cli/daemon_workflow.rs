@@ -573,8 +573,8 @@ exec '{}' '{}' "$@"
     assert!(disabled["data"]["driver"].is_null());
     assert_eq!(disabled["data"]["auto_stop"], "driver_unavailable");
     fs::write(record(&a), saved).unwrap();
-    // The second green read is normal. The PR then moves to another base
-    // before the merge, which must not be sent.
+    // The second green read is normal. Only the last read before the merge
+    // reports another base. That must stop, even if it is back a moment later.
     let retarget = bin.join("retarget");
     fs::write(&retarget, "1").unwrap();
     start_daemon();
@@ -589,11 +589,36 @@ exec '{}' '{}' "$@"
     assert_eq!(blocked["delivery"]["detail"], "remote_changed");
     assert_eq!(blocked["auto_advance"], false);
     assert!(!bin.join("merged").exists());
-    // Repeating the request right after the observed stop re-arms it.
-    fs::remove_file(&retarget).unwrap();
+    assert!(!retarget.exists());
+    // Repeating the request right after the observed stop re-arms it. A
+    // finding added while the last read is in flight must stop the merge.
+    fs::write(bin.join("delay"), "2").unwrap();
     let resumed = json(&a.run(&args));
     assert_eq!(resumed["auto_advance"], true, "{resumed}");
     assert_eq!(resumed["delivery"]["status"], "watching");
+    let started = Instant::now();
+    while !bin.join("delayed").exists() {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        sleep(Duration::from_millis(100));
+    }
+    let agent = resumed["steps"][0]["agent_id"].as_str().unwrap();
+    let review = json(&a.run(&["--json", "review", "status", agent]));
+    let snapshot = review["snapshot"].as_str().unwrap();
+    assert_success(&a.run(&[
+        "review",
+        "note",
+        agent,
+        "--snapshot",
+        snapshot,
+        "--text",
+        "late finding",
+    ]));
+    fs::write(bin.join("release"), "").unwrap();
+    let objected = wait_for(&a, |s| s["auto_advance"] == false);
+    assert_eq!(objected["reason"], "needs_review", "{objected}");
+    assert!(!bin.join("merged").exists());
+    assert_success(&a.run(&["review", "resolve", agent, "1"]));
+    assert_eq!(json(&a.run(&args))["auto_advance"], true);
     let s = json(&a.run(&["--json", "workflow", "wait", ID, "--timeout", "60s"]));
     assert_eq!(s["complete"], true);
     assert_eq!(s["delivery"]["status"], "merged");
