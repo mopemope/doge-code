@@ -995,8 +995,9 @@ dgc workflow wait feature.ticket44 --timeout 60m
   merged PR. Monitor any subsequent base branch CI separately.
 - A failed required job can start up to two repair tasks using the first
   step's profile. Each starts from the failed SHA and receives the job
-  name to reproduce locally. Repairs do not wait for a PR review, which
-  is still required before the merge. Raw CI logs and review comments are excluded.
+  name to reproduce locally. Repairs can start while reviews are pending.
+  The merge still waits for any required approvals. Raw CI logs and review
+  comments are excluded.
   Local tests, cross-review and integration verification run again before
   updating the same PR. Missing or skipped required checks cannot pass.
   Incomplete results and unrelated failures cannot trigger a merge.

@@ -569,6 +569,9 @@ exec '{}' '{}' "$@"
     assert_eq!(stopped["auto_stop"], "driver_unavailable", "{stopped}");
     assert_eq!(stopped["reason"], "action_required");
     assert_success(&a.run(&["daemon", "stop"]));
+    let disabled: Value = serde_json::from_slice(&fs::read(record(&a)).unwrap()).unwrap();
+    assert!(disabled["data"]["driver"].is_null());
+    assert_eq!(disabled["data"]["auto_stop"], "driver_unavailable");
     fs::write(record(&a), saved).unwrap();
     // The second green read is normal. The PR then moves to another base
     // before the merge, which must not be sent.

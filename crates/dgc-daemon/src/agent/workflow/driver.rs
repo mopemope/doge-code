@@ -287,7 +287,18 @@ impl Runs {
             // Any remaining error is not a counted GitHub read failure. Stop
             // here too instead of retrying it on every daemon turn.
             if let Err(e) = self.ship_tick(&mut f, &state).await {
-                self.flows.lock().await.remove(id);
+                let mut active = self.flows.lock().await;
+                match self.current_delivery(&f, &active) {
+                    Ok(true) => {
+                        f.disable("driver_unavailable");
+                        active.remove(id);
+                        self.persist(&f, &mut active)?;
+                    }
+                    Err(_) => {
+                        active.remove(id);
+                    }
+                    Ok(false) => (),
+                }
                 return Err(e);
             }
         }

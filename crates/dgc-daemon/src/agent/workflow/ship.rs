@@ -221,6 +221,32 @@ impl Flow {
 }
 
 impl Runs {
+    pub(super) fn current_delivery(
+        &self,
+        f: &Flow,
+        active: &BTreeSet<String>,
+    ) -> Result<bool, RpcError> {
+        if !active.contains(&f.id) {
+            return Ok(false);
+        }
+        let Some(current) = self
+            .agents
+            .shared
+            .store
+            .workflow(&f.id)
+            .map_err(unavailable)?
+        else {
+            return Ok(false);
+        };
+        let encode = |value: &Flow| {
+            serde_json::to_vec(value).map_err(|_| invalid("invalid delivery record"))
+        };
+        if encode(&current)? != encode(f)? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     // Release the driver in the same write as a final or stopped stage. Once
     // a client can observe the stop, repeating its request must re-arm.
     fn save_delivery(
@@ -277,22 +303,7 @@ impl Runs {
         };
         let snapshot = remote.read().await;
         let mut active = self.flows.lock().await;
-        if !active.contains(&f.id) {
-            return Ok(());
-        }
-        let Some(current) = self
-            .agents
-            .shared
-            .store
-            .workflow(&f.id)
-            .map_err(unavailable)?
-        else {
-            return Ok(());
-        };
-        let encode = |value: &Flow| {
-            serde_json::to_vec(value).map_err(|_| invalid("invalid delivery record"))
-        };
-        if encode(&current)? != encode(f)? {
+        if !self.current_delivery(f, &active)? {
             return Ok(());
         }
         let fresh = self.evaluate(f, None, &[], None).await?;
@@ -399,11 +410,13 @@ impl Runs {
                     // the merge API compares only the head. Read the target
                     // again so that nothing slow separates it from the merge.
                     Checks::Pass => {
-                        if remote
-                            .read()
-                            .await
-                            .is_ok_and(|last| last.mergeable(&remote, base, n, head, &d.target))
-                        {
+                        drop(active);
+                        let last = remote.read().await;
+                        active = self.flows.lock().await;
+                        if !self.current_delivery(f, &active)? {
+                            return Ok(());
+                        }
+                        if last.is_ok_and(|v| v.mergeable(&remote, base, n, head, &d.target)) {
                             d.stage = Merging;
                             d.next = 0;
                             self.save_delivery(f, &d, &mut active)?;
