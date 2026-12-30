@@ -3259,13 +3259,21 @@ fn operations_run_filter_and_wait_preserve_pending_and_queued_tasks() {
     let report: Value = serde_json::from_str(&stdout(&result)).unwrap();
     assert_eq!(report["targets"][1]["status"], "queued");
     let items = json(&a.run(&["attention", "--json"]));
-    assert!(
-        items["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["kind"] == "capacity")
-    );
+    let capacity = items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "capacity")
+        .expect("queued task should have a capacity row");
+    let queued = &start["tasks"][1];
+    let task_id = queued["id"].as_str().unwrap();
+    assert_eq!(capacity["task_id"], task_id);
+    assert_eq!(capacity["attempt_id"], queued["attempts"][0]["id"]);
+    let human = a.run(&["attention"]);
+    assert_success(&human);
+    assert!(stdout(&human).lines().any(|line| {
+        line.starts_with("capacity  ") && line.split_whitespace().any(|field| field == task_id)
+    }));
     assert_eq!(
         a.run(&["daemon", "stop", "--drain", "1s"]).status.code(),
         Some(124)

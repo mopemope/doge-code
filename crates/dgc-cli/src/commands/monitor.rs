@@ -293,6 +293,7 @@ fn format_item(row: &Value) -> String {
         "agent_id",
         "permission_id",
         "run_id",
+        "task_id",
         "attempt_id",
         "failure_stage",
         "schedule_id",
@@ -427,6 +428,24 @@ fn monitor_changes_deduplicate_and_notice_new_turns() {
     next[0]["turn_id"] = json!("b");
     next[1]["consecutive"] = json!(3);
     assert_eq!(changes.update(next).len(), 2);
+}
+
+#[test]
+fn monitor_attention_task_id() {
+    let mut row = json!({
+        "at":"now","kind":"needs_review","run_id":"run","attempt_id":"attempt","failure_stage":"check"
+    });
+    assert_eq!(
+        format_item(&row),
+        "now  needs_review  run  attempt  check",
+        "an absent task_id must not change the line"
+    );
+    row["task_id"] = json!("task\n\t\x1b[2K\u{9b}\u{202e}");
+    assert_eq!(
+        format_item(&row),
+        r"now  needs_review  run  task\n\t\x1b[2K\u{9b}\u{202e}  attempt  check",
+        "task_id must be escaped and sit between run_id and attempt_id"
+    );
 }
 
 #[test]
