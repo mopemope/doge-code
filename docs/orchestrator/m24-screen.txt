@@ -1,0 +1,165 @@
+Linux tmux 156x24 / synthetic Claude in a temporary Git checkout / empty lines omitted
+begin with needs_verification
+keys ('?',)
+┌ dgc ─────────────────────────────────┐┌ agt_…b8be09 claude stopped Fix foo · dgc/task_01a2c5c9925c701289cd4b70fe5de22c ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting  ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│  ▾ ws dgc/task_01a2c5c9925c701289cd4…││[2] user (queue): Fix│Commands · filter and select                                          │                     │
+│    ■ claude Fix foo                  ││[3] turn started     │>                                                                     │                     │
+│                                      ││[4] state: running   │› N  New development task                                             │                     │
+│                                      ││[5] assistant: pong  │  P  Register project                                                 │                     │
+│                                      ││[6] turn completed (s│  /  Search tasks                                                     │                     │
+│                                      ││[7] state: idle      │  D  Diff and checks · v verify · C/L review                          │                     │
+│                                      ││[8] state: stopped   │  l  Script output                                                    │                     │
+│                                      ││                     │  g  Fold tool calls                                                  │                     │
+│                                      ││                     │  B  Browse runs                                                      │                     │
+│                                      ││                     │  !  Attention                                                        │                     │
+│                                      ││                     │  i  Conversation input                                               │                     │
+│                                      ││                     │  w  New workspace                                                    │                     │
+│                                      ││                     │  n  New agent                                                        │                     │
+│                                      ││                     │  H  Handoff                                                          │                     │
+│                                      ││                     │  z  Zoom                                                             │                     │
+│                                      ││                     │  R  Refresh                                                          │                     │
+│                                      ││                     │  r  Resume agent                                                     │                     │
+│                                      │└─────────────────────│  A  Archive agent                                                    │─────────────────────┘
+│                                      │┌ send: queue│steer│in└──────────────────────────────────────────────────────────────────────┘─────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+keys ('Escape',)
+┌ dgc ─────────────────────────────────┐┌ agt_…b8be09 claude stopped Fix foo · dgc/task_01a2c5c9925c701289cd4b70fe5de22c ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5c9925c701289cd4…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      │┌ send: queue│steer│interrupt → agt_…b8be09 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0  │  ↑↓ move  ? commands  Enter open  i type  ! attention  n agent  B runs  D diff  w works
+keys ('i', 'followup', 'Enter')
+┌ dgc ─────────────────────────────────┐┌ agt_…b8be09 claude stopped Fix foo · dgc/task_01a2c5c9925c701289cd4b70fe5de22c ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5c9925c701289cd4…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      ││[9] state: starting                                                                                               │
+│                                      ││[10] user (queue): followup                                                                                       │
+│                                      ││[11] turn started                                                                                                 │
+│                                      ││[12] state: running                                                                                               │
+│                                      ││[13] assistant: pong                                                                                              │
+│                                      ││[14] turn completed (succeeded)                                                                                   │
+│                                      ││[15] state: idle                                                                                                  │
+│                                      ││[16] state: stopped                                                                                               │
+│                                      │┌ send: queue│steer│interrupt → agt_…b8be09 Fix foo ───────────────────────────────────────────────────────────────┐
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Follow-up sent  │  Enter send  Tab mode  PgUp/PgDn scroll  Esc back
+keys ('Escape',)
+┌ dgc ─────────────────────────────────┐┌ agt_…b8be09 claude stopped Fix foo · dgc/task_01a2c5c9925c701289cd4b70fe5de22c ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5c9925c701289cd4…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      ││[9] state: starting                                                                                               │
+│                                      ││[10] user (queue): followup                                                                                       │
+│                                      ││[11] turn started                                                                                                 │
+│                                      ││[12] state: running                                                                                               │
+│                                      ││[13] assistant: pong                                                                                              │
+│                                      ││[14] turn completed (succeeded)                                                                                   │
+│                                      ││[15] state: idle                                                                                                  │
+│                                      ││[16] state: stopped                                                                                               │
+│                                      │┌ send: queue│steer│interrupt → agt_…b8be09 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Follow-up sent  │  ↑↓ move  ? commands  Enter open  i type  ! attention  n agent  B runs
+keys ('D',)
+┌ dgc ─────────────────────────────────┐┌ agt_…b8be09 claude stopped Fix foo · dgc/task_┐
+│▾ repo                                ││[1] state: starting                            │
+│  ▾ ws dgc/task_01a2c5c9925c701289cd4…││[2] user (queue): Fix foo                      │
+│    ■ claude Fix foo                  ││[3] turn started                               │
+│                                      ││[4] state: running                             │┌ Review diff ────────────────────────────────────────────────────┐
+│                                      ││[5] assistant: pong                            ││agt_01a2c5c9925c701289cd4b7237b8be09   0 drafts                  │
+│                                      ││[6] turn completed (succeeded)                 ││c note u undo s send m message v verify C/L review t status f pre│
+│                                      ││[7] state: idle                                ││› Turn turn_01a2c5c9925c701289cd4b73f3705c74  Succeeded          │
+│                                      ││[8] state: stopped                             ││  Tokens  input unknown  output 1  total unknown                 │
+│                                      ││[9] state: starting                            ││  Verification  not run                                          │
+│                                      ││[10] user (queue): followup                    ││  Model report (unverified)  pong                                │
+│                                      ││[11] turn started                              ││  Files on page · 0 committed · 0 staged · 0 unstaged · 0 untrac…│
+│                                      ││[12] state: running                            ││  Base 06ed89acc325e6f156494c39e15c92841b5efda2 → 06ed89acc325e6…│
+│                                      ││[13] assistant: pong                           ││  ── Committed ──                                                │
+│                                      ││[14] turn completed (succeeded)                ││  ── Staged ──                                                   │
+│                                      ││[15] state: idle                               ││  ── Unstaged ──                                                 │
+│                                      ││[16] state: stopped                            ││  ── Untracked ──                                                │
+│                                      │┌ send: queue│steer│interrupt → agt_…b8be09 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Follow-up sent
+keys ('Escape',)
+┌ dgc ─────────────────────────────────┐┌ agt_…b8be09 claude stopped Fix foo · dgc/task_01a2c5c9925c701289cd4b70fe5de22c ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5c9925c701289cd4…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      ││[9] state: starting                                                                                               │
+│                                      ││[10] user (queue): followup                                                                                       │
+│                                      ││[11] turn started                                                                                                 │
+│                                      ││[12] state: running                                                                                               │
+│                                      ││[13] assistant: pong                                                                                              │
+│                                      ││[14] turn completed (succeeded)                                                                                   │
+│                                      ││[15] state: idle                                                                                                  │
+│                                      ││[16] state: stopped                                                                                               │
+│                                      │┌ send: queue│steer│interrupt → agt_…b8be09 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Follow-up sent  │  ↑↓ move  ? commands  Enter open  i type  ! attention  n agent  B runs
+keys ('N', 'Tab', 'Add parser tests')
+┌ dgc ─────────────────────────────────┐┌ agt_…b8be09 claude stopped Fix foo · dgc/task_01a2c5c9925c701289cd4b70fe5de22c ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5c9925c701289cd4…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      ││[9] state: starting  ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││[10] user (queue): fo│New task · Claude · HEAD · check · Tab provider · prj_01a2c5c9925571c2│                     │
+│                                      ││[11] turn started    │> Add parser tests                                                    │                     │
+│                                      ││[12] state: running  └──────────────────────────────────────────────────────────────────────┘                     │
+│                                      ││[13] assistant: pong                                                                                              │
+│                                      ││[14] turn completed (succeeded)                                                                                   │
+│                                      ││[15] state: idle                                                                                                  │
+│                                      ││[16] state: stopped                                                                                               │
+│                                      │┌ send: queue│steer│interrupt → agt_…b8be09 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+keys ('Enter',)
+┌ dgc ─────────────────────────────────┐┌ agt_…b8be09 claude stopped Fix foo · dgc/task_01a2c5c9925c701289cd4b70fe5de22c ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5c9925c701289cd4…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│  ▾ ws dgc/task_01a2c5c9a92a765a926a0…││[4] state: running                                                                                                │
+│    ■ • claude Add parser tests       ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      ││[9] state: starting                                                                                               │
+│                                      ││[10] user (queue): followup                                                                                       │
+│                                      ││[11] turn started                                                                                                 │
+│                                      ││[12] state: running                                                                                               │
+│                                      ││[13] assistant: pong                                                                                              │
+│                                      ││[14] turn completed (succeeded)                                                                                   │
+│                                      ││[15] state: idle                                                                                                  │
+│                                      ││[16] state: stopped                                                                                               │
+│                                      │┌ send: queue│steer│interrupt → agt_…b8be09 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 2 agents · pending: approvals 0  questions 0  plans 0 · Created run_01a2c5c9a92a765a926a071213f204e9  │  ↑↓ move  ? commands  Enter open  i type
+daemon stopped

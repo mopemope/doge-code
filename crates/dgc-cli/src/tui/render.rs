@@ -65,7 +65,18 @@ pub fn render(state: &AppState, frame: &mut Frame) {
     if !zoom {
         render_tree(state, frame, tree);
     }
-    render_stream(state, frame, stream);
+    if matches!(state.dialog, Some(Dialog::Review(_))) && right.width >= 108 {
+        let [chat, diff] =
+            Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+                .areas(stream);
+        render_stream(state, frame, chat);
+        right = Rect {
+            height: right.height,
+            ..diff
+        };
+    } else {
+        render_stream(state, frame, stream);
+    }
     let input_cursor = render_input(state, frame, input);
     render_status(state, frame, status);
 
@@ -272,6 +283,13 @@ fn stream_title(state: &AppState, agent_id: Option<&AgentId>) -> Line<'static> {
         state_name(agent.state),
         escape_line(&agent.title),
     );
+    if let Some(b) = state
+        .tree
+        .workspace(&agent.workspace_id)
+        .and_then(|w| w.branch.as_ref())
+    {
+        title.push_str(&format!("· {} ", escape_line(b)));
+    }
     if state.stream.is_loading() {
         title.push_str("\u{b7} loading ");
     }
@@ -312,6 +330,12 @@ fn render_stream(state: &AppState, frame: &mut Frame, area: Rect) {
         ))
     });
     let mut lines: Vec<Line> = suggestion.into_iter().collect();
+    if let Some((tool, since)) = &state.stream.active_tool {
+        lines.push(Line::styled(
+            format!("▶ {}s · {tool}", since.elapsed().as_secs()),
+            Style::default().fg(ACCENT),
+        ));
+    }
     let height = height.saturating_sub(lines.len());
     lines.extend(match &agent_id {
         None => vec![Line::styled(
@@ -329,7 +353,20 @@ fn render_stream(state: &AppState, frame: &mut Frame, area: Rect) {
 /// The last `height` wrapped rows ending at the scroll position. Only as
 /// many stream lines as fit are wrapped, however long the buffer is.
 fn stream_tail(state: &AppState, width: usize, height: usize) -> Vec<Line<'static>> {
-    let lines = state.stream.lines();
+    let filtered;
+    let lines = if state.fold_tools {
+        filtered = state
+            .stream
+            .lines()
+            .iter()
+            .zip(&state.stream.tool_lines)
+            .filter(|(_, tool)| !**tool)
+            .map(|(s, _)| s.clone())
+            .collect();
+        &filtered
+    } else {
+        state.stream.lines()
+    };
     let end = lines.len().saturating_sub(state.stream.scroll());
     let mut rows = Vec::new();
     let mut styles = Vec::with_capacity(end);
@@ -541,7 +578,7 @@ fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     }
     let hints = match state.focus {
         Focus::Tree => {
-            "\u{2191}\u{2193} move  Enter open  i type  ! attention  n agent  B runs  D diff  w workspace  p permission  \
+            "\u{2191}\u{2193} move  ? commands  Enter open  i type  ! attention  n agent  B runs  D diff  w workspace  p permission  \
              H handoff  x stop  r resume  A archive  R refresh  Tab mode  q quit"
         }
         Focus::Input => "Enter send  Tab mode  PgUp/PgDn scroll  Esc back",
@@ -657,6 +694,42 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
                 border: ACCENT,
                 lines,
                 cursor: None,
+            }
+        }
+        Dialog::Desk(form) => {
+            let (input, x) = editor_view(&form.input, inner_width.saturating_sub(2));
+            let logs = matches!(form.action, super::desk::Action::Results(_));
+            let mut lines = vec![Line::styled(form.label(), bold())];
+            if !logs {
+                lines.push(Line::from(format!("> {input}")));
+            }
+            if let Some(msg) = &form.notice {
+                lines.push(Line::styled(msg.clone(), Style::default().fg(WARN)))
+            }
+            if form.pending.is_some() {
+                lines.push(Line::from("Waiting…"));
+            }
+            let visible = max_inner_height.saturating_sub(lines.len());
+            let start = (form.selected + 1).saturating_sub(visible);
+            for (i, (_, text)) in form
+                .rows()
+                .into_iter()
+                .enumerate()
+                .skip(start)
+                .take(visible)
+            {
+                let text: String = text.chars().skip(form.offset).collect();
+                lines.push(if i == form.selected {
+                    Line::styled(format!("› {text}"), Style::default().fg(ACCENT))
+                } else {
+                    Line::from(format!("  {text}"))
+                });
+            }
+            DialogBody {
+                title: "Development · Esc close",
+                border: ACCENT,
+                lines,
+                cursor: (!logs).then_some((1, x + 2)),
             }
         }
         Dialog::Review(pane) => review_body(pane, inner_width, max_inner_height),

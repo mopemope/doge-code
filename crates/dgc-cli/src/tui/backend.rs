@@ -87,6 +87,7 @@ pub fn is_mutating(method: &str) -> bool {
     matches!(
         method,
         AGENT_SEND
+            | dgc_protocol::methods::PROJECT_ADD
             | AGENT_CREATE
             | AGENT_HANDOFF
             | AGENT_INTERRUPT
