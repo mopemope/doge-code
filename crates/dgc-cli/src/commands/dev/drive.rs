@@ -2,7 +2,7 @@
 use super::*;
 use dgc_protocol::{ids::TurnId, model::AgentState};
 
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 pub struct Drive {
     id: TaskId,
     /// Latest successful turn from task status. Required again after a disconnect.
@@ -19,6 +19,11 @@ pub struct Drive {
     timeout: Duration,
 }
 
+impl Drive {
+    pub(super) fn disable_repairs(&mut self) {
+        self.max_fixes = 0;
+    }
+}
 enum Next {
     Stop(&'static str),
     Check(String),
@@ -41,10 +46,11 @@ fn decide(s: &ReviewStatus, checks: &[String]) -> Next {
             return Next::Check(name.clone());
         };
         if Some(&e.snapshot) != s.snapshot.as_ref() {
-            return Next::Stop("stale_check");
+            return Next::Check(name.clone());
         }
         match e.verdict {
             Verdict::Passed => (),
+            Verdict::Stale => return Next::Check(name.clone()),
             Verdict::Failed => {
                 return Next::Fix(format!(
                     "Required check {name} failed with exit code {:?}. Diagnose and fix it. Keep the check intact.",
@@ -73,10 +79,32 @@ fn decide(s: &ReviewStatus, checks: &[String]) -> Next {
     Next::Stop("inconclusive_review")
 }
 
-pub(super) async fn run(args: &Drive, json: bool) -> CliResult<ExitCode> {
+pub(super) async fn run(
+    args: &Drive,
+    json: bool,
+    finalize: Option<(String, Option<String>)>,
+) -> CliResult<ExitCode> {
+    let mut pinned = None;
+    if let Some((snapshot, message)) = finalize {
+        let mut c = connect().await?;
+        let (r, t) = find(&mut c, &args.id, None).await?;
+        let (s, _) = inspect(&mut c, &r, &t).await.map_err(|e| e.to_string())?;
+        if !development(&r)
+            || s["latest_turn"] != json!(args.turn)
+            || s["snapshot"] != snapshot
+            || s["latest_outcome"] != "succeeded"
+        {
+            return Err("inspect current task and turn before finalizing".into());
+        }
+        let agent = &t.attempts.last().ok_or("missing attempt")?.attempt.agent_id;
+        pinned = Some(
+            super::super::delivery::publish::finalize(&mut c, &r, &t, agent, &snapshot, message)
+                .await?,
+        );
+    }
     let mut fixes = 0;
     let mut observed = None;
-    let reason = tokio::time::timeout(args.timeout, drive(args, &mut fixes, &mut observed))
+    let reason = tokio::time::timeout(args.timeout, drive(args, &mut fixes, &mut observed, pinned))
         .await
         .unwrap_or(Ok("timeout"))?;
     display(
@@ -94,17 +122,21 @@ async fn drive(
     args: &Drive,
     fixes: &mut u8,
     observed: &mut Option<u64>,
+    mut snapshot: Option<String>,
 ) -> CliResult<&'static str> {
     use super::super::health::output_total;
     let mut c = connect().await?;
     super::super::workflow::guarded(&mut c).await?;
     let (r, t) = find(&mut c, &args.id, None).await?;
-    let dev = r
+    if !development(&r) {
+        return Err("expected a development task".into());
+    }
+    let checks = r
         .origin
         .development
         .as_ref()
-        .filter(|d| !d.plan)
-        .ok_or("expected a development task")?;
+        .map(|v| v.checks.clone())
+        .unwrap_or_else(|| vec!["check".to_owned()]);
     let original = &t.attempts.last().ok_or("missing attempt")?.attempt;
     let agent = &original.agent_id;
     let mut expected = args.turn.clone();
@@ -112,7 +144,7 @@ async fn drive(
     let mut pending_review = None;
     let mut seen = std::collections::HashSet::new();
     let mut launched = std::collections::HashSet::new();
-    let mut snapshot = None;
+
     loop {
         let (run, task) = find(&mut c, &args.id, Some(r.id.clone())).await?;
         if task
@@ -122,7 +154,9 @@ async fn drive(
         {
             return Ok("attempt_changed");
         }
-        let (state, _) = inspect(&mut c, &run, &task).await?;
+        let (state, _) = inspect(&mut c, &run, &task)
+            .await
+            .map_err(|e| e.to_string())?;
         match state["state"].as_str() {
             Some("running") if !launched.is_empty() => {
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -165,16 +199,30 @@ async fn drive(
         {
             return Ok("review_changed");
         }
-        let next = decide(&s, &dev.checks);
+        let next = decide(&s, &checks);
         if let Next::Stop(reason) = next {
             return Ok(reason);
         }
+        if matches!(next, Next::Check(_)) {
+            if state["script_file"] != "ok" {
+                return Ok("check_dgc_json");
+            }
+            if state["missing_checks"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Ok("missing_check");
+            }
+            if state["script_trust"] != "trusted" {
+                return Ok("review_script_trust");
+            }
+        }
         let ids = std::iter::once(agent).chain(s.reviews.iter().map(|v| &v.agent_id));
         *observed = output_total(&mut c, ids).await?;
-        let Some(used) = *observed else {
+        if observed.is_none() && !matches!(next, Next::Check(_)) {
             return Ok("usage_unknown");
-        };
-        if used >= args.max_output_tokens {
+        }
+        if observed.is_some_and(|used| used >= args.max_output_tokens) {
             return Ok("token_limit");
         }
         snapshot = s.snapshot;

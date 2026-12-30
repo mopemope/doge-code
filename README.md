@@ -291,6 +291,32 @@ its task checks and records the IDs in a private project index. Include
 `--history` in search to see these rows. Original receipts and verification
 evidence remain readable. No worktree or history is deleted.
 
+### Development readiness
+
+At the repository root, `dgc init --check 'cargo test --locked'` creates
+a new dgc.json without replacing files, running commands or granting trust.
+Review and commit it before making a worktree. `dgc doctor --development`
+checks this directory for the default script. Task status shows file and
+trust states and missing check names. Drive reports check_dgc_json,
+missing_check or review_script_trust when configuration needs attention.
+
+For plan steps, use the task ID in plan status with task drive (default
+check). Execution completion and exit status of apply describe scheduling.
+The separate complete flag also requires current verification, review
+and confirmed file scope for every step. Board shows verified goal members
+separately from successful turns. Board, notify and attention surface
+outstanding development checks and reviews.
+
+Drive repeats outdated checks. A Codex resume can use consecutive counters
+from the same recorded thread in usage reports and budget decisions.
+Unknown usage blocks new model calls but permits trusted verification.
+Inspect the final index with publish status. Keep other writers out.
+With no unstaged or untracked files, use
+`dgc task finalize TASK --turn TURN --snapshot HASH --provider claude -m 'fix: handle empty input'`
+to commit all staged changes then verify and review the clean checkout.
+Omit -m on an already clean branch. Finalize disables repairs, never pushes,
+and may leave a commit even when a later check fails. Inspect status before retrying.
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
@@ -2042,6 +2068,8 @@ can probe an unconfigured provider with `--version`.
 - **M20** adds a [bounded development loop](#foreground-development-loop).
 - **M21** adds [explicit Git and GitHub operations](#publishing-a-task).
 - **M22** adds [project operations](#project-operations).
+
+- **M23** Development readiness.
 
 ## License
 

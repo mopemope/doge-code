@@ -1540,6 +1540,7 @@ fn turn_usage(state: &mut State, turn_id: &str) -> Option<Value> {
         }
     }
     usage["turn"] = Value::Object(delta);
+    usage["dgcThread"] = serde_json::json!(state.thread_id);
     Some(usage)
 }
 

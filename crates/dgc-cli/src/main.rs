@@ -27,6 +27,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create a new dgc.json at a Git root without executing or trusting it.
+    Init {
+        #[arg(long)]
+        check: String,
+    },
     /// Search project tasks, track goals, and manage retained history.
     Ops {
         #[command(subcommand)]
@@ -157,7 +162,8 @@ async fn main() -> ExitCode {
         if matches!(
             &cli.command,
             Some(
-                Command::Daemon { .. }
+                Command::Init { .. }
+                    | Command::Daemon { .. }
                     | Command::Mcp { .. }
                     | Command::Doctor(_)
                     | Command::Storage(_)
@@ -181,6 +187,7 @@ async fn main() -> ExitCode {
         }
     }
     let result = match cli.command {
+        Some(Command::Init { check }) => commands::dev::init(&check, cli.json),
         Some(Command::Plan { command }) => commands::workflow::plan::run(command, cli.json).await,
         Some(Command::Publish { command }) => {
             commands::delivery::publish::run(command, cli.json).await

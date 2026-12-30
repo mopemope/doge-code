@@ -146,6 +146,7 @@ async fn report(c: &mut Client, settings: &Settings, cmd: &Command) -> CliResult
     let mut tasks = vec![];
     let mut issues = vec![];
     let mut states = BTreeMap::new();
+    let mut verified = HashSet::new();
     let mut workspaces = HashSet::new();
     let mut attempts = HashSet::new();
     let search = if let Command::Search { text, history, .. } = cmd {
@@ -178,6 +179,19 @@ async fn report(c: &mut Client, settings: &Settings, cmd: &Command) -> CliResult
                 search.is_some(),
             );
             states.insert(task.id.as_str(), state);
+            if search.is_none() && !archived && state == "succeeded" && super::dev::development(run)
+            {
+                let status = super::dev::inspect(c, run, task)
+                    .await
+                    .ok()
+                    .map(|s| s.0)
+                    .unwrap_or_default();
+                if status["complete"] == true {
+                    verified.insert(task.id.as_str());
+                } else if status["state"] != "running" {
+                    issues.push(json!({"task":task.id,"agent":a.attempt.agent_id,"reason":status["state"].as_str().unwrap_or("unavailable")}));
+                }
+            }
             if let Some((text, history)) = &search {
                 if (!archived || *history)
                     && matches_query(
@@ -223,7 +237,7 @@ async fn report(c: &mut Client, settings: &Settings, cmd: &Command) -> CliResult
             members.push(json!({"task":id,"state":state}));
         }
         goals
-            .push(json!({"name":name,"succeeded":succeeded,"total":members.len(),"tasks":members}));
+            .push(json!({"name":name,"succeeded":succeeded,"verified":items.iter().filter(|id|verified.contains(id.as_str())).count(),"total":members.len(),"tasks":members}));
     }
 
     for id in usage["waiting_permission"].as_array().into_iter().flatten() {
