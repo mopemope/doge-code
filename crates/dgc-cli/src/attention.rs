@@ -305,6 +305,25 @@ pub(crate) async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliRes
                         .any(|entry| entry.in_file && &entry.name == *name))
                     .collect::<Vec<_>>()
             );
+            // One-shot reviewers publish Idle before the process exits. Wait
+            // for the terminal state, but never hang on a manual idle session.
+            let review_stopping = if let Some(review) = s
+                .reviews
+                .first()
+                .filter(|r| r.state == dgc_protocol::model::AgentState::Idle)
+            {
+                let reviewer: dgc_protocol::model::Agent = c
+                    .call(
+                        AGENT_GET,
+                        &AgentIdParams {
+                            id: review.agent_id.clone(),
+                        },
+                    )
+                    .await?;
+                reviewer.stop_when_idle
+            } else {
+                false
+            };
             let (state, code) = match s.latest_outcome {
                 _ if scripts
                     .scripts
@@ -319,13 +338,14 @@ pub(crate) async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliRes
                 {
                     ("waiting_permission", 4)
                 }
-                _ if s.reviews.first().is_some_and(|r| {
-                    matches!(
-                        r.state,
-                        dgc_protocol::model::AgentState::Running
-                            | dgc_protocol::model::AgentState::Starting
-                    )
-                }) =>
+                _ if review_stopping
+                    || s.reviews.first().is_some_and(|r| {
+                        matches!(
+                            r.state,
+                            dgc_protocol::model::AgentState::Running
+                                | dgc_protocol::model::AgentState::Starting
+                        )
+                    }) =>
                 {
                     ("running", 1)
                 }

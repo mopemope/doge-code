@@ -200,7 +200,15 @@ async fn drive(
             return Ok("review_changed");
         }
         let next = decide(&s, &checks);
+        // A completed review contributes to the report even when no further
+        // launch needs admission. Never report a partial reviewer list.
+        let ids = std::iter::once(agent).chain(s.reviews.iter().map(|v| &v.agent_id));
         if let Next::Stop(reason) = next {
+            *observed = if s.reviews_incomplete || s.reviews_truncated {
+                None
+            } else {
+                output_total(&mut c, ids).await.unwrap_or_default()
+            };
             return Ok(reason);
         }
         if matches!(next, Next::Check(_)) {
@@ -217,7 +225,6 @@ async fn drive(
                 return Ok("review_script_trust");
             }
         }
-        let ids = std::iter::once(agent).chain(s.reviews.iter().map(|v| &v.agent_id));
         *observed = output_total(&mut c, ids).await?;
         if observed.is_none() && !matches!(next, Next::Check(_)) {
             return Ok("usage_unknown");

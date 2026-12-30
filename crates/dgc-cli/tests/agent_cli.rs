@@ -3714,6 +3714,9 @@ fn run_review_request_refuses_followup_input_while_permission_is_pending() {
     ]));
     let id = request["agent_id"].as_str().unwrap();
     let p = a.wait_permission(id);
+    let review = json(&a.run(&["--json", "review", "show", id]));
+    assert_eq!(review["state"], "waiting_permission");
+    assert_eq!(review["verdict"], "pending");
     for behavior in ["queue", "steer", "interrupt"] {
         let sent = a.run(&["send", id, "--behavior", behavior, "unrelated task"]);
         assert!(
