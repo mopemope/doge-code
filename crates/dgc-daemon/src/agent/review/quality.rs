@@ -46,7 +46,7 @@ pub(in crate::agent) async fn turn_snapshot(ws: &Workspace, enabled: bool) -> Op
         } else if diff.staged.is_empty() && diff.unstaged.is_empty() && diff.untracked.is_empty() {
             Some(diff.head.clone())
         } else if enabled {
-            tokio::time::timeout(Duration::from_millis(400), checkpoint(ws, &diff))
+            tokio::time::timeout(Duration::from_millis(400), checkpoint(ws, &diff, None))
                 .await
                 .ok()
                 .flatten()
@@ -69,7 +69,11 @@ pub(in crate::agent) async fn turn_snapshot(ws: &Workspace, enabled: bool) -> Op
 
 // No checkout, branch, stash or real index updates. Capture only when explicitly
 // requested on a managed development run. An absent checkpoint is never HEAD.
-async fn checkpoint(ws: &Workspace, diff: &Diff) -> Option<String> {
+pub(in crate::agent) async fn checkpoint(
+    ws: &Workspace,
+    diff: &Diff,
+    resolution: Option<(&[String], &[&str])>,
+) -> Option<String> {
     use crate::handoff::{capture_git, capture_index};
     use std::os::unix::fs::PermissionsExt;
     let root = &ws.path;
@@ -103,12 +107,23 @@ async fn checkpoint(ws: &Workspace, diff: &Diff) -> Option<String> {
         .ok()?;
     let index = tmp.path().join("index");
     let idx = Some(index.as_path());
-    capture_index(root, idx, "read-tree", &["--empty"], 1)
-        .await
-        .ok()?;
-    capture_index(root, idx, "add", &["--all", "--", "."], 1)
-        .await
-        .ok()?;
+    if let Some((files, _)) = resolution {
+        // Never stage unrelated content, even in the temporary index.
+        capture_index(root, idx, "read-tree", &[&diff.head], 1)
+            .await
+            .ok()?;
+        let paths: Vec<_> = files.iter().map(|f| format!(":(literal){f}")).collect();
+        let mut args = vec!["--update", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        capture_index(root, idx, "add", &args, 1).await.ok()?;
+    } else {
+        capture_index(root, idx, "read-tree", &["--empty"], 1)
+            .await
+            .ok()?;
+        capture_index(root, idx, "add", &["--all", "--", "."], 1)
+            .await
+            .ok()?;
+    }
     let modes = capture_index(
         root,
         idx,
@@ -132,15 +147,19 @@ async fn checkpoint(ws: &Workspace, diff: &Diff) -> Option<String> {
     let tree = oid(capture_index(root, idx, "write-tree", &[], 128)
         .await
         .ok()?)?;
-    let commit = oid(capture_index(
-        root,
-        idx,
-        "commit-tree",
-        &[&tree, "-p", &diff.head, "-m", "dgc development checkpoint"],
-        128,
-    )
-    .await
-    .ok()?)?;
+    let mut args = vec![tree.as_str()];
+    if let Some((_, parents)) = resolution {
+        // Keep the scratch commit containing markers out of the final history.
+        for parent in parents {
+            args.extend(["-p", *parent]);
+        }
+        args.extend(["-m", "dgc workflow resolution"]);
+    } else {
+        args.extend(["-p", &diff.head, "-m", "dgc development checkpoint"]);
+    }
+    let commit = oid(capture_index(root, idx, "commit-tree", &args, 128)
+        .await
+        .ok()?)?;
     capture_index(
         root,
         idx,
