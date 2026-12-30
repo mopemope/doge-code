@@ -22,11 +22,10 @@ use serde_json::Value;
 
 const WAIT: Duration = Duration::from_secs(15);
 
-/// Run git hermetically; panics on failure.
-fn git(cwd: &Path, args: &[&str]) {
+fn git_output(cwd: &Path, args: &[&str]) -> Output {
     // git must not look above the temp dir (this host has a stray /tmp/.git).
     let ceiling = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
-    let output = std::process::Command::new("git")
+    std::process::Command::new("git")
         .args([
             "-c",
             "user.name=Test",
@@ -40,8 +39,13 @@ fn git(cwd: &Path, args: &[&str]) {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CEILING_DIRECTORIES", ceiling)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
-        .expect("git should start");
+        .expect("git should start")
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let output = git_output(cwd, args);
     assert!(
         output.status.success(),
         "git {args:?}: {}",
@@ -3257,6 +3261,21 @@ fn operations_run_filter_and_wait_preserve_pending_and_queued_tasks() {
     let result = a.run(&["runs", "wait", id, "--json", "--timeout", "3s"]);
     assert_eq!(result.status.code(), Some(4));
     let report: Value = serde_json::from_str(&stdout(&result)).unwrap();
+    let targets = report["targets"].as_array().unwrap();
+    let tasks = start["tasks"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(tasks.len(), 2);
+    for (target, task) in targets.iter().zip(tasks) {
+        assert_eq!(target["task_id"], task["id"].as_str().unwrap());
+        assert_eq!(
+            target["workspace_id"],
+            task["workspace_id"].as_str().unwrap()
+        );
+        assert_eq!(
+            target["attempt_id"],
+            task["attempts"][0]["id"].as_str().unwrap()
+        );
+    }
     assert_eq!(report["targets"][1]["status"], "queued");
     let items = json(&a.run(&["attention", "--json"]));
     let capacity = items["items"]

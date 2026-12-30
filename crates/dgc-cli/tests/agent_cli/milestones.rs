@@ -277,6 +277,7 @@ fn milestone_integration_conflict_leaves_source_and_main_untouched() {
     let receipt = parallel_start(&a, &project, "conflict");
     let id = receipt["id"].as_str().unwrap();
     let run = parallel_wait(&a, id, &["succeeded", "succeeded"]);
+    let mut paths = Vec::new();
     for (i, t) in run["tasks"].as_array().unwrap().iter().enumerate() {
         a.wait_state(t["attempts"][0]["agent_id"].as_str().unwrap(), "stopped");
         let path = PathBuf::from(
@@ -285,6 +286,7 @@ fn milestone_integration_conflict_leaves_source_and_main_untouched() {
         fs::write(path.join("same"), format!("{i}")).unwrap();
         git(&path, &["add", "."]);
         git(&path, &["commit", "-qm", "task"]);
+        paths.push(path);
     }
     let out = a.run(&["runs", "integrate", id, "--branch", "verify"]);
     assert!(
@@ -294,6 +296,55 @@ fn milestone_integration_conflict_leaves_source_and_main_untouched() {
     );
     assert!(!a.env.dir.path().join("parallel/same").exists());
     assert!(!stdout(&a.run(&["workspace", "ls"])).contains("verify"));
+    let downstream = || {
+        a.run(&[
+            "--json",
+            "runs",
+            "start",
+            "--project",
+            &project,
+            "--base",
+            "main",
+            "--provider",
+            "claude",
+            "--depends-on",
+            id,
+            "--request-id",
+            "join",
+            "--task",
+            "next",
+        ])
+    };
+    let blocked = downstream();
+    assert!(!blocked.status.success() && stderr(&blocked).contains("conflict"));
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(path.join("same")).unwrap(),
+            i.to_string()
+        );
+        git(path, &["diff", "--exit-code", "HEAD"]);
+    }
+
+    // Resolve on one prerequisite branch, keeping both commits as parents.
+    git(&paths[0], &["branch", "left"]);
+    let right = &paths[1];
+    let merge = git_output(right, &["merge", "--no-commit", "left"]);
+    assert_eq!(merge.status.code(), Some(1), "{}", stderr(&merge));
+    assert!(
+        fs::read_to_string(right.join("same"))
+            .unwrap()
+            .contains("<<<<<<<")
+    );
+    fs::write(right.join("same"), "both").unwrap();
+    git(right, &["add", "same"]);
+    git(right, &["commit", "-qm", "resolve"]);
+    let joined = json(&downstream());
+    let next = parallel_wait(&a, joined["id"].as_str().unwrap(), &["succeeded"]);
+    let ws = next["tasks"][0]["workspace_id"].as_str().unwrap();
+    let path = PathBuf::from(stdout(&a.run(&["workspace", "path", ws])).trim());
+    assert_eq!(fs::read_to_string(path.join("same")).unwrap(), "both");
+    assert_eq!(json(&downstream())["id"], joined["id"]);
+    assert!(!a.env.dir.path().join("parallel/same").exists());
 }
 
 #[test]

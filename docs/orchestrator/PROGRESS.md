@@ -23,6 +23,12 @@
 
 ## 現在の作業
 
+- 2026-12-30 同一ファイルの競合解決と依存タスクの順次統合（codex/workflow-conflict-recovery → develop）。Linux、Rust 1.99.0、Git 2.98.0、Claude Code 2.1.358、codex-cli 0.180.0。doge-code の develop 770884f をローカルに隔離クローンし、専用 DGC_STATE_ROOT で検証。
+  - runs wait の JSON だけではタスクと作業ツリーを特定できなかった。workflow の並列2ステップで Claude が task_id、Codex が workspace_id を monitor.rs の同一行に追加。実行は約20秒重複。未コミット時と競合時に後続の予約が拒否され、元の両作業ツリーは変更なし。
+  - 停止済みの片方の作業ツリーで Git マージを開始し、Codex が競合を解決。両方の ID と既存フィールドを確認して2親のマージコミットを作成。daemon 再起動後、同じ request ID で再開。Codex が回帰テストを追加し、コミット後に Claude が README を更新。各段階で先行コミットの祖先関係とツリーの一致を確認。編集申請は個別に許可。
+  - 全4ステップ成功。runs integrate の guidance が passed、統合ツリーと最終ステップの内容は一致。再起動後の再実行で重複予約なし。修正版で全4件の task_id、workspace_id、attempt_id、agent_id、run_id を照合。先行コミットを変更すると stale_dependencies になり、古い request ID の再利用を拒否。
+  - ID 照合テストは修正前に失敗、修正後に成功。競合からの復帰と重複防止を既存テストに追加。独立レビュー・再確認（概算2.7万トークン）で merge.ff=only による失敗を再現しテストの Git 設定を隔離、README の再試行条件を修正。rust 1329件、guidance 40件成功。macOS 未実施。
+
 - 2026-12-30 doge-code 自身で並列開発と相互レビューを実施（codex/parallel-task-attention → develop）。Linux、Rust 1.99.0、Claude Code 2.1.358、codex-cli 0.180.0。develop 18624bb の隔離クローン、専用 DGC_STATE_ROOT、別々の管理 worktree を使用。
   - 実行2枠に対して3件目を投入し、capacity 行に task_id がなく、needs_verification 行では JSON にあってもテキストから抜ける現象を確認。初回ターンは約24秒重複。Claude が表示側、Codex がキュー側のテストを追加し、両方の失敗を確認。
   - 双方の task review が changes_requested を返し、指摘内容を確認して task send で元の担当に返した。Claude は format_item、Codex は Run 試行行の task_id を修正。各 worktree の必須チェックは guidance。再チェックと相互再レビューで両方 approved、再起動後も complete。task drive の観測出力はレビュー込みで各4,191、3,686トークン。Claude の編集と差分読み取りは個別に許可。

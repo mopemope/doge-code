@@ -102,14 +102,14 @@ pub(super) async fn wait_run(
             }
             let mut current = Vec::new();
             for attempt in &pinned {
-                let view = run
+                let (task, view) = run
                     .tasks
                     .iter()
-                    .flat_map(|t| &t.attempts)
-                    .find(|a| a.attempt.id == *attempt)
+                    .flat_map(|t| t.attempts.iter().map(move |a| (t, a)))
+                    .find(|(_, a)| a.attempt.id == *attempt)
                     .ok_or("original attempt unavailable")?;
                 let a = &view.attempt;
-                current.push(json!({"run_id":id,"attempt_id":attempt,"turn_id":a.turn_id,"agent_id":a.agent_id,"status":view.status,"stop_confirmed":a.stop_confirmed}));
+                current.push(json!({"run_id":id,"task_id":task.id,"workspace_id":task.workspace_id,"attempt_id":attempt,"turn_id":a.turn_id,"agent_id":a.agent_id,"status":view.status,"stop_confirmed":a.stop_confirmed}));
             }
             targets = current;
             if let Some(reason) = decision(&targets, false) {
