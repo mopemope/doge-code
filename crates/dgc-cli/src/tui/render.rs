@@ -698,7 +698,11 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
         }
         Dialog::Desk(form) => {
             let (input, x) = editor_view(&form.input, inner_width.saturating_sub(2));
-            let logs = matches!(form.action, super::desk::Action::Results(_));
+            let logs = matches!(
+                form.action,
+                super::desk::Action::Results(_)
+                    | super::desk::Action::Files(super::files::Page::Image(..))
+            );
             let mut lines = vec![Line::styled(form.label(), bold())];
             if !logs {
                 lines.push(Line::from(format!("> {input}")));
@@ -721,6 +725,39 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
                 let text: String = text.chars().skip(form.offset).collect();
                 lines.push(if i == form.selected {
                     Line::styled(format!("› {text}"), Style::default().fg(ACCENT))
+                } else if form.anchor.is_some_and(|start| {
+                    (start.min(form.selected)..=start.max(form.selected)).contains(&i)
+                }) {
+                    Line::styled(format!("│ {text}"), Style::default().fg(WARN))
+                } else if matches!(
+                    form.action,
+                    super::desk::Action::Files(super::files::Page::Code { .. })
+                ) && form.offset == 0
+                {
+                    let code = text.get(7..).unwrap_or_default().trim_start();
+                    let style = if ["//", "#", "--"].iter().any(|p| code.starts_with(p)) {
+                        dim()
+                    } else if matches!(
+                        code.split_whitespace().next(),
+                        Some(
+                            "fn" | "pub"
+                                | "struct"
+                                | "impl"
+                                | "class"
+                                | "def"
+                                | "function"
+                                | "export"
+                                | "enum"
+                                | "type"
+                                | "use"
+                                | "import"
+                        )
+                    ) {
+                        Style::default().fg(Color::Green)
+                    } else {
+                        Style::default()
+                    };
+                    Line::styled(format!("  {text}"), style)
                 } else {
                     Line::from(format!("  {text}"))
                 });

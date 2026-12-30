@@ -9,6 +9,7 @@
 
 pub mod backend;
 mod desk;
+pub mod files;
 pub mod input;
 pub mod layout;
 pub mod render;
@@ -103,6 +104,7 @@ pub enum RequestTag {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {
+    Files(dgc_protocol::ids::RunId, Result<files::Page, String>),
     Attention(
         dgc_protocol::ids::RunId,
         Result<Vec<serde_json::Value>, String>,
@@ -157,6 +159,7 @@ pub enum AppEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    ReadFiles(dgc_protocol::ids::RunId, PathBuf, files::ReadRequest),
     LoadAttention(dgc_protocol::ids::RunId),
     LoadSnapshot,
     /// Fetch the tail or events after `since_seq`. The result comes back as

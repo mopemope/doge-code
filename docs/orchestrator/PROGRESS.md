@@ -23,6 +23,8 @@
 
 ## 現在の作業
 
+- M26 codex/m26-context → develop。ファイルツリー、本文検索、行引用、画像のパス参照、ログ位置、外部エディターと端末を追加。M25 #237 はマージ後CI対象6件成功。独立レビュー（概算2.2万トークン）で引用後の連続Enter、対象変更、空行、時刻付き診断、tmuxキー競合を修正、再確認。偽Claudeとtmuxで範囲・画像パスの下書き、送信なし、エディター引数、端末cwdを検証。m26_ 7件、tui:: 388件、rust 1326件、guidance 40件、tui-deps成功。実機とmacOS未実施。
+
 - M25 codex/m25-checkpoints → develop。gitの一時index、ターン履歴、復元とforkを追加。先行M24 #236はマージ後CIも対象6件成功。偽Claudeと一時Gitで m25_ 3件成功。独立レビュー（概算3.94万トークン）で追跡を外した除外ファイル、特殊なindex、gitlink、置換参照、長いUTF-8と追加指示の扱い、テストの履歴順序を修正、再確認。rust 1319件、guidance 40件、msrv、tui-deps成功。実機、macOS未実施。
 
 - M24 codex/m24-task-tui → develop。TUIから単独タスクを開始、停止後の入力、検索、差分、ログを確認。独立レビュー（概算2.45万トークン）で選択先の固定、送信失敗時の下書き退避、貼付けと表示領域を修正し、再レビュー済み。m24_ 8件、tui:: 382件と偽Claudeのtmuxで2ターンと別タスクの作成を確認。rust 1316件、guidance 40件、tui-deps 成功。実機とmacOS未実施。M23 #235 はマージ後CIも対象6件成功、macOSは停止設定。

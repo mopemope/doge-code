@@ -164,3 +164,46 @@ fn worktree_requires_branch_and_unknown_ids_fail() {
         String::from_utf8_lossy(&unknown.stderr)
     );
 }
+
+#[test]
+fn m26_editor_receives_one_literal_argument() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let root = env.dir.path().canonicalize().unwrap().join("repo");
+    fs::create_dir(&root).unwrap();
+    let project = json(&env.run(&["--json", "project", "add", root.to_str().unwrap()]));
+    let ws = json(&env.run(&[
+        "--json",
+        "workspace",
+        "create",
+        "--project",
+        project["id"].as_str().unwrap(),
+    ]));
+    let id = ws["id"].as_str().unwrap();
+    let editor = env.dir.path().join("fake editor");
+    fs::write(
+        &editor,
+        "#!/bin/sh\ntest $# = 1 || exit 3\nprintf '%s' \"$1\" > receipt\n",
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+    let name = "a;touch unsafe";
+    fs::write(root.join(name), "ok").unwrap();
+    let edit = |path| {
+        env.run(&[
+            "workspace",
+            "edit",
+            id,
+            path,
+            "--editor",
+            editor.to_str().unwrap(),
+        ])
+    };
+    assert_success(&edit(name));
+    assert_eq!(
+        fs::read_to_string(root.join("receipt")).unwrap(),
+        root.join(name).to_str().unwrap()
+    );
+    assert!(!root.join("unsafe").exists());
+    assert!(!edit("../fake editor").status.success());
+}

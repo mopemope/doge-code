@@ -332,6 +332,10 @@ impl Backend {
 
     async fn reject(&self, effect: Effect) -> Result<(), Stop> {
         match effect {
+            Effect::ReadFiles(token, ..) => {
+                self.emit(AppEvent::Files(token, Err(NOT_CONNECTED.into())))
+                    .await
+            }
             Effect::LoadAttention(token) => {
                 self.emit(AppEvent::Attention(token, Err(NOT_CONNECTED.into())))
                     .await
@@ -380,6 +384,17 @@ impl Backend {
 
     async fn execute(&self, connection: &mut Connection, effect: Effect) -> Result<(), Stop> {
         match effect {
+            Effect::ReadFiles(token, root, read) => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let result = timeout(Duration::from_secs(5), super::files::load(root, read))
+                        .await
+                        .unwrap_or(Err("File read timed out"))
+                        .map_err(str::to_owned);
+                    let _ = events.send(AppEvent::Files(token, result)).await;
+                });
+                Ok(())
+            }
             Effect::LoadAttention(token) => {
                 // A history scan must never delay a permission reply.
                 if let Some(task) = connection.attention.take() {

@@ -28,6 +28,7 @@ use crate::output::escape_line;
 pub fn update(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
     let mut fx = Vec::new();
     match event {
+        AppEvent::Files(token, result) => super::files::done(state, token, result),
         AppEvent::Attention(token, result) => {
             if let Some(Dialog::Attention {
                 rows,
@@ -830,6 +831,8 @@ fn on_paste(state: &mut AppState, text: &str) {
             Some(Dialog::Desk(form)) => {
                 if form.editor().is_some() {
                     form.selected = 0;
+                    form.anchor = None;
+                    form.offset = 0;
                 }
                 form.editor()
             }
@@ -899,7 +902,7 @@ pub(super) fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
     use super::desk::{Action, Desk};
     match c {
         'g' => state.fold_tools = !state.fold_tools,
-        'N' | 'P' | '?' | '/' | 'l' => {
+        'N' | 'P' | '?' | '/' | 'l' | 'f' | 'T' => {
             let action = match c {
                 '?' => Action::Palette(state.tree.cursor().cloned()),
                 '/' => Action::Search(
@@ -925,6 +928,10 @@ pub(super) fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
                         })
                         .collect(),
                 ),
+                'T' if !crate::endpoint::remote() => Action::Files(super::files::Page::Opened),
+                'f' if !crate::endpoint::remote() => {
+                    Action::Files(super::files::Page::Paths(vec![]))
+                }
                 'P' if !crate::endpoint::remote() => Action::Project,
                 'N' => {
                     let Some(p) = cursor_project(state) else {
@@ -941,11 +948,29 @@ pub(super) fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
                     Action::Logs(w)
                 }
                 _ => {
-                    state.set_error("Project registration is local only".into());
+                    state.set_error("File browsing and registration are local only".into());
                     return;
                 }
             };
-            state.open_dialog(Dialog::Desk(Box::new(Desk::new(action))));
+            let mut form = Desk::new(action);
+            if matches!(c, 'f' | 'l' | 'T') && !crate::endpoint::remote() {
+                let Some(w) = cursor_workspace(state).and_then(|id| state.tree.workspace(&id))
+                else {
+                    state.set_error("Select workspace first".into());
+                    return;
+                };
+                form.target = Some(super::files::Target {
+                    workspace: w.id.clone(),
+                    root: w.path.clone(),
+                    agent: state.selected_agent_id(),
+                });
+                if c == 'T' {
+                    super::files::request(&mut form, super::files::ReadRequest::Tmux(None), fx)
+                } else if c == 'f' {
+                    super::files::request(&mut form, super::files::ReadRequest::List, fx)
+                }
+            }
+            state.open_dialog(Dialog::Desk(Box::new(form)));
         }
         'z' => state.zoom = !state.zoom,
         'k' => move_cursor(state, -1),
@@ -1120,7 +1145,7 @@ fn agent_call(
     );
 }
 
-fn cursor_workspace(state: &AppState) -> Option<WorkspaceId> {
+pub(super) fn cursor_workspace(state: &AppState) -> Option<WorkspaceId> {
     match state.tree.cursor()? {
         NodeId::Workspace(id) => Some(id.clone()),
         NodeId::Agent(id) => state.tree.agent(id).map(|a| a.workspace_id.clone()),
@@ -2090,6 +2115,98 @@ mod tests {
             let generation = self.state.stream.generation();
             update(&mut self.state, page(agent, seqs, done, generation));
         }
+    }
+
+    #[test]
+    fn m26_excerpt_pins_agent_and_does_not_send() {
+        use crate::tui::files::{Page, ReadRequest};
+        let mut f = Fixture::new();
+        f.select_a1();
+        press(&mut f.state, 'i');
+        type_text(&mut f.state, "note");
+        press_key(&mut f.state, Key::Esc);
+        let fx = press(&mut f.state, 'f');
+        let Effect::ReadFiles(token, root, ReadRequest::List) = &fx[0] else {
+            panic!("list")
+        };
+        assert_eq!(root, &f.workspace.path);
+        update(
+            &mut f.state,
+            AppEvent::Files(
+                token.clone(),
+                Ok(Page::Paths(vec!["a".into(), "file.rs".into()])),
+            ),
+        );
+        type_text(&mut f.state, "rs");
+        let fx = press_key(&mut f.state, Key::Enter);
+        let Effect::ReadFiles(token, _, ReadRequest::File(path, 1)) = &fx[0] else {
+            panic!("read")
+        };
+        assert_eq!(path, "file.rs");
+        let page = Page::Code {
+            path: path.clone(),
+            line: 1,
+            lines: vec!["first".into(), "next".into(), "".into()],
+        };
+        update(
+            &mut f.state,
+            AppEvent::Files(token.clone(), Ok(page.clone())),
+        );
+        type_text(&mut f.state, "next");
+        press_key(&mut f.state, Key::Tab);
+        press_key(&mut f.state, Key::Down);
+        for _ in 0..3 {
+            assert!(press_key(&mut f.state, Key::Enter).is_empty());
+            assert_eq!(f.state.focus, Focus::Dialog);
+        }
+        assert!(key(&mut f.state, KeyInput::ctrl('g')).is_empty());
+        assert_eq!(f.state.focus, Focus::Input);
+        assert_eq!(
+            f.state.input.text(),
+            "note\nExcerpt from file.rs:2-3\n> next\n> "
+        );
+        press_key(&mut f.state, Key::Esc);
+        let fx = press(&mut f.state, 'f');
+        let Effect::ReadFiles(new, _, _) = &fx[0] else {
+            panic!("files")
+        };
+        update(
+            &mut f.state,
+            AppEvent::Files(token.clone(), Ok(page.clone())),
+        );
+        assert!(
+            matches!(&f.state.dialog,Some(Dialog::Desk(form)) if form.pending.as_ref()==Some(new))
+        );
+        update(&mut f.state, AppEvent::Files(new.clone(), Ok(page)));
+        f.state.tree.set_cursor(NodeId::Agent(f.a2.id.clone()));
+        let fx = key(&mut f.state, KeyInput::ctrl('e'));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::ReadFiles(..))));
+        key(&mut f.state, KeyInput::ctrl('g'));
+        assert!(f.state.draft_is_empty(&f.a2.id));
+        assert!(matches!(&f.state.dialog, Some(Dialog::Desk(_))));
+    }
+
+    #[test]
+    fn m26_script_output_opens_local_file() {
+        let mut f = Fixture::new();
+        f.select_a1();
+        press(&mut f.state, 'l');
+        type_text(&mut f.state, "check");
+        let fx = press_key(&mut f.state, Key::Enter);
+        let Effect::Call { request, .. } = &fx[0] else {
+            panic!("logs")
+        };
+        update(
+            &mut f.state,
+            AppEvent::RpcDone {
+                request: request.clone(),
+                result: Ok(json!({"data":"error\n12:34:56 --> src/lib.rs:91:4\n"})),
+            },
+        );
+        let fx = press_key(&mut f.state, Key::Enter);
+        assert!(
+            matches!(&fx[0],Effect::ReadFiles(_,root,crate::tui::files::ReadRequest::File(p,91)) if p=="src/lib.rs" && root==&f.workspace.path)
+        );
     }
 
     #[test]
