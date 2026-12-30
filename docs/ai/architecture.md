@@ -342,6 +342,11 @@ cancels a request before the response is applied, the daemon returns
   same visible rows as rendering. The dialog has a separate editor for free
   text and denial reasons.
 - `input.rs`: key mapping and the line editor (paste handling).
+- `conflicts.rs` tracks the selected workflow, step and original merge excerpt.
+  Read-only inspections use a separate connection. The CLI and TUI share
+  `workflow_input.rs` to check the original plan digest. Only explicit actions
+  may launch, verify or resume. The daemon binds those actions to the
+  conflict and checks the resolver attempt and snapshot before advancing.
 - `backend.rs`: owns the RPC and subscription connections, executes `Effect`s,
   turns results and notifications into `AppEvent`s, reconnects after a
   disconnect, and bounds every call (reads and mutating calls separately).

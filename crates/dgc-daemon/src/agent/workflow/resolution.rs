@@ -11,6 +11,23 @@ use tokio::time::timeout;
 const INSPECTION: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
+pub(in crate::agent) struct Preview {
+    pub(super) step: String,
+    file: usize,
+    hunk: usize,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Auto,
+    Launch,
+    Verify,
+    Resume,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::agent) struct Resolve {
     pub(super) step: String,
@@ -18,6 +35,10 @@ pub(in crate::agent) struct Resolve {
     pub(super) check: String,
     #[serde(default)]
     expected_snapshot: Option<String>,
+    #[serde(default)]
+    mode: Mode,
+    binding: Option<String>,
+    attempt: Option<AttemptId>,
 }
 
 pub(super) fn check_request(run: &Run, req: &Resolve) -> Result<(), RpcError> {
@@ -82,7 +103,7 @@ impl Verified {
 
 // Require a bounded regular text blob, never a symlink or a binary selection.
 // Check the Git object that would actually become the next step's input.
-async fn markers(path: &Path, commit: &str, file: &str) -> Option<(String, bool)> {
+async fn blob(path: &Path, commit: &str, file: &str) -> Option<(String, String)> {
     const LIMIT: usize = 1024 * 1024;
     let entry = capture_git(
         path,
@@ -107,7 +128,11 @@ async fn markers(path: &Path, commit: &str, file: &str) -> Option<(String, bool)
     if bytes.len() > LIMIT || bytes.contains(&0) {
         return None;
     }
-    let text = std::str::from_utf8(&bytes).ok()?;
+    Some((mode.to_owned(), String::from_utf8(bytes).ok()?))
+}
+
+async fn markers(path: &Path, commit: &str, file: &str) -> Option<(String, bool)> {
+    let (mode, text) = blob(path, commit, file).await?;
     let mut start = false;
     let mut end = false;
     let mut middle = false;
@@ -119,7 +144,43 @@ async fn markers(path: &Path, commit: &str, file: &str) -> Option<(String, bool)
     if (start || end || middle) && !(start && end && middle) {
         return None;
     }
-    Some((mode.to_owned(), start))
+    Some((mode, start))
+}
+
+// Return one bounded marker block from a daemon-selected tree and path.
+// Line numbers refer to the marker tree, including the two context lines.
+fn excerpt(text: &str, wanted: usize) -> Value {
+    let mut count = 0;
+    let mut start = None;
+    let mut range = None;
+    for (i, line) in text.lines().enumerate() {
+        if line.starts_with("<<<<<<<") {
+            start = Some(i);
+        } else if line.starts_with(">>>>>>>")
+            && let Some(first) = start.take()
+        {
+            if count == wanted {
+                range = Some((first, i));
+            }
+            count += 1;
+        }
+    }
+    let Some((first, last)) = range else {
+        return json!({"count": count});
+    };
+    let from = first.saturating_sub(2);
+    let mut bytes = 0;
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    for line in text.lines().skip(from).take(last + 3 - from) {
+        bytes += line.len();
+        if bytes > 24 * 1024 || lines.len() >= 240 {
+            truncated = true;
+            break;
+        }
+        lines.push(line);
+    }
+    json!({"count":count,"from":from+1,"first":first+1,"last":last+1,"lines":lines,"truncated":truncated})
 }
 
 async fn valid_tree(path: &Path, base: &str, candidate: &str, files: &[String]) -> bool {
@@ -166,6 +227,7 @@ pub(super) struct Conflict<'a> {
     pub pinned: &'a str,
     pub deps: &'a [RunId],
     pub resolver: Option<&'a Run>,
+    pub preview: Option<&'a Preview>,
     pub request: Option<&'a Resolve>,
     pub gates: &'a [Gate],
 }
@@ -184,6 +246,7 @@ impl Runs {
             deps,
             resolver,
             request,
+            preview,
             gates,
         } = ctx;
         let heads = match self.prerequisites(&f.project, deps).await {
@@ -239,6 +302,25 @@ impl Runs {
                     .map_err(|_| invalid("cannot identify conflict"))?
             )
         );
+        if let Some(p) = preview {
+            row["binding"] = json!(binding);
+            if let Some(file) = files.get(p.file)
+                && let Ok(Some((_, text))) =
+                    timeout(INSPECTION, blob(&project.path, &base, file)).await
+            {
+                row["preview"] = excerpt(&text, p.hunk);
+            }
+        }
+        if let Some(req) = request
+            && req.mode != Mode::Auto
+        {
+            if req.binding.as_ref() != Some(&binding) {
+                return Err(invalid("conflict changed, inspect again"));
+            }
+            if (req.mode == Mode::Launch) != resolver.is_none() {
+                return Err(invalid("resolver changed, inspect again"));
+            }
+        }
         let id = if let Some(r) = resolver {
             if !r.origin.as_ref().is_some_and(|o| {
                 o.project_id == f.project && o.workflow_digest.as_ref() == Some(&binding)
@@ -325,6 +407,17 @@ impl Runs {
             check_request(&record, req)?;
         }
         row["resolver"] = json!({"run_id":id,"agent_id":a.agent_id,"workspace_id":t.workspace_id,"attempt_id":a.id,"provider":provider,"check":check,"status":attempt.status});
+        if let Some(req) = request {
+            if req.mode == Mode::Launch {
+                row["status"] = json!("resolving");
+                return Ok(None);
+            }
+            if req.mode != Mode::Auto
+                && (req.attempt.as_ref() != Some(&a.id) || req.expected_snapshot.is_none())
+            {
+                return Err(invalid("resolver changed, inspect again"));
+            }
+        }
         row["status"] = json!(match attempt.status {
             AttemptStatus::WaitingPermission => "waiting_permission",
             AttemptStatus::Failed | AttemptStatus::Interrupted | AttemptStatus::NeedsReview =>
@@ -383,7 +476,8 @@ impl Runs {
             .checks
             .iter()
             .find(|c| c.script == *check && c.snapshot == snapshot);
-        if prior.is_some_and(|c| c.verdict != Verdict::Passed) {
+        let verify = request.is_some_and(|r| r.mode == Mode::Verify);
+        if !verify && prior.is_some_and(|c| c.verdict != Verdict::Passed) {
             row["status"] = json!("check_failed");
             return Ok(None);
         }
@@ -414,8 +508,8 @@ impl Runs {
         let Some(commit) = candidate else {
             return Ok(None);
         };
-        if prior.is_none() {
-            if expected.is_some() {
+        if prior.is_none() || verify {
+            if !verify && expected.is_some() {
                 row["status"] = json!("verification_unavailable");
                 return Ok(None);
             }
@@ -442,4 +536,17 @@ impl Runs {
             check: check.clone(),
         })))
     }
+}
+
+#[test]
+fn tui_conflict_excerpts_keep_locations_and_bound_output() {
+    let text = "header\n<<<<<<< a\nleft\n=======\nright\n>>>>>>> b\ncontext\n<<<<<<< a\nsecond\n=======\nother\n>>>>>>> b\n";
+    let preview = excerpt(text, 1);
+    assert_eq!(preview["count"], 2);
+    assert_eq!(preview["first"], 8);
+    assert_eq!(preview["last"], 12);
+    assert_eq!(preview["lines"][3], "second");
+    assert!(excerpt(text, 2)["lines"].is_null());
+    let large = text.replace("left", &"z".repeat(25000));
+    assert_eq!(excerpt(&large, 0)["truncated"], true);
 }

@@ -6,6 +6,7 @@ mod endpoint;
 mod mcp;
 mod output;
 mod tui;
+mod workflow_input;
 
 use std::process::ExitCode;
 

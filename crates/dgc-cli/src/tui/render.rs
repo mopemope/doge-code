@@ -46,6 +46,10 @@ pub fn render(state: &AppState, frame: &mut Frame) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    if let Some(Dialog::Conflicts(pane)) = &state.dialog {
+        render_conflicts(frame, pane);
+        return;
+    }
     let (tree, mut right, status) = panes(area);
     // All dialogs retain their normal layout, including permission controls.
     let zoom = state.zoom && state.dialog.is_none();
@@ -578,7 +582,7 @@ fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     }
     let hints = match state.focus {
         Focus::Tree => {
-            "\u{2191}\u{2193} move  ? commands  Enter open  i type  ! attention  n agent  B runs  D diff  w workspace  p permission  \
+            "\u{2191}\u{2193} move  ? commands  Enter open  i type  ! attention  n agent  B runs  W conflicts  D diff  w workspace  p permission  \
              H handoff  x stop  r resume  A archive  R refresh  Tab mode  q quit"
         }
         Focus::Input => "Enter send  Tab mode  PgUp/PgDn scroll  Esc back",
@@ -770,6 +774,7 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
             }
         }
         Dialog::Review(pane) => review_body(pane, inner_width, max_inner_height),
+        Dialog::Conflicts(_) => return None,
         Dialog::Runs(browser) => runs_body(browser, inner_width, max_inner_height),
         Dialog::Handoff(form) => handoff_body(state, form, (area.width, area.height)),
         Dialog::NewAgent(form) => agent_body(form, inner_width),
@@ -1232,6 +1237,290 @@ fn review_body(pane: &super::review::Pane, width: usize, height: usize) -> Dialo
     }
 }
 
+fn render_conflicts(frame: &mut Frame, pane: &super::conflicts::Pane) {
+    let area = frame.area();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(" Workflow conflicts ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = inner.width as usize;
+    let height = inner.height as usize;
+    if area.width < 76 || area.height < 18 {
+        frame.render_widget(Paragraph::new("Enlarge to 76 × 18 · Esc back"), inner);
+        return;
+    }
+    let mut lines = vec![];
+    let mut cursor = None;
+    let value = |v: &serde_json::Value| escape_line(v.as_str().unwrap_or("—"));
+    let accent = bold().fg(ACCENT);
+    let warn = bold().fg(WARN);
+    if pane.armed() {
+        if let Some(rows) = pane.confirmation((area.width, area.height)) {
+            for (i, row) in rows.iter().enumerate() {
+                lines.push(Line::styled(
+                    row.clone(),
+                    if i + 2 >= rows.len() {
+                        warn
+                    } else if i == 0 {
+                        accent
+                    } else {
+                        Style::default()
+                    },
+                ));
+            }
+        } else {
+            lines.push(Line::styled(
+                "Enlarge to review the entire confirmation · Esc cancel",
+                warn,
+            ));
+        }
+    } else if pane.state.is_null() {
+        lines.push(Line::styled("Select a workflow", accent));
+        lines.push(Line::styled(
+            "↑↓ select   Enter inspect   R refresh   Esc close",
+            dim(),
+        ));
+        if pane.list.is_empty() && !pane.busy() {
+            lines.push(Line::from("No saved workflows"));
+        }
+        let visible = height.saturating_sub(4);
+        for (i, item) in pane
+            .list
+            .iter()
+            .enumerate()
+            .skip((pane.index + 1).saturating_sub(visible))
+            .take(visible)
+        {
+            let selected = i == pane.index;
+            lines.push(Line::styled(
+                format!(
+                    "{} {:10} {}   {}",
+                    if selected { "›" } else { " " },
+                    value(&item["phase"]),
+                    value(&item["id"]),
+                    value(&item["project"])
+                ),
+                if selected { accent } else { Style::default() },
+            ));
+        }
+    } else {
+        let row = pane.row();
+        let r = &row["resolver"];
+        let status = row["status"].as_str().unwrap_or_default();
+        let stale = row["stale_dependencies"] == true;
+        let ineligible = row["eligible"] == false;
+        let count = pane.state["steps"].as_array().map_or(0, Vec::len);
+        lines.extend(wrapped(
+            &format!(
+                "{}   ·   {}   ·   step {}/{}   {}",
+                value(&pane.state["id"]),
+                value(&pane.state["phase"]),
+                pane.step + 1,
+                count,
+                value(&row["name"])
+            ),
+            width,
+            accent,
+        ));
+        lines.push(Line::styled(
+            format!(
+                "{}   {}",
+                value(&row["status"]),
+                if pane.busy() { "· updating…" } else { "" }
+            ),
+            if !stale && !ineligible && matches!(status, "check_passed" | "succeeded") {
+                bold().fg(Color::Green)
+            } else {
+                warn
+            },
+        ));
+        if stale {
+            lines.push(Line::styled(
+                "Stale dependencies · use a new workflow request ID",
+                warn,
+            ));
+        } else if ineligible {
+            lines.push(Line::styled("Ineligible · prerequisite gate closed", warn));
+        }
+        if let Some(mode) = pane.mode {
+            let provider = if mode == "retry" {
+                value(&r["provider"])
+            } else {
+                escape_line(&pane.provider)
+            };
+            lines.push(Line::styled(
+                format!("{}   ·   {}", mode.to_uppercase(), provider),
+                bold(),
+            ));
+            if mode != "retry" {
+                for (i, label) in ["TOML", "Check", "Prompt"].iter().enumerate() {
+                    let active = !pane.armed() && !pane.busy() && pane.focus == i;
+                    let (line, col) = field_line(
+                        label,
+                        &pane.fields[i],
+                        active,
+                        if i == 2 {
+                            "optional original --prompt"
+                        } else {
+                            "required"
+                        },
+                        width,
+                    );
+                    if active {
+                        cursor = Some((lines.len(), col));
+                    }
+                    lines.push(line);
+                }
+            }
+            if !pane.confirm.is_empty() {
+                lines.extend(wrapped(
+                    &format!("Confirm gates  {}", escape_line(&pane.confirm.join(", "))),
+                    width,
+                    warn,
+                ));
+            }
+            lines.push(Line::styled(
+                "Local workflow file · Tab field   Enter validate   Esc cancel",
+                dim(),
+            ));
+        } else {
+            lines.push(Line::styled(
+                "↑↓ step   ←→ file   [ ] hunk   PgUp/Dn scroll   R refresh   Esc back",
+                dim(),
+            ));
+            if r.is_object() {
+                lines.push(Line::from(format!(
+                    "{}   ·   {}   ·   check {}",
+                    value(&r["provider"]),
+                    value(&r["status"]),
+                    value(&r["check"])
+                )));
+                lines.push(Line::styled(
+                    format!("Agent      {}", value(&r["agent_id"])),
+                    dim(),
+                ));
+                lines.push(Line::styled(
+                    format!("Workspace  {}", value(&r["workspace_id"])),
+                    dim(),
+                ));
+            }
+            if row["resolved_by"].is_string() {
+                lines.push(Line::from(format!(
+                    "Resolved by  {}",
+                    value(&row["resolved_by"])
+                )));
+            }
+            if row["run_id"].is_string() {
+                lines.push(Line::from(format!(
+                    "Run          {}",
+                    value(&row["run_id"])
+                )));
+            }
+            let hint = match status {
+                "conflict" => "c launch Claude Code   x launch Codex",
+                "needs_verification" | "check_failed" => "D inspect changes   v verify",
+                "check_passed" => "D inspect changes   v verify again   r resume workflow",
+                "resolution_failed" if r["status"] == "failed" => {
+                    "t retry failed resolver after shutdown"
+                }
+                "waiting_permission" => "Esc back to tree · p review permissions",
+                "review_script_trust" => {
+                    "Review dgc script trust --workspace WS before verification"
+                }
+                "needs_confirmation" | "confirmed" => "m select gate · review on each action",
+                "manual_conflict" | "stale_resolution" => "Manual resolution required",
+                "unresolved" => "D inspect changes · incomplete or out of scope",
+                "verifying" => "Checking resolver snapshot…",
+                "resolving" => "Waiting for the resolver to finish and stop…",
+                "prerequisite_unavailable" => "Check prerequisite commits and clean worktrees",
+                _ => "",
+            };
+            lines.push(Line::styled(
+                if pane.state["phase"] == "active" {
+                    hint
+                } else {
+                    "Workflow inactive"
+                },
+                accent,
+            ));
+            if let Some(path) = row["conflicts"].get(pane.file) {
+                let preview = &row["preview"];
+                let files = row["conflict_count"].as_u64().unwrap_or_default();
+                let hunks = preview["count"].as_u64().unwrap_or_default();
+                lines.push(Line::styled(
+                    format!("File {}/{}   {}", pane.file + 1, files, value(path)),
+                    bold(),
+                ));
+                if let Some(rows) = preview["lines"].as_array() {
+                    lines.push(Line::styled(
+                        format!(
+                            "Original merge   ·   hunk {}/{}   ·   lines {}–{}{}",
+                            pane.hunk + 1,
+                            hunks,
+                            preview["first"],
+                            preview["last"],
+                            if preview["truncated"] == true {
+                                "   ·   truncated"
+                            } else {
+                                ""
+                            }
+                        ),
+                        warn,
+                    ));
+                    let mut code = Vec::new();
+                    let mut color = Color::Reset;
+                    for (i, line) in rows.iter().enumerate() {
+                        let text = value(line);
+                        if text.starts_with("<<<<<<<") {
+                            color = Color::LightBlue;
+                        }
+                        if text.starts_with("=======") {
+                            color = Color::LightGreen;
+                        }
+                        if text.starts_with("|||||||") {
+                            color = Color::Yellow;
+                        }
+                        let number = preview["from"].as_u64().unwrap_or_default() + i as u64;
+                        for (j, part) in wrap_line(&text, width - 9).into_iter().enumerate() {
+                            let gutter = if j == 0 {
+                                format!("{number:>7}  ")
+                            } else {
+                                "      ↪  ".into()
+                            };
+                            code.push(Line::from(vec![
+                                Span::styled(gutter, dim()),
+                                Span::styled(part, Style::default().fg(color)),
+                            ]));
+                        }
+                        if text.starts_with(">>>>>>>") {
+                            color = Color::Reset;
+                        }
+                    }
+                    let room = height.saturating_sub(lines.len() + 1);
+                    let skip = pane.scroll.min(code.len().saturating_sub(room));
+                    lines.extend(code.into_iter().skip(skip).take(room));
+                } else if !pane.busy() {
+                    lines.push(Line::styled("No text marker preview available", dim()));
+                }
+            }
+        }
+    }
+    if let Some(error) = &pane.error {
+        lines.truncate(height - 1);
+        lines.push(Line::styled(error.clone(), Style::default().fg(DANGER)));
+    } else if pane.busy() && pane.state.is_null() {
+        lines.push(Line::from("Loading…"));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+    if let Some((y, x)) = cursor
+        && y < height
+    {
+        frame.set_cursor_position((inner.x + x.min(width - 1) as u16, inner.y + y as u16));
+    }
+}
+
 fn runs_body(browser: &super::runs::Browser, width: usize, height: usize) -> DialogBody {
     let mut lines = Vec::new();
     let mut cursor = None;
@@ -1684,6 +1973,23 @@ mod tests {
 
     fn screen(buffer: &Buffer) -> String {
         rows(buffer).join("\n")
+    }
+
+    #[test]
+    fn tui_conflict_screen_escapes_code_and_flags_stale_dependencies() {
+        let mut state = AppState::default();
+        let mut pane = super::super::conflicts::Pane::default();
+        pane.state = serde_json::json!({"id":"f.one","phase":"active","steps":[{"name":"join","status":"conflict","conflicts":["a\u{1b}b"],"conflict_count":1,"preview":{"first":8,"last":12,"count":1,"from":8,"lines":["<<<<<<< left","line\u{202e}","=======",">>>>>>> right"]}}]});
+        state.open_dialog(Dialog::Conflicts(Box::new(pane)));
+        let shown = screen(&draw(&state, 100, 24));
+        assert!(shown.contains("lines 8–12") && shown.contains("<<<<<<< left"));
+        assert!(!shown.contains(['\u{1b}', '\u{202e}']));
+        assert!(screen(&draw(&state, 70, 12)).contains("Enlarge"));
+        let Some(Dialog::Conflicts(p)) = &mut state.dialog else {
+            panic!("expected pane")
+        };
+        p.state["steps"][0] = serde_json::json!({"name":"join","status":"succeeded","eligible":false,"stale_dependencies":true});
+        assert!(screen(&draw(&state, 100, 24)).contains("Stale dependencies"));
     }
 
     /// Characters of every row from column `x0`, with whitespace and box

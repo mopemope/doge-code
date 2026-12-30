@@ -1,0 +1,74 @@
+┌ Workflow conflicts ──────────────────────────────────────────────────────────────────────────────┐
+│combine.tui2   ·   active   ·   step 3/3   coverage                                               │
+│conflict                                                                                          │
+│↑↓ step   ←→ file   [ ] hunk   PgUp/Dn scroll   R refresh   Esc back                              │
+│c launch Claude Code   x launch Codex                                                             │
+│File 1/1   crates/dgc-cli/src/commands/monitor.rs                                                 │
+│Original merge   ·   hunk 1/1   ·   lines 434–442                                                 │
+│    432                                                                                           │
+│    433  #[test]                                                                                  │
+│    434  <<<<<<< 423e27dd4d57b463b20788ead773c8546f8b335b                                         │
+│    435  fn parallel_conflict_any() {                                                             │
+│    436      let rows = [json!({"status":"succeeded"}), json!({"status":"running"})];             │
+│    437      assert_eq!(decision(&rows, true), Some("succeeded"));                                │
+│    438  =======                                                                                  │
+│    439  fn parallel_conflict_all() {                                                             │
+│    440      let rows = [json!({"status":"succeeded"}), json!({"status":"running"})];             │
+│    441      assert_eq!(decision(&rows, false), None);                                            │
+│    442  >>>>>>> 4621a73598da17e6d66210cc275156f57d8321f9                                         │
+│    443  }                                                                                        │
+│    444                                                                                           │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+┌ Workflow conflicts ──────────────────────────────────────────────────────────────────────────────┐
+│combine.tui2   ·   active   ·   step 3/3   coverage                                               │
+│check_passed                                                                                      │
+│↑↓ step   ←→ file   [ ] hunk   PgUp/Dn scroll   R refresh   Esc back                              │
+│claude   ·   succeeded   ·   check validate_join                                                  │
+│Agent      agt_01a2c673a6687207b9b0d251ee4528c7                                                   │
+│Workspace  ws_01a2c673a6687207b9b0d24e2bd1f271                                                    │
+│D inspect changes   v verify again   r resume workflow                                            │
+│File 1/1   crates/dgc-cli/src/commands/monitor.rs                                                 │
+│Original merge   ·   hunk 1/1   ·   lines 434–442                                                 │
+│    432                                                                                           │
+│    433  #[test]                                                                                  │
+│    434  <<<<<<< 423e27dd4d57b463b20788ead773c8546f8b335b                                         │
+│    435  fn parallel_conflict_any() {                                                             │
+│    436      let rows = [json!({"status":"succeeded"}), json!({"status":"running"})];             │
+│    437      assert_eq!(decision(&rows, true), Some("succeeded"));                                │
+│    438  =======                                                                                  │
+│    439  fn parallel_conflict_all() {                                                             │
+│    440      let rows = [json!({"status":"succeeded"}), json!({"status":"running"})];             │
+│    441      assert_eq!(decision(&rows, false), None);                                            │
+│    442  >>>>>>> 4621a73598da17e6d66210cc275156f57d8321f9                                         │
+│    443  }                                                                                        │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+┌ Workflow conflicts ──────────────────────────────────────────────────────────────────────────────┐
+│combine.tui2   ·   active   ·   step 3/3   coverage                                               │
+│succeeded                                                                                         │
+│↑↓ step   ←→ file   [ ] hunk   PgUp/Dn scroll   R refresh   Esc back                              │
+│Resolved by  run_01a2c673a6687207b9b0d253c181c94e                                                 │
+│Run          run_01a2c674a8e8714f8486c434c1267396                                                 │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘

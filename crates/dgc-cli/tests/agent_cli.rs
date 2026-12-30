@@ -6,6 +6,9 @@
 //! (`tests/fixtures/scenarios/`).
 
 mod common;
+#[allow(dead_code)]
+#[path = "../src/workflow_input.rs"]
+mod workflow_input;
 
 use std::fs;
 use std::io::{Write, pipe};

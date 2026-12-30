@@ -93,6 +93,7 @@ pub fn is_mutating(method: &str) -> bool {
             | AGENT_INTERRUPT
             | AGENT_RESUME
             | AGENT_ARCHIVE
+            | dgc_protocol::methods::WORKFLOW
             | dgc_protocol::methods::RUN_START
             | dgc_protocol::methods::REVIEW_SEND
             | dgc_protocol::methods::REVIEW_VERIFY
@@ -171,6 +172,7 @@ enum SubscriptionEnd {
 /// Both connections to one daemon.
 struct Connection {
     attention: Option<JoinHandle<()>>,
+    inspection: Option<JoinHandle<()>>,
     rpc: Client,
     /// `None` after a lag, until `Resubscribe`.
     subscription: Option<JoinHandle<SubscriptionEnd>>,
@@ -179,6 +181,9 @@ struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         // Dropping the task's receiver also closes its connection.
+        if let Some(task) = self.inspection.take() {
+            task.abort();
+        }
         if let Some(task) = self.attention.take() {
             task.abort();
         }
@@ -287,6 +292,7 @@ impl Backend {
             rpc,
             subscription,
             attention: None,
+            inspection: None,
         })
     }
 
@@ -332,6 +338,13 @@ impl Backend {
 
     async fn reject(&self, effect: Effect) -> Result<(), Stop> {
         match effect {
+            Effect::PrepareWorkflow(token, _) => {
+                self.emit(AppEvent::RpcDone {
+                    request: RequestTag::Conflict { token },
+                    result: Err(NOT_CONNECTED.into()),
+                })
+                .await
+            }
             Effect::ReadFiles(token, ..) => {
                 self.emit(AppEvent::Files(token, Err(NOT_CONNECTED.into())))
                     .await
@@ -384,6 +397,63 @@ impl Backend {
 
     async fn execute(&self, connection: &mut Connection, effect: Effect) -> Result<(), Stop> {
         match effect {
+            Effect::Call {
+                request: request @ RequestTag::Conflict { .. },
+                method,
+                params,
+            } if method == dgc_protocol::methods::WORKFLOW
+                && matches!(params["action"].as_str(), Some("list" | "inspect")) =>
+            {
+                // A merge rehearsal must not block the permission channel.
+                if let Some(task) = connection.inspection.take() {
+                    task.abort();
+                }
+                let paths = self.paths.clone();
+                let events = self.events.clone();
+                let limit = self.timeouts.mutating;
+                connection.inspection = Some(tokio::spawn(async move {
+                    let result = timeout(limit, async {
+                        let mut client =
+                            Client::connect(&paths).await.map_err(|e| e.to_string())?;
+                        client
+                            .call(method, &params)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Inspection timed out".into()));
+                    let _ = events.send(AppEvent::RpcDone { request, result }).await;
+                }));
+                Ok(())
+            }
+            Effect::PrepareWorkflow(token, source) => {
+                let paths = self.paths.clone();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let result = timeout(Duration::from_secs(10), async {
+                        let mut client = Client::connect(&paths)
+                            .await
+                            .map_err(|_| "Cannot connect")?;
+                        let profiles = client
+                            .call(dgc_protocol::methods::PROFILE_LIST, &json!({}))
+                            .await
+                            .map_err(|_| "Cannot read profiles")?;
+                        tokio::task::spawn_blocking(move || source.prepare(&profiles))
+                            .await
+                            .map_err(|_| "Cannot load workflow")?
+                    })
+                    .await
+                    .unwrap_or(Err("Workflow load timed out"))
+                    .map_err(str::to_owned);
+                    let _ = events
+                        .send(AppEvent::RpcDone {
+                            request: RequestTag::Conflict { token },
+                            result,
+                        })
+                        .await;
+                });
+                Ok(())
+            }
             Effect::ReadFiles(token, root, read) => {
                 let events = self.events.clone();
                 tokio::spawn(async move {

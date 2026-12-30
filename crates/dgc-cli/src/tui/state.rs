@@ -913,6 +913,7 @@ pub enum PermissionNotice {
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    Conflicts(Box<super::conflicts::Pane>),
     Desk(Box<super::desk::Desk>),
     /// Stable snapshot: live events cannot move the row under the cursor.
     Attention {

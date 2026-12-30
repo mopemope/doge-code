@@ -793,6 +793,8 @@ dgc workflow run combine --file workflow.toml --project "$PROJECT" \
   heads without the marker commit in its history. Repeat the ordinary
   workflow command for later steps. `show` and `wait` never launch work.
 
+You can also [review the conflict and run each action in the TUI](#workflow-conflicts-in-the-tui).
+
 For manual recovery, merge one prerequisite's commit into the other
 stopped, clean worktree.
 Resolve the conflicts there, review the result and commit the merge.
@@ -860,6 +862,45 @@ copy up to 16 structured findings into private notes. Each needs severity
 reproduction. Identical notes on this snapshot are skipped. Resolve the notes
 and request a new review after fixing. No model verdict grants permission.
 Missing history, an incomplete review list or changed target requires inspection.
+
+### Workflow conflicts in the TUI
+
+Press `W` in the tree or choose **Workflow conflicts and resolution** from
+`?`. Select an existing file-based workflow with ↑↓ and press Enter.
+The [terminal capture](docs/orchestrator/conflicts-screen.txt) shows a
+conflict between two test additions and the check result.
+
+| Key | Action |
+|---|---|
+| ↑↓ / ←→ | Select a step / conflicting file |
+| `[` / `]` | Previous / next conflict in the original merge |
+| PgUp / PgDn / Home | Scroll the excerpt or return to its start |
+| `c` / `x` | Launch Claude Code / Codex in a dedicated worktree |
+| `D` | Inspect the resolver's current diff and checks. Esc returns here |
+| `v` | Verify the current resolution, including a retry after a failed check |
+| `r` | Recheck the passing evidence and submit the dependent step |
+| `t` | Retry a failed resolver attempt after shutdown |
+| `m` | Select or clear a manual checkpoint on its step. Each confirmation lists the selected gates |
+| `R` / Esc | Refresh / go back |
+
+Use a terminal at least 76 columns wide and 18 rows high. The numbered
+excerpt comes from Git's original merge tree. Each hunk shows up to 240
+lines or 24 KiB with a truncation notice. Use `D` for edits after launch.
+
+For launch, verification and resumption, enter the original local workflow
+TOML path (default `workflow.toml`, regular file up to 1 MiB) and any original
+`--prompt` fallback. Tab moves between fields. Choose the check at launch.
+Enter validates the definition and profiles. Review the target and press
+`y` to confirm or Esc to cancel. If the confirmation does not fit, enlarge
+the terminal. A refresh never starts an agent, runs a check or resumes work.
+
+Use a previously trusted script. If trust is missing, inspect
+`dgc script trust --workspace WS` separately using the displayed workspace
+ID. For a permission request, return to the tree with Esc, press `p` and
+review it in the normal permission dialog. Reopen `W` to continue.
+If the inputs changed, refresh and review the new state before trying again.
+After `check_passed`, press `r` to submit the step. The screen follows its
+status and shows both the resolver and downstream run IDs.
 
 ## Following GitHub delivery
 
@@ -1785,6 +1826,7 @@ Keys in the tree:
 | `n` | new agent in the selected workspace (form: profile, provider, model, mode, title, prompt) |
 | `w` | new workspace in the selected project (local, or worktree with branch and optional base) |
 | `B` | browse runs or start two independent tasks in the selected project |
+| `W` | inspect [workflow conflicts](#workflow-conflicts-in-the-tui), launch a resolver, verify and resume |
 | `H` | preview and confirm a handoff of the selected agent |
 | `x` | interrupt the selected agent (discards its queued messages) |
 | `r` | resume a stopped or failed agent |

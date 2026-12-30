@@ -20,6 +20,9 @@ mod output;
 #[allow(dead_code)]
 #[path = "../src/tui/mod.rs"]
 mod tui;
+#[allow(dead_code)]
+#[path = "../src/workflow_input.rs"]
+mod workflow_input;
 
 use std::fs;
 use std::io::Write;

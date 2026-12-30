@@ -2,18 +2,14 @@
 pub mod plan;
 use super::{CliResult, connect, stdout::write_line};
 use crate::output::escape_json_line;
+use crate::workflow_input::{File, order, valid};
 use dgc_protocol::{
     ids::{AttemptId, ProjectId},
     methods::{PROFILE_LIST, ProfileListResult, WORKFLOW},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
-    process::ExitCode,
-};
+
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -78,99 +74,6 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    workflows: BTreeMap<String, Definition>,
-}
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Definition {
-    description: Option<String>,
-    steps: Vec<Step>,
-}
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Step {
-    name: String,
-    profile: Option<String>,
-    prompt: Option<String>,
-    script: Option<String>,
-    #[serde(default)]
-    require_user: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    require_review: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    require_integration: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    required_checks: Vec<String>,
-    #[serde(default)]
-    depends_on: Vec<String>,
-}
-
-fn valid(s: &str) -> bool {
-    (1..=64).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn order<'a>(plan: &'a Definition, prompt: Option<&str>) -> CliResult<Vec<&'a Step>> {
-    if !(1..=32).contains(&plan.steps.len()) {
-        return Err("expected 1..32 workflow steps".into());
-    }
-    let mut names = HashSet::new();
-    for s in &plan.steps {
-        if (!s.required_checks.is_empty() && !s.require_integration)
-            || s.required_checks.len() > 32
-            || s.required_checks
-                .iter()
-                .enumerate()
-                .any(|(i, c)| c.len() > 32 || !valid(c) || s.required_checks[..i].contains(c))
-            || !valid(&s.name)
-            || !names.insert(&s.name)
-            || [
-                s.profile.is_some(),
-                s.script.is_some(),
-                s.require_user,
-                s.require_review,
-                s.require_integration,
-            ]
-            .into_iter()
-            .filter(|v| *v)
-            .count()
-                != 1
-            || (s.profile.is_some()
-                && s.prompt
-                    .as_deref()
-                    .or(prompt)
-                    .is_none_or(|p| p.trim().is_empty()))
-            || (s.profile.is_none() && (s.prompt.is_some() || s.depends_on.is_empty()))
-            || s.depends_on.len() > 32
-            || s.depends_on.iter().collect::<HashSet<_>>().len() != s.depends_on.len()
-            || ((s.script.is_some() || s.require_review || s.require_integration)
-                && (s.depends_on.len() != 1
-                    || !plan
-                        .steps
-                        .iter()
-                        .any(|p| p.name == s.depends_on[0] && p.profile.is_some())))
-        {
-            return Err("invalid or duplicate workflow step, prompt or prerequisite".into());
-        }
-    }
-    let mut result = Vec::new();
-    let mut done = HashSet::new();
-    while result.len() < plan.steps.len() {
-        let next = plan
-            .steps
-            .iter()
-            .find(|s| !done.contains(&s.name) && s.depends_on.iter().all(|n| done.contains(n)))
-            .ok_or("unknown or cyclic workflow dependency")?;
-        result.push(next);
-        done.insert(&next.name);
-    }
-    Ok(result)
 }
 
 pub(super) async fn guarded(c: &mut dgc_client::Client) -> CliResult<()> {
@@ -329,27 +232,16 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     }
     let mut client = connect().await?;
     let profiles: ProfileListResult = client.call(PROFILE_LIST, &json!({})).await?;
-    let mut providers = HashMap::new();
-    let mut hash = Sha256::new();
-    hash.update(serde_json::to_vec(&(&plan, &prompt, &base, &project))?);
-    for step in &steps {
-        if let Some(role) = &step.profile {
-            let p = profiles
-                .profiles
-                .iter()
-                .find(|p| p.name == *role && !p.mcp && !p.auto_approve)
-                .ok_or("unknown, auto-approve or MCP workflow profile")?;
-            hash.update(serde_json::to_vec(&(p.provider, &p.model, &p.mode))?);
-            providers.insert(&step.name, p.provider);
-        }
-    }
-    let digest = format!("{:x}", hash.finalize());
-    let spec:Vec<_>=steps.iter().map(|s|json!({"name":s.name,"depends_on":s.depends_on,"script":s.script,"require_user":s.require_user,"require_review":s.require_review,"require_integration":s.require_integration,"required_checks":s.required_checks,"profile":s.profile,"provider":providers.get(&s.name)})).collect();
-    let prompts: Vec<_> = steps
-        .iter()
-        .map(|s| s.prompt.as_ref().or(prompt.as_ref()))
-        .collect();
-    let mut request = json!({"action":"advance","id":format!("{name}.{request_id}"),"digest":digest,"project":project,"base":base,"steps":spec,"prompts":prompts,"confirm":confirm,"start_checks":start_checks});
+    let mut request = crate::workflow_input::request(
+        &format!("{name}.{request_id}"),
+        &plan,
+        &prompt,
+        &base,
+        &project,
+        &profiles,
+    )?;
+    request["confirm"] = json!(confirm);
+    request["start_checks"] = json!(start_checks);
     let Some(step) = resolve else {
         let r: Value = client.call(WORKFLOW, &request).await?;
         display(&r, json)?;

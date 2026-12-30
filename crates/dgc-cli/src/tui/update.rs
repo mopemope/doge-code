@@ -297,6 +297,9 @@ fn on_connection(state: &mut AppState, connection: ConnectionState, fx: &mut Vec
         request_snapshot(state, fx, false);
         catch_up_selected(state, fx);
     } else {
+        if let Some(Dialog::Conflicts(pane)) = &mut state.dialog {
+            pane.disconnected();
+        }
         if let Some(Dialog::Attention {
             loading,
             error,
@@ -317,6 +320,11 @@ fn on_connection(state: &mut AppState, connection: ConnectionState, fx: &mut Vec
 }
 
 fn on_tick(state: &mut AppState, fx: &mut Vec<Effect>) {
+    if let Some(Dialog::Conflicts(pane)) = &mut state.dialog
+        && state.status.connection == ConnectionState::Connected
+    {
+        pane.tick(fx);
+    }
     if let Some(Dialog::Runs(browser)) = &mut state.dialog
         && state.status.connection == ConnectionState::Connected
     {
@@ -477,6 +485,12 @@ fn on_rpc_done(
     result: Result<serde_json::Value, String>,
     fx: &mut Vec<Effect>,
 ) {
+    if let RequestTag::Conflict { token } = request {
+        if let Some(Dialog::Conflicts(pane)) = &mut state.dialog {
+            pane.done(token, result, fx);
+        }
+        return;
+    }
     if let RequestTag::Desk { token, method } = request {
         super::desk::done(state, token, method, result, fx);
         return;
@@ -591,7 +605,8 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
                 form.error = Some(message.clone());
             }
         }
-        RequestTag::Desk { .. }
+        RequestTag::Conflict { .. }
+        | RequestTag::Desk { .. }
         | RequestTag::PrepareFollowup { .. }
         | RequestTag::Review { .. }
         | RequestTag::Runs { .. }
@@ -741,7 +756,8 @@ fn on_rpc_ok(
                 Err(_) => request_snapshot(state, fx, false),
             }
         }
-        RequestTag::Desk { .. }
+        RequestTag::Conflict { .. }
+        | RequestTag::Desk { .. }
         | RequestTag::PrepareFollowup { .. }
         | RequestTag::Review { .. }
         | RequestTag::Runs { .. }
@@ -836,6 +852,7 @@ fn on_paste(state: &mut AppState, text: &str) {
                 }
                 form.editor()
             }
+            Some(Dialog::Conflicts(pane)) => pane.editor(),
             Some(Dialog::Review(pane)) => pane.editor(),
             Some(Dialog::Runs(browser)) => browser.editor(),
             Some(Dialog::NewAgent(form)) => form.editor_mut(),
@@ -1030,6 +1047,7 @@ pub(super) fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
                 error: None,
             });
         }
+        'W' => state.open_dialog(Dialog::Conflicts(Box::new(super::conflicts::Pane::new(fx)))),
         'B' => state.open_dialog(Dialog::Runs(Box::new(super::runs::Browser::new(
             cursor_project(state),
             fx,
@@ -1374,6 +1392,20 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
 
 fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match &state.dialog {
+        Some(Dialog::Conflicts(current)) => {
+            if key.printable() == Some('D')
+                && let Some(target) = current.review_target()
+            {
+                let previous = state.dialog.take().map(Box::new);
+                state.dialog = Some(Dialog::Review(Box::new(super::review::Pane::new(
+                    target, previous, fx,
+                ))));
+            } else if let Some(Dialog::Conflicts(pane)) = &mut state.dialog
+                && pane.key(key, state.size, fx)
+            {
+                state.close_dialog();
+            }
+        }
         Some(Dialog::Desk(_)) => super::desk::key(state, key, fx),
         Some(Dialog::Attention { .. }) => {
             if let Some(Dialog::Attention { rows, selected, .. }) = &mut state.dialog {
@@ -1409,7 +1441,7 @@ fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
                 && pane.key(key, fx)
             {
                 if let Some(previous) = pane.previous.take() {
-                    state.dialog = Some(Dialog::Runs(previous));
+                    state.dialog = Some(*previous);
                 } else {
                     state.close_dialog();
                 }
@@ -1423,7 +1455,7 @@ fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
             {
                 state.dialog = Some(Dialog::Review(Box::new(super::review::Pane::new(
                     target,
-                    Some(previous),
+                    Some(Box::new(Dialog::Runs(previous))),
                     fx,
                 ))));
             }
