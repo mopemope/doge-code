@@ -129,7 +129,10 @@ dgc task retry TASK ATTEMPT
 dgc task create --from-agent AGENT "Continue from the committed fix"
 ```
 
-Use the printed task, agent, workspace and attempt IDs. Repeat the same
+The IDs printed by `dgc dev` are reserved before the worktree and agent
+exist. If `dgc workspace path WS` reports `active workspace not found`
+right after launch, check `dgc task status TASK` for a queued or failed
+launch. Retry the lookup once the worktree exists. Repeat the same
 request ID and inputs for a lost launch receipt. Without an ID the CLI
 generates a new key. From-agent starts a fresh conversation at the clean
 source HEAD. Committed patches can span multiple pages. The original
@@ -213,6 +216,20 @@ attention is needed and 124 means timeout. Timeout and disconnect leave
 already submitted operations under daemon supervision. There is no automatic
 resubmission. Check status and explicitly supply the current turn to restart.
 Use matching CLI and daemon builds for turn checks.
+
+For cross-review, select the other provider before the first review.
+For a successful, stopped Claude task with trusted checks, run
+`dgc task drive TASK --turn LATEST_TURN --provider codex`. For a Codex
+task use `--provider claude`. This option selects the provider for new
+reviews. Drive can reuse a current approval from either provider. To
+request a fresh review of an already approved checkout, use
+`dgc task review TASK --provider codex` or `--provider claude`.
+
+If drive returns `waiting_permission`, find the request with `dgc permit ls`
+and inspect it with `dgc permit show PERM`. For an ordinary tool request,
+decide whether to allow that one call or deny it.
+Use `dgc task wait TASK --timeout 10m` to follow the active session, then
+check `dgc task status TASK` for the latest turn before running drive again.
 
 When drive reports a completed task, `observed_output_tokens` includes the
 final review, even if you run drive again. The value is `null` when the
