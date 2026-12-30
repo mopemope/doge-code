@@ -259,7 +259,16 @@ impl Runs {
         if let Some(reason) = d.settled() {
             f.disable(reason);
         }
-        self.persist(f, active)
+        if let Err(error) = self.persist(f, active) {
+            // Still holding the workflow lock. An unsuccessful intent write
+            // must not let the previous state retry on the next pass. Retain
+            // the newest receipt (or uncertain intent) if storage recovers.
+            active.remove(&f.id);
+            f.disable("driver_unavailable");
+            let _ = self.agents.shared.store.save_workflow(f);
+            return Err(error);
+        }
+        Ok(())
     }
 
     // Polls never launch work on observation RPCs. A lost mutation response
