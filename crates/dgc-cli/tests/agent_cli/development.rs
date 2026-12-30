@@ -69,6 +69,11 @@ fn m19_approved_plan() {
     let status = || json(&a.run(&["--json", "plan", "status", id]));
     let s = status();
     assert_eq!(s["digest"], hash);
+    assert_eq!(s["execution_complete"], true);
+    assert_eq!(s["complete"], false);
+    let child = s["steps"][0]["task_id"].as_str().unwrap();
+    let state = json(&a.run(&["--json", "task", "status", child]));
+    assert_eq!(drive(&a, &state, "100")["reason"], "check_dgc_json");
     assert_eq!(s["steps"][1]["report"], "done");
     let ws = s["steps"][0]["workspace_id"].as_str().unwrap();
     assert_ne!(s["steps"][1]["workspace_id"], ws);
@@ -625,4 +630,121 @@ fn m22_archive_index_larger_than_socket_frame() {
         "30000 synthetic archive entries over RPC {:?}",
         began.elapsed()
     );
+}
+
+#[test]
+fn m23_finalize_rechecks_a_changed_snapshot() {
+    let (a, s, path) = drive_setup("exit 0");
+    reply(&a, r#"{"verdict":"approved","findings":[]}"#);
+    assert_eq!(drive(&a, &s, "100")["reason"], "complete");
+    let task = s["task_id"].as_str().unwrap();
+    git(&path, &["config", "user.name", "Test"]);
+    git(&path, &["config", "user.email", "test@example.invalid"]);
+    git(&path, &["config", "commit.gpgsign", "false"]);
+    fs::write(path.join("file"), "new").unwrap();
+    git(&path, &["add", "file"]);
+    let finalize = |v: &Value| {
+        a.run(&[
+            "--json",
+            "task",
+            "finalize",
+            task,
+            "--turn",
+            s["latest_turn"].as_str().unwrap(),
+            "--snapshot",
+            v["snapshot"].as_str().unwrap(),
+            "--provider",
+            "claude",
+            "-m",
+            "test",
+        ])
+    };
+    assert!(!finalize(&s).status.success());
+    let now = json(&a.run(&["--json", "task", "status", task]));
+    assert_eq!(json(&finalize(&now))["reason"], "complete");
+    assert_success(&a.run(&["task", "wait", task, "--timeout", "5s"]));
+}
+
+#[test]
+fn m23_failed_checks_need_attention() {
+    let (a, s, _) = drive_setup("exit 1");
+    let task = s["task_id"].as_str().unwrap();
+    assert_success(&a.run(&["task", "verify", task, "check"]));
+    assert_eq!(
+        a.run(&["task", "wait", task, "--timeout", "5s"])
+            .status
+            .code(),
+        Some(3)
+    );
+    assert_eq!(
+        json(&a.run(&["--json", "attention"]))["items"][0]["kind"],
+        "check_failed"
+    );
+    let page = json(&a.run(&["--json", "runs", "show", s["run_id"].as_str().unwrap()]));
+    let file = a.env.dir.path().join("ops.toml");
+    fs::write(
+        &file,
+        format!("project={}\n[goals]\nship=['{task}']", page["project_id"]),
+    )
+    .unwrap();
+    let board = json(&a.run(&["--json", "ops", "board", file.to_str().unwrap()]));
+    assert_eq!(board["goals"][0]["verified"], 0);
+    assert_eq!(board["attention"][0]["reason"], "check_failed");
+}
+
+#[test]
+fn m23_codex_resume_can_finish_after_repair() {
+    // Synthetic counters from successive turns on the same Codex thread.
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
+    let fixture = |resume, n: u64| {
+        let mut input = r#"{"send":{"id":"${turn}","result":{"turn":{"id":"t"}}}}
+"#
+        .to_owned();
+        for msg in [
+            serde_json::json!({"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"t","status":"inProgress"}}}),
+            serde_json::json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread-1","turnId":"t","tokenUsage":{"total":{"inputTokens":n,"outputTokens":n,"totalTokens":2*n}}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"t","status":"completed"}}}),
+        ] {
+            input.push_str(&format!("{}\n", serde_json::json!({"send":msg})));
+        }
+        input.push_str(r#"{"expect_eof":true}"#);
+        codex_turn_fixture(&a, resume, &input);
+    };
+    fixture(false, 5);
+    parallel_project(&a);
+    let repo = a.env.dir.path().join("parallel");
+    let command = r#"test -f "$(git rev-parse --git-path once)" || { touch "$(git rev-parse --git-path once)"; exit 1; }"#;
+    fs::write(
+        repo.join("dgc.json"),
+        serde_json::json!({"version":1,"scripts":{"check":{"command":command}}}).to_string(),
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "check"]);
+    let receipt = json(
+        &a.env
+            .command(&["--json", "dev", "fix"])
+            .current_dir(repo)
+            .output()
+            .unwrap(),
+    );
+    parallel_wait(&a, receipt["run_id"].as_str().unwrap(), &["succeeded"]);
+    assert_success(&a.run(&[
+        "script",
+        "trust",
+        "--workspace",
+        receipt["workspace_id"].as_str().unwrap(),
+        "--yes",
+    ]));
+    fixture(true, 12);
+    reply(&a, r#"{"verdict":"approved","findings":[]}"#);
+    let s = json(&a.run(&[
+        "--json",
+        "task",
+        "status",
+        receipt["task_id"].as_str().unwrap(),
+    ]));
+    let result = drive(&a, &s, "100");
+    assert_eq!(result["reason"], "complete", "{result}");
+    assert_eq!(result["observed_output_tokens"], 12);
 }

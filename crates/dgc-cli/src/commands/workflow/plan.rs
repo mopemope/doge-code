@@ -152,9 +152,33 @@ async fn aggregate(c: &mut Client, mut result: Value, p: &Proposal) -> CliResult
             .ok_or("unexpected step")?;
         row["role"] = json!(t.role);
         row["files"] = json!(t.files);
+        let mut pinned = Value::Null;
+        if let Some(run_id) = row.get("run_id").filter(|x| x.is_string()) {
+            let page: RunPage = c.call(RUN_LIST, &json!({"id":run_id})).await?;
+            if let Some(run) = page.run
+                && let Some(task) = run.tasks.first()
+                && task
+                    .attempts
+                    .last()
+                    .is_some_and(|a| row["agent_id"] == json!(a.attempt.agent_id))
+            {
+                row["task_id"] = json!(task.id);
+                row["development"] = dev::inspect(c, &run, task)
+                    .await
+                    .ok()
+                    .map(|v| {
+                        pinned = v.0["snapshot"].clone();
+                        v.0["state"].clone()
+                    })
+                    .unwrap_or(json!("unavailable"));
+            }
+        }
         if let Some(id) = row["agent_id"].as_str() {
             let review: Result<Review, _> = c
-                .call(REVIEW_DIFF, &json!({"target":id,"files":true}))
+                .call(
+                    REVIEW_DIFF,
+                    &json!({"target":id,"files":true,"snapshot":pinned}),
+                )
                 .await;
             row["scope_checked"] = json!(false);
             if let Ok(r) = review {
@@ -175,6 +199,19 @@ async fn aggregate(c: &mut Client, mut result: Value, p: &Proposal) -> CliResult
                 }
             }
         }
+    }
+    result["execution_complete"] = result["complete"].clone();
+    result["complete"] = json!(
+        result["execution_complete"] == true
+            && result["steps"]
+                .as_array()
+                .is_some_and(|steps| !steps.is_empty()
+                    && steps.iter().all(|s| s["development"] == "complete"
+                        && s["scope_checked"] == true
+                        && s["outside_scope"] == json!([])))
+    );
+    if result["execution_complete"] == true && result["complete"] != true {
+        result["reason"] = json!("needs_verification_or_scope_review");
     }
     Ok(result)
 }
@@ -260,8 +297,9 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
                         state = c.call(WORKFLOW, &request).await?;
                     }
                 }
+                let state = aggregate(&mut c, state, &p).await?;
                 dev::display(&state, json)?;
-                Ok(ExitCode::from(if state["complete"] == true {
+                Ok(ExitCode::from(if state["execution_complete"] == true {
                     0
                 } else {
                     5
@@ -271,7 +309,8 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
                 .await
                 .unwrap_or(Ok(ExitCode::from(124)));
         }
-        c.call(WORKFLOW, &request).await?
+        let state = c.call(WORKFLOW, &request).await?;
+        aggregate(&mut c, state, &p).await?
     } else {
         json!({"id":request["id"],"project":project,"base":base,"roles":roles,"tasks":p.tasks,"prompts":prompts,"digest":digest})
     };

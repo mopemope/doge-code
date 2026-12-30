@@ -31,6 +31,9 @@ use crate::output::{escape_json_line, escape_line, provider_name};
 
 #[derive(clap::Args)]
 pub struct Doctor {
+    /// Also check the current checkout for a valid default verification script.
+    #[arg(long)]
+    development: bool,
     /// Check this registered project and its active workspaces.
     #[arg(long)]
     project: Option<ProjectId>,
@@ -231,6 +234,16 @@ pub async fn doctor(args: Doctor, json: bool) -> CliResult<ExitCode> {
     .await
     .unwrap_or(Err("timeout"));
     let mut actions = Vec::new();
+    if args.development {
+        let cwd = std::env::current_dir()?;
+        let valid = cwd.join(".git").exists()
+            && dgc_daemon::script::file::ScriptFile::read(&cwd)
+                .is_ok_and(|s| s.scripts.contains_key("check"));
+        report["development_check"] = json!(valid);
+        if !valid {
+            actions.push("At the Git root add dgc.json with a check script (dgc init --check COMMAND), review and commit it");
+        }
+    }
     if let Err(reason) = result {
         actions.push(match reason {
             "not_running" => "Run dgc daemon start",
@@ -375,12 +388,43 @@ fn day(seconds: i64) -> Option<Day> {
 
 #[derive(Default)]
 struct History {
+    baseline: Option<Value>,
     cursor: u64,
     gap: bool,
     start: Option<(TurnId, i64)>,
 }
 
 impl History {
+    // Only bridge consecutive, matched turns of one persistent Codex thread.
+    fn bridge(&mut self, usage: &mut Option<Value>, matched: bool) {
+        let prior = self.baseline.take();
+        let Some(current) = usage.as_mut().filter(|_| matched && !self.gap) else {
+            return;
+        };
+        if current["dgcThread"].as_str().is_none_or(str::is_empty) {
+            return;
+        }
+        self.baseline = Some(current.clone());
+        let Some(old) = prior.filter(|p| p["dgcThread"] == current["dgcThread"]) else {
+            return;
+        };
+        if !current["turn"].as_object().is_some_and(|m| m.is_empty()) {
+            return;
+        }
+        let mut delta = json!({});
+        for k in ["inputTokens", "outputTokens", "totalTokens"] {
+            let Some(n) = old["total"][k]
+                .as_u64()
+                .zip(current["total"][k].as_u64())
+                .and_then(|(a, b)| b.checked_sub(a))
+            else {
+                return;
+            };
+            delta[k] = json!(n);
+        }
+        current["turn"] = delta;
+    }
+
     fn visit(
         &mut self,
         event: AgentEvent,
@@ -403,9 +447,12 @@ impl History {
         match event.kind {
             EventKind::TurnStarted => {
                 totals.latest = None;
+                if self.start.is_some() {
+                    self.baseline = None;
+                }
                 self.start = event.turn_id.zip(millis(&event.at))
             }
-            EventKind::TurnCompleted { usage, outcome } => {
+            EventKind::TurnCompleted { mut usage, outcome } => {
                 totals.latest = Some(outcome);
                 let end = millis(&event.at);
                 let elapsed = self
@@ -414,6 +461,9 @@ impl History {
                     .zip(end)
                     .filter(|((id, _), _)| Some(id) == event.turn_id.as_ref())
                     .and_then(|((_, start), end)| u64::try_from(end - start).ok());
+                if provider == ProviderKind::Codex {
+                    self.bridge(&mut usage, elapsed.is_some());
+                }
                 if let Some(filter) = today {
                     match end.and_then(|ms| day(ms.div_euclid(1000))) {
                         Some(d) if d == filter => (),
@@ -675,6 +725,28 @@ pub async fn usage(args: Usage, json: bool) -> CliResult<ExitCode> {
 mod tests {
     use super::*;
     use dgc_protocol::event::TurnOutcome;
+
+    #[test]
+    fn m23_bridge_only_contiguous_matching_thread() {
+        let usage = |id: &str, n| {
+            Some(
+                json!({"dgcThread":id,"total":{"inputTokens":n,"outputTokens":n,"totalTokens":n},"turn":{}}),
+            )
+        };
+        let mut h = History::default();
+        for (id, n, gap, expected) in [
+            ("a", 10, false, None),
+            ("a", 17, false, Some(7)),
+            ("b", 22, false, None),
+            ("b", 2, false, None),
+            ("b", 30, true, None),
+        ] {
+            h.gap = gap;
+            let mut u = usage(id, n);
+            h.bridge(&mut u, true);
+            assert_eq!(u.unwrap()["turn"]["outputTokens"].as_u64(), expected);
+        }
+    }
 
     #[test]
     fn health_usage_never_sums_codex_thread_totals_or_guesses_missing_fields() {

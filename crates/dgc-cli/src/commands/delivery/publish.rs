@@ -287,7 +287,9 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
             if !guard["link"].is_null() {
                 return Err("run already linked, use delivery show".into());
             }
-            let (state, _) = dev::inspect(&mut c, &r, &t).await?;
+            let (state, _) = dev::inspect(&mut c, &r, &t)
+                .await
+                .map_err(|e| e.to_string())?;
             if state["snapshot"] != *snapshot {
                 return Err("checkout changed".into());
             }
@@ -453,4 +455,71 @@ fn approved(mut data: Value, approval: &Option<String>, json: bool) -> CliResult
     data["digest"] = json!(digest);
     dev::display(&data, json)?;
     Ok(false)
+}
+
+pub(crate) async fn finalize(
+    c: &mut dgc_client::Client,
+    r: &dgc_protocol::run::RunView,
+    t: &dgc_protocol::run::TaskView,
+    agent: &dgc_protocol::ids::AgentId,
+    expected: &str,
+    message: Option<String>,
+) -> CliResult<String> {
+    let id = &t.id;
+    let ws = workspace::lookup(c, &t.workspace_id)
+        .await?
+        .filter(|w| w.owned && w.project_id == r.origin.project_id)
+        .ok_or("managed workspace unavailable")?;
+    let path = &ws.path;
+    let branch = format!("dgc/{id}");
+    if ws.branch.as_ref() != Some(&branch)
+        || git(path, &["symbolic-ref", "HEAD"]).await? != format!("refs/heads/{branch}")
+    {
+        return Err("task branch changed".into());
+    }
+    let report: Review = c
+        .call(REVIEW_DIFF, &json!({"target":agent,"files":true}))
+        .await?;
+    let diff = report.diff;
+    let snapshot = diff
+        .snapshot
+        .as_ref()
+        .filter(|_| !diff.truncated && diff.pages <= 1 && diff.workspace_id == ws.id)
+        .ok_or("incomplete checkout")?;
+    if expected != snapshot {
+        return Err("stale checkout".into());
+    }
+    let guard: Value = c
+        .call(DELIVERY, &json!({"run":r.id,"checkout":[agent,snapshot]}))
+        .await?;
+    if guard["checked"] != true {
+        return Err("restart the daemon before publishing".into());
+    }
+
+    if !diff.unstaged.is_empty() || !diff.untracked.is_empty() {
+        return Err("inspect and stage all changes before finalizing".into());
+    }
+    if let Some(msg) = message {
+        if msg.trim().is_empty() || diff.staged.is_empty() {
+            return Err("need a message and staged changes".into());
+        }
+        git(path, &["commit", "-m", &msg]).await?;
+    } else if !diff.staged.is_empty() {
+        return Err("review staged files and confirm with -m MESSAGE".into());
+    }
+    let after: Review = c
+        .call(REVIEW_DIFF, &json!({"target":agent,"files":true}))
+        .await?;
+    let d = after.diff;
+    if d.workspace_id != ws.id
+        || d.truncated
+        || d.pages > 1
+        || !d.staged.is_empty()
+        || !d.unstaged.is_empty()
+        || !d.untracked.is_empty()
+        || git(path, &["symbolic-ref", "HEAD"]).await? != format!("refs/heads/{branch}")
+    {
+        return Err("inspect final checkout".into());
+    }
+    Ok(d.snapshot.ok_or("incomplete final checkout")?)
 }

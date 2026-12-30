@@ -9,7 +9,7 @@ use dgc_protocol::{
     methods::*,
     model::{Project, ProviderKind},
     review::{Review, ReviewStatus, Verdict},
-    run::{AttemptStatus, Development, RunPage, RunView, StartRun, TaskView},
+    run::{Development, RunPage, RunView, StartRun, TaskView},
 };
 use serde_json::{Value, json};
 use std::{process::ExitCode, time::Duration};
@@ -45,6 +45,15 @@ pub struct Dev {
 pub enum Task {
     /// Run verification, independent review and bounded fixes in the foreground.
     Drive(drive::Drive),
+    /// Commit the reviewed index if requested, then check the final clean HEAD without repairs.
+    Finalize {
+        #[command(flatten)]
+        args: drive::Drive,
+        #[arg(long)]
+        snapshot: String,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
     /// Start from the committed HEAD of an existing agent's checkout.
     Create {
         #[arg(long)]
@@ -112,6 +121,28 @@ Use 1-32 tasks, unique ASCII identifiers, roles from {}, literal relative files 
         Ok(())
     }
 }
+pub fn init(check: &str, json: bool) -> CliResult<ExitCode> {
+    use std::io::Write;
+    if !std::path::Path::new(".git").exists()
+        || check.trim().is_empty()
+        || check.len() > 4096
+        || check.contains('\0')
+    {
+        return Err("need a Git root and a valid check command".into());
+    }
+    let mut f = std::fs::File::create_new("dgc.json")?;
+    writeln!(
+        f,
+        "{}",
+        serde_json::to_string_pretty(&json!({"version":1,"scripts":{"check":{"command":check}}}))?
+    )?;
+    display(
+        &json!({"created":"dgc.json","next":"Review and commit the file before dev. Inspect script trust separately."}),
+        json,
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub async fn start(mut args: Dev, source: Option<AgentId>, json: bool) -> CliResult<ExitCode> {
     if args.prompt.trim().is_empty() {
         return Err("empty prompt".into());
@@ -242,125 +273,19 @@ pub(super) async fn find(
     }
 }
 
-pub(super) async fn inspect(c: &mut Client, r: &RunView, t: &TaskView) -> CliResult<(Value, u8)> {
-    let a = t.attempts.last().ok_or("missing attempt")?;
-    let id = &a.attempt.agent_id;
-    let required = r
-        .origin
-        .development
-        .as_ref()
-        .map(|d| d.checks.clone())
-        .unwrap_or_else(|| vec!["check".into()]);
-    let mut result = json!({"run_id":r.id,"task_id":t.id,"workspace_id":t.workspace_id,"agent_id":id,"attempt_id":a.attempt.id,"required_checks":required,"complete":false,"state":a.status});
-    let code = match a.status {
-        _ if t.slot == Some(dgc_protocol::run::Slot::StopUnconfirmed) => {
-            result["state"] = json!("stop_unconfirmed");
-            5
-        }
-        _ if t.slot == Some(dgc_protocol::run::Slot::Resumed)
-            || (a.status == AttemptStatus::Succeeded && t.slot.is_some()) =>
-        {
-            let agent: dgc_protocol::model::Agent =
-                c.call(AGENT_GET, &AgentIdParams { id: id.clone() }).await?;
-            use dgc_protocol::model::AgentState;
-            result["state"] = match agent.state {
-                AgentState::WaitingPermission => {
-                    result["state"] = json!("waiting_permission");
-                    return Ok((result, 4));
-                }
-                AgentState::Idle if !agent.stop_when_idle => json!("follow_up"),
-                // One-shot turns publish Idle before closing the provider. Read
-                // the final outcome only once the run ledger releases the slot.
-                _ => json!("running"),
-            };
-            1
-        }
-        AttemptStatus::Failed => 3,
-        AttemptStatus::WaitingPermission => 4,
-        AttemptStatus::NeedsReview => 5,
-        AttemptStatus::Interrupted => 6,
-        AttemptStatus::Succeeded
-            if a.attempt.stop_confirmed && !a.attempt.stop_requested && t.slot.is_none() =>
-        {
-            let s: ReviewStatus = c
-                .call(REVIEW_STATUS, &AgentIdParams { id: id.clone() })
-                .await?;
-            result["latest_outcome"] = json!(s.latest_outcome);
-            result["latest_turn"] = json!(s.latest_turn);
-            result["snapshot"] = json!(s.snapshot);
-            result["open_findings"] = json!(s.open_findings);
-            result["checks"] = json!(s.checks);
-            result["verdict"] = if s.reviews_incomplete {
-                json!("inconclusive")
-            } else {
-                json!(s.reviews.first().map(|v| &v.verdict))
-            };
-            let scripts: ScriptListResult = c
-                .call(SCRIPT_LIST, &json!({"workspace_id":t.workspace_id}))
-                .await?;
-            let (state, code) = match s.latest_outcome {
-                _ if scripts
-                    .scripts
-                    .iter()
-                    .any(|s| s.state == ScriptState::Running) =>
-                {
-                    ("running", 1)
-                }
-                _ if s.reviews.first().is_some_and(|r| {
-                    r.state == dgc_protocol::model::AgentState::WaitingPermission
-                }) =>
-                {
-                    ("waiting_permission", 4)
-                }
-                _ if s.reviews.first().is_some_and(|r| {
-                    matches!(
-                        r.state,
-                        dgc_protocol::model::AgentState::Running
-                            | dgc_protocol::model::AgentState::Starting
-                    )
-                }) =>
-                {
-                    ("running", 1)
-                }
-                Some(TurnOutcome::Failed) => ("failed", 3),
-                Some(TurnOutcome::Interrupted) => ("interrupted", 6),
-                Some(TurnOutcome::Succeeded) if s.snapshot.is_some() => {
-                    if s.checks
-                        .iter()
-                        .any(|v| v.verdict == Verdict::Failed && required.contains(&v.script))
-                    {
-                        ("check_failed", 3)
-                    } else if !required.iter().all(|name| {
-                        s.checks.iter().any(|v| {
-                            v.script == *name
-                                && v.verdict == Verdict::Passed
-                                && Some(&v.snapshot) == s.snapshot.as_ref()
-                        })
-                    }) {
-                        ("needs_verification", 1)
-                    } else if !s.approved() {
-                        ("needs_review", 5)
-                    } else {
-                        ("complete", 0)
-                    }
-                }
-                _ => ("needs_review", 5),
-            };
-            result["state"] = json!(state);
-            result["complete"] = json!(code == 0);
-            code
-        }
-        _ => {
-            result["state"] = json!("running");
-            1
-        }
-    };
-    Ok((result, code))
-}
-
+pub(crate) use crate::attention::{development, inspect};
 pub async fn task(cmd: Task, json: bool) -> CliResult<ExitCode> {
     let id = match &cmd {
-        Task::Drive(args) => return drive::run(args, json).await,
+        Task::Drive(args) => return drive::run(args, json, None).await,
+        Task::Finalize {
+            args,
+            snapshot,
+            message,
+        } => {
+            let mut args = args.clone();
+            args.disable_repairs();
+            return drive::run(&args, json, Some((snapshot.clone(), message.clone()))).await;
+        }
         Task::Create { .. } => {
             let Task::Create { args, from_agent } = cmd else {
                 return Err("missing source".into());
@@ -381,7 +306,7 @@ pub async fn task(cmd: Task, json: bool) -> CliResult<ExitCode> {
     let agent = &a.attempt.agent_id;
     let output: Value = match cmd {
         Task::Create { .. } => return Err("invalid action".into()),
-        Task::Status { .. } => inspect(&mut c, &r, &t).await?.0,
+        Task::Status { .. } => inspect(&mut c, &r, &t).await.map_err(|e| e.to_string())?.0,
         Task::Wait { timeout, .. } => {
             let poll = async {
                 loop {
@@ -393,7 +318,9 @@ pub async fn task(cmd: Task, json: bool) -> CliResult<ExitCode> {
                     {
                         return Err("task retried while waiting".into());
                     }
-                    let (v, code) = inspect(&mut c, &run, &task).await?;
+                    let (v, code) = inspect(&mut c, &run, &task)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if v["state"] != "running" {
                         display(&v, json)?;
                         return Ok(ExitCode::from(code));
