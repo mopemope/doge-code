@@ -378,7 +378,10 @@ impl Pane {
         let row = self.row();
         let status = row["status"].as_str().unwrap_or_default();
         let r = &row["resolver"];
-        if self.state["phase"] != "active" || !row["binding"].is_string() {
+        if self.state["cycle_check"].is_string()
+            || self.state["phase"] != "active"
+            || !row["binding"].is_string()
+        {
             return;
         }
         if key == 't' && status == "resolution_failed" && r["status"] == "failed" {
@@ -566,6 +569,16 @@ mod tests {
                 {"name":"join","status":"conflict","binding":"original","conflicts":["a","b"],"preview":{"count":2,"lines":["a"]}}
             ]}),
             ..Pane::default()
+        }
+    }
+
+    #[test]
+    fn tui_conflict_cycle_allows_inspection_only() {
+        let mut p = pane();
+        p.state["cycle_check"] = json!("test");
+        for key in ['c', 'x'] {
+            p.begin(key);
+            assert!(p.mode.is_none() && p.ready.is_none());
         }
     }
 

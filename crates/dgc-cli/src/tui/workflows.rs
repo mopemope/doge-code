@@ -109,6 +109,7 @@ impl Board {
         }
         match (self.page, self.focus) {
             (Page::Setup, 0) => Some(&mut self.draft.as_mut()?.name),
+            (Page::Setup, 3) => Some(&mut self.draft.as_mut()?.check),
             (Page::Setup, 1) => Some(&mut self.draft.as_mut()?.base),
             (Page::Setup, 2) | (Page::Attach, 0) => Some(&mut self.path),
             (Page::Attach, 1) => Some(&mut self.prompt),
@@ -170,7 +171,11 @@ impl Board {
         self.state["auto_advance"] == true
     }
     fn advance(&mut self, mut request: Value, fx: &mut Vec<Effect>) {
-        request["action"] = json!("drive");
+        request["action"] = if request["cycle_check"].is_string() {
+            json!("cycle")
+        } else {
+            json!("drive")
+        };
         self.send(Job::Advance, request, fx);
     }
     fn observe(&mut self, value: Value) -> Result<(), String> {
@@ -413,7 +418,10 @@ impl Board {
                     {
                         return Err("Only an active, unfinished workflow can advance");
                     }
-                    if self.state["reason"] != "running" && !can_advance(&self.state) {
+                    if !self.state["cycle_check"].is_string()
+                        && self.state["reason"] != "running"
+                        && !can_advance(&self.state)
+                    {
                         return Err(
                             "Not ready · inspect steps with Enter or handle gates in the CLI",
                         );
@@ -475,7 +483,7 @@ impl Board {
     fn form(&mut self, key: KeyInput, fx: &mut Vec<Effect>) -> Result<(), &'static str> {
         let n = match self.page {
             Page::Edit => 4,
-            Page::Setup => 3,
+            Page::Setup => 4,
             _ => 2,
         };
         if matches!(key.key, Key::Tab | Key::BackTab) {

@@ -69,6 +69,7 @@ pub(super) enum Start {
     Resume,
     Hold,
     Review {
+        turn_id: TurnId,
         workspace: Box<dgc_protocol::model::Workspace>,
         snapshot: String,
         prompt: String,
@@ -306,6 +307,7 @@ pub(super) async fn run_actor(
         }
         Start::Resume | Start::Hold => actor.send_next_queued().await,
         Start::Review {
+            turn_id,
             workspace,
             snapshot,
             prompt,
@@ -322,10 +324,10 @@ pub(super) async fn run_actor(
                 }
                 return;
             }
-            actor
-                .send_new_turn(&prompt, SendBehavior::Queue)
-                .await
-                .map(|()| true)
+            match actor.record_turn_start(&prompt, SendBehavior::Queue, turn_id) {
+                Ok(()) => actor.send_recorded(&prompt).await.map(|()| true),
+                Err(err) => Err(err),
+            }
         }
     };
     match begun {
@@ -556,8 +558,12 @@ impl Actor {
 
     /// Publish the turn ID before calling the provider. Recovery must be able
     /// to identify an in-flight send even if its reply never arrives.
-    fn record_turn_start(&mut self, text: &str, behavior: SendBehavior) -> Result<(), AgentError> {
-        let turn = TurnId::generate();
+    fn record_turn_start(
+        &mut self,
+        text: &str,
+        behavior: SendBehavior,
+        turn: TurnId,
+    ) -> Result<(), AgentError> {
         self.active = Some(turn.clone());
         let recorded = self
             .shared
@@ -643,7 +649,7 @@ impl Actor {
         text: &str,
         behavior: SendBehavior,
     ) -> Result<(), AgentError> {
-        self.record_turn_start(text, behavior)?;
+        self.record_turn_start(text, behavior, TurnId::generate())?;
         self.send_recorded(text).await
     }
 
@@ -696,7 +702,7 @@ impl Actor {
         let Some(item) = self.queue.pop_front() else {
             return Ok(false);
         };
-        self.record_turn_start(&item.text, item.behavior)?;
+        self.record_turn_start(&item.text, item.behavior, TurnId::generate())?;
         if let Err(err) = save_queue(&self.queue_path, &self.queue) {
             self.end(TurnOutcome::Failed, None);
             return Err(err);

@@ -16,6 +16,7 @@ pub(super) struct Task {
 pub(super) struct Draft {
     pub name: LineEditor,
     pub base: LineEditor,
+    pub check: LineEditor,
     pub project: ProjectId,
     pub profiles: ProfileListResult,
     pub tasks: Vec<Task>,
@@ -37,6 +38,7 @@ impl Draft {
         Ok(Self {
             name: Default::default(),
             base,
+            check: Default::default(),
             project,
             profiles,
             tasks: vec![],
@@ -52,6 +54,11 @@ impl Draft {
             || self.base.text().len() > 1024
         {
             return Err("Enter a name (1–64 ASCII letters, digits, _ or -) and Git base");
+        }
+        if !self.check.is_empty()
+            && (!workflow_input::valid(self.check.text()) || self.check.text().len() > 32)
+        {
+            return Err("Cycle check must be a script name (1–32 letters, digits, _ or -)");
         }
         if !path.ends_with(".toml") || escape_line(path) != path {
             return Err("Enter a new local .toml file path");
@@ -147,6 +154,7 @@ impl Draft {
             })
             .collect();
         Definition {
+            cycle_check: (!self.check.is_empty()).then(|| self.check.text().to_owned()),
             description: None,
             steps,
         }

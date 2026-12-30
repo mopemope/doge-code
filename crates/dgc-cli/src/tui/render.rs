@@ -1423,6 +1423,9 @@ fn render_conflicts(frame: &mut Frame, pane: &super::conflicts::Pane) {
                 )));
             }
             let hint = match status {
+                "conflict" if pane.state["cycle_check"].is_string() => {
+                    "Cycle stopped · resolve manually and start a new workflow"
+                }
                 "conflict" => "c launch Claude Code   x launch Codex",
                 "needs_verification" | "check_failed" => "D inspect changes   v verify",
                 "check_passed" => "D inspect changes   v verify again   r resume workflow",

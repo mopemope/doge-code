@@ -41,6 +41,15 @@ fn branch(task: &Task) -> String {
 }
 
 impl Runs {
+    pub(super) fn enabled(agents: &AgentManager) -> Result<(), RpcError> {
+        if agents.limits.max_running_agents == Some(0)
+            || agents.limits.max_running_per_project == Some(0)
+        {
+            return Err(invalid("agent capacity disabled"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn start(
         agents: Arc<AgentManager>,
         workspaces: Arc<WorkspaceManager>,
@@ -212,16 +221,7 @@ impl Runs {
         Ok(None)
     }
 
-    fn enabled(&self) -> Result<(), RpcError> {
-        if self.agents.limits.max_running_agents == Some(0)
-            || self.agents.limits.max_running_per_project == Some(0)
-        {
-            return Err(invalid("agent capacity disabled"));
-        }
-        Ok(())
-    }
-
-    fn has_capacity(&self) -> Result<bool, AgentError> {
+    pub(super) fn has_capacity(&self) -> Result<bool, AgentError> {
         Ok(self.slots(&self.records()?).len() < self.limit)
     }
 
@@ -415,7 +415,7 @@ impl Runs {
     }
 
     pub(super) async fn retry(&self, action: RunAction) -> Result<Value, RpcError> {
-        self.enabled()?;
+        Self::enabled(&self.agents)?;
         let RunAction { id, attempt } = action;
         let _admission = self.admission.lock().await;
         let run = self
@@ -501,7 +501,7 @@ impl Runs {
     pub(super) async fn resume_run(
         &self,
         id: &AgentId,
-        feedback: Option<(&Feedback, StartReply)>,
+        feedback: Option<(&Feedback, dgc_protocol::ids::TurnId, StartReply)>,
     ) -> Result<Agent, RpcError> {
         let _admission = self.admission.lock().await;
         if !self.has_capacity()? {
@@ -512,7 +512,7 @@ impl Runs {
         let _starts = gate.write().await;
         let _scripts = self.scripts.exclude_starts().await;
         let (target, start, reply) = match feedback {
-            Some((p, reply)) => {
+            Some((p, turn_id, reply)) => {
                 let (workspace, target, diff) = self.checked(id, &p.snapshot).await?;
                 self.check_expected_turn(&p.agent_id, p.expected_turn.as_ref())?;
                 let prompt = match &p.message {
@@ -533,6 +533,7 @@ impl Runs {
                 (
                     target,
                     Start::Review {
+                        turn_id,
                         workspace: Box::new(workspace),
                         snapshot: p.snapshot.clone(),
                         prompt,
@@ -605,7 +606,7 @@ impl Runs {
         Ok(heads)
     }
 
-    async fn combine(
+    pub(super) async fn combine(
         &self,
         project: &dgc_protocol::ids::ProjectId,
         mut base: String,
@@ -665,7 +666,7 @@ impl Runs {
         {
             return replay(run, &p);
         }
-        self.enabled()?;
+        Self::enabled(&self.agents)?;
         let adapter = self.agents.adapter(p.provider)?;
         let mut template = AgentCreateParams {
             workspace_id: WorkspaceId::generate(),

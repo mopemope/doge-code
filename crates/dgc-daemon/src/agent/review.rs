@@ -490,11 +490,13 @@ impl Runs {
 
     pub(super) async fn feedback(&self, p: Feedback) -> Result<Value, RpcError> {
         let (tx, answer) = oneshot::channel();
-        self.resume_run(&p.agent_id, Some((&p, tx))).await?;
+        let turn = TurnId::generate();
+        self.resume_run(&p.agent_id, Some((&p, turn.clone(), tx)))
+            .await?;
         answer
             .await
             .map_err(|_| invalid("review delivery unknown, check logs"))??;
-        Ok(json!({"sent":true}))
+        Ok(json!({"sent":true,"turn_id":turn}))
     }
 }
 

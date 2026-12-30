@@ -1,0 +1,109 @@
+dgc tui · 126 × 34 · isolated doge-code clone
+
+Confirm a development cycle
+┌ Review execution ──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Daemon saves prompts and advances after TUI exit and daemon restart.                                                        │
+│Commit prerequisite edits. Press s in progress to stop auto-advance.                                                        │
+│demo.run_01a2c6f719b571d48d1c8b23dc0e013d   ·   base develop                                                                │
+│Project   prj_01a2c6f714b677c2b62e8cc79dead6e1                                                                              │
+│New local TOML with prompts   /tmp/dgc-cycle-LulW0WkV/self/demo.toml                                                        │
+│Cycle · trusted cycle → other provider review → up to 2 fixes per task → retest → integrate in a new worktree and retest    │
+│01  task-a   ·   claude / claude   ←   root                                                                                 │
+│    Isolated review drill. Only edit scripts/cycle_a.rs. On first turn intentionally use n.min(9) in retry_limit despite    │
+│doc limit 8. Commit this review fixture. On later feedback fix it per doc and add boundary test. No builds or               │
+│publishing.\nCommit only your intended changes in this worktree. The daemon will run tests and independent review. Do not   │
+│publish.                                                                                                                    │
+│02  task-b   ·   codex / codex   ←   root                                                                                   │
+│    Implement batches for all u32 in scripts/cycle_b.rs using div_ceil. Add a test for 5. Only edit and commit this file.   │
+│No builds or publishing.\nCommit only your intended changes in this worktree. The daemon will run tests and independent     │
+│review. Do not publish.                                                                                                     │
+│1–13 / 13   PgUp/Dn review   Esc back                                                                                       │
+│y save new TOML and run                                                                                                     │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+Before leaving the TUI
+┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│demo.run_01a2c6f719b571d48d1c8b23dc0e013d   ·   running                                                                     │
+│────────────────────  0/2 done   2 active   DAEMON AUTO                                                                     │
+│↑↓ select  s stop auto  Enter inspect  Esc leave · daemon keeps running                                                     │
+│Test cycle · integration blocked  —                                                                                         │
+│     TASK                         STATUS               PROVIDER   DEPENDS ON                                                │
+│› 01 task-a                       running              claude     root                                                      │
+│  02 task-b                       starting             codex      root                                                      │
+│                                                                                                                            │
+│task-a   ·   claude   ·   running                                                                                           │
+│Needs   root                                                                                                                │
+│Agent   agt_01a2c6f74eb274e682bbe39fb30e15ac                                                                                │
+│Fixes 0/2   Reviewer —                                                                                                      │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+Reopened after daemon integration and verification
+┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│demo.run_01a2c6f719b571d48d1c8b23dc0e013d   ·   complete                                                                    │
+│━━━━━━━━━━━━━━━━━━━━  2/2 done   0 active   OBSERVE                                                                         │
+│↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back                                                      │
+│Test cycle · integration passed  ws_01a2c6f926cd714cb3f232a253f87884                                                        │
+│     TASK                         STATUS               PROVIDER   DEPENDS ON                                                │
+│› 01 task-a                       succeeded            claude     root                                                      │
+│  02 task-b                       succeeded            codex      root                                                      │
+│                                                                                                                            │
+│task-a   ·   claude   ·   succeeded                                                                                         │
+│Needs   root                                                                                                                │
+│Agent   agt_01a2c6f74eb274e682bbe39fb30e15ac                                                                                │
+│Fixes 1/2   Reviewer agt_01a2c6f8b6a6748ea1e2891b122e7e48                                                                   │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

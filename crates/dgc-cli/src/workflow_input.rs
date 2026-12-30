@@ -15,6 +15,8 @@ pub(crate) struct File {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Definition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cycle_check: Option<String>,
     pub(crate) description: Option<String>,
     pub(crate) steps: Vec<Step>,
 }
@@ -46,6 +48,11 @@ pub(crate) fn valid(s: &str) -> bool {
 pub(crate) fn order<'a>(plan: &'a Definition, prompt: Option<&str>) -> CliResult<Vec<&'a Step>> {
     if !(1..=32).contains(&plan.steps.len()) {
         return Err("expected 1..32 workflow steps".into());
+    }
+    if let Some(name) = &plan.cycle_check
+        && (name.len() > 32 || !valid(name) || plan.steps.iter().any(|s| s.profile.is_none()))
+    {
+        return Err("cycle_check requires a script name and agent steps only".into());
     }
     let mut names = HashSet::new();
     for s in &plan.steps {
@@ -127,9 +134,16 @@ pub(crate) fn request(
     let spec:Vec<_>=steps.iter().map(|s|json!({"name":s.name,"depends_on":s.depends_on,"script":s.script,"require_user":s.require_user,"require_review":s.require_review,"require_integration":s.require_integration,"required_checks":s.required_checks,"profile":s.profile,"provider":providers.get(&s.name)})).collect();
     let prompts: Vec<_> = steps
         .iter()
-        .map(|s| s.prompt.as_ref().or(prompt.as_ref()))
+        .map(|s| {
+            let text=s.prompt.as_ref().or(prompt.as_ref())?;
+            if plan.cycle_check.is_some() {
+                Some(format!("{text}\nCommit only your intended changes in this worktree. The daemon will run tests and independent review. Do not publish."))
+            } else {
+                Some(text.clone())
+            }
+        })
         .collect();
     Ok(
-        json!({"action":"advance","id":id,"digest":digest,"project":project,"base":base,"steps":spec,"prompts":prompts,"confirm":[],"start_checks":false}),
+        json!({"action":"advance","cycle_check":plan.cycle_check,"id":id,"digest":digest,"project":project,"base":base,"steps":spec,"prompts":prompts,"confirm":[],"start_checks":false}),
     )
 }

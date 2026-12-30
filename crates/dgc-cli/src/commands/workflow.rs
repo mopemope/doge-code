@@ -172,6 +172,14 @@ fn display(r: &Value, json: bool) -> CliResult<()> {
             } else if r["auto_stop"].is_string() {
                 write_line!("auto-advance stopped  {}", field(r, "auto_stop"))?;
             }
+            if let Some(check) = r["cycle_check"].as_str() {
+                write_line!(
+                    "cycle  {}  {}  {}",
+                    crate::output::escape_line(check),
+                    field(&r["integration"], "status"),
+                    field(&r["integration"], "workspace_id")
+                )?;
+            }
             for s in r["steps"].as_array().into_iter().flatten() {
                 write_line!(
                     "{}  {}  {}  {}  {}",
@@ -181,6 +189,9 @@ fn display(r: &Value, json: bool) -> CliResult<()> {
                     field(s, "agent_id"),
                     field(s, "attempt_id")
                 )?;
+                if s["fixes"].is_number() {
+                    write_line!("  fixes {}  reviewer {}", s["fixes"], field(s, "reviewer"))?;
+                }
                 for path in s["conflicts"]
                     .as_array()
                     .into_iter()
@@ -263,7 +274,12 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     )?;
     request["confirm"] = json!(confirm);
     request["start_checks"] = json!(start_checks);
-    if background {
+    if plan.cycle_check.is_some() {
+        if !background {
+            return Err("cycle_check requires --background".into());
+        }
+        request["action"] = json!("cycle");
+    } else if background {
         request["action"] = json!("drive");
     }
     let Some(step) = resolve else {

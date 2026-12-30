@@ -1,5 +1,6 @@
 //! A single lock serializes explicit advances and opted-in daemon turns.
 //! Deterministic run receipts also recover a lost workflow reply.
+mod cycle;
 mod driver;
 pub(crate) use driver::Recovery;
 pub(super) use driver::bind_ticket;
@@ -43,6 +44,8 @@ pub(crate) struct Flow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     driver: Option<driver::Driver>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    cycle: Option<cycle::Cycle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_stop: Option<String>,
 }
 #[derive(Deserialize)]
@@ -77,11 +80,13 @@ pub(super) enum Action {
     StopAuto {
         id: String,
     },
+    Cycle(Plan),
     Drive(Plan),
     Advance(Plan),
 }
 #[derive(Deserialize)]
 pub(super) struct Plan {
+    cycle_check: Option<String>,
     id: String,
     project: ProjectId,
     digest: String,
@@ -171,6 +176,7 @@ impl Flow {
     }
 }
 pub(super) enum Gate {
+    Cycle(RunId, cycle::Approval),
     Resolution(resolution::Verified),
     Integration(RunId, WorkspaceId, Vec<String>),
     Snapshot(RunId, dgc_protocol::ids::AgentId, String, Option<String>),
@@ -186,6 +192,7 @@ impl Runs {
     ) -> Result<(), RpcError> {
         for gate in gates {
             let ok = match gate {
+                Gate::Cycle(run, proof) if deps.contains(run) => proof.current(self).await?,
                 Gate::Resolution(result) if result.request == request => {
                     result.current(self, heads).await?
                 }
@@ -241,7 +248,9 @@ impl Runs {
         let store = &self.agents.shared.store;
         let id = match &action {
             Action::Capabilities => {
-                return Ok(json!({"guarded_turns":true,"daemon_drive":true,"resolution":true}));
+                return Ok(
+                    json!({"guarded_turns":true,"daemon_drive":true,"development_cycle":true,"resolution":true}),
+                );
             }
             Action::List => {
                 let active = self.flows.lock().await;
@@ -254,6 +263,7 @@ impl Runs {
             }
             Action::Inspect { id, .. }
             | Action::Show { id }
+            | Action::Cycle(Plan { id, .. })
             | Action::Drive(Plan { id, .. })
             | Action::Advance(Plan { id, .. })
             | Action::StopAuto { id }
@@ -270,9 +280,14 @@ impl Runs {
         if saved.as_ref().is_some_and(|r| r.id != *id) {
             return Err(invalid("workflow ID mismatch"));
         }
-        let background = matches!(action, Action::Drive(_));
-        if let Action::Advance(plan) | Action::Drive(plan) = action {
+        let cycle = matches!(action, Action::Cycle(_));
+        let background = cycle || matches!(action, Action::Drive(_));
+        if let Action::Advance(plan) | Action::Drive(plan) | Action::Cycle(plan) = action {
+            if plan.cycle_check.is_some() != cycle {
+                return Err(invalid("explicit cycle action and test name required"));
+            }
             let Plan {
+                cycle_check,
                 id,
                 project,
                 base,
@@ -310,6 +325,9 @@ impl Runs {
                 start_checks,
             };
             let mut f = Flow {
+                cycle: cycle_check
+                    .map(|check| cycle::Cycle::new(check, steps.len()))
+                    .transpose()?,
                 driver: None,
                 auto_stop: None,
                 id,
@@ -326,6 +344,7 @@ impl Runs {
             if let Some(mut old) = saved {
                 if old.phase != "active"
                     || old.digest != f.digest
+                    || old.cycle.as_ref().map(|c| &c.check) != f.cycle.as_ref().map(|c| &c.check)
                     || old.steps != f.steps
                     || old.project != f.project
                     || old.base != f.base
@@ -344,6 +363,10 @@ impl Runs {
                         return self.evaluate(&old, None, &[], None).await;
                     }
                     return Err(invalid("stop automatic advancement first"));
+                }
+                f.cycle = old.cycle;
+                if let Some(c) = &mut f.cycle {
+                    c.rearm();
                 }
             } else {
                 // On upgrade, a mismatched plan must not take ownership of an
@@ -659,7 +682,20 @@ impl Runs {
                             .and_then(|(_, outcome)| outcome)
                         {
                             Some(TurnOutcome::Succeeded) => {
-                                ready.insert(s.name.clone(), vec![id]);
+                                let mut accepted = true;
+                                if let Some(cycle) = &f.cycle {
+                                    let decision =
+                                        self.cycle_decision(cycle, i, &a.attempt).await?;
+                                    row["status"] = json!(decision.step_status());
+                                    if let cycle::Decision::Approved(proof) = decision {
+                                        gates.push(Gate::Cycle(id.clone(), proof));
+                                    } else {
+                                        accepted = false;
+                                    }
+                                }
+                                if accepted {
+                                    ready.insert(s.name.clone(), vec![id]);
+                                }
                             }
                             Some(TurnOutcome::Failed) => row["status"] = json!("failed"),
                             Some(TurnOutcome::Interrupted) => row["status"] = json!("interrupted"),
@@ -668,6 +704,9 @@ impl Runs {
                     } else {
                         row["status"] = json!("awaiting_stop");
                     }
+                }
+                if let Some(cycle) = &f.cycle {
+                    cycle.annotate(self, i, &a.attempt, &mut row)?;
                 }
             } else if s.require_user {
                 if confirm.contains(&s.name)
@@ -773,7 +812,13 @@ impl Runs {
             }
             rows.push(row);
         }
-        let complete = ready.len() == rows.len() && f.phase == "active";
+        let all_ready = ready.len() == rows.len() && f.phase == "active";
+        let integration = if let Some(cycle) = &f.cycle {
+            self.cycle_integration(f, cycle, &rows, all_ready).await?
+        } else {
+            Value::Null
+        };
+        let complete = all_ready && (f.cycle.is_none() || integration["status"] == "passed");
         let has = |status: &str| rows.iter().any(|r| r["status"] == status);
         let reason = if f.phase != "active" {
             &f.phase
@@ -781,33 +826,51 @@ impl Runs {
             "complete"
         } else if has("waiting_permission") {
             "waiting_permission"
-        } else if has("conflict") || has("manual_conflict") {
+        } else if integration["status"] == "merge_unavailable"
+            || has("conflict")
+            || has("manual_conflict")
+        {
             "conflict"
-        } else if has("failed") || has("resolution_failed") {
+        } else if integration["status"] == "failed" || has("failed") || has("resolution_failed") {
             "failed"
         } else if has("interrupted") {
             "interrupted"
-        } else if has("needs_review") || rows.iter().any(|r| r["stale_dependencies"] == true) {
+        } else if integration["status"] == "stale"
+            || has("needs_review")
+            || rows.iter().any(|r| r["stale_dependencies"] == true)
+        {
             "needs_review"
-        } else if [
-            "queued",
-            "starting",
-            "running",
-            "stopping",
-            "awaiting_stop",
-            "verification_started",
-            "resolving",
-            "verifying",
-        ]
-        .into_iter()
-        .any(has)
+        } else if f
+            .cycle
+            .as_ref()
+            .is_some_and(|cycle| cycle.blocked(&rows, &integration))
+        {
+            "action_required"
+        } else if (f.driver.is_some()
+            && f.cycle.is_some()
+            && (all_ready || has("test_ready") || has("review_ready") || has("fix_ready")))
+            || [
+                "testing",
+                "reviewing",
+                "fixing",
+                "queued",
+                "starting",
+                "running",
+                "stopping",
+                "awaiting_stop",
+                "verification_started",
+                "resolving",
+                "verifying",
+            ]
+            .into_iter()
+            .any(has)
         {
             "running"
         } else {
             "action_required"
         };
         Ok(
-            json!({"id":f.id,"digest":f.digest,"phase":f.phase,"base":pinned,"auto_advance":f.driver.is_some(),"auto_stop":f.auto_stop,"steps":rows,"complete":complete,"reason":reason}),
+            json!({"id":f.id,"digest":f.digest,"phase":f.phase,"base":pinned,"cycle_check":f.cycle.as_ref().map(|c|&c.check),"integration":integration,"auto_advance":f.driver.is_some(),"auto_stop":f.auto_stop,"steps":rows,"complete":complete,"reason":reason}),
         )
     }
 }

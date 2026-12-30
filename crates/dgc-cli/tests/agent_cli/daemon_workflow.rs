@@ -19,8 +19,11 @@ depends_on=["a","b"]
 "#;
 
 fn start(a: &AgentEnv, project: &str) -> Value {
+    submit(a, project, GRAPH)
+}
+fn submit(a: &AgentEnv, project: &str, plan: &str) -> Value {
     let file = a.env.dir.path().join("plan.toml");
-    fs::write(&file, GRAPH).unwrap();
+    fs::write(&file, plan).unwrap();
     json(&a.run(&[
         "--json",
         "workflow",
@@ -253,4 +256,176 @@ fn daemon_workflow_rejects_manual_authority_and_unsafe_modes() {
         );
         assert!(!record(&a).exists());
     }
+}
+
+const ONE: &str = "[[workflows.build.steps]]\nname='a'\nprofile='dev'\nprompt='develop'";
+fn cycle_fixture(command: &str, trust: bool, steps: &str) -> AgentEnv {
+    cycle_with_review(
+        command,
+        trust,
+        steps,
+        serde_json::json!({"verdict":"approved","findings":[]}),
+    )
+}
+fn cycle_with_review(command: &str, trust: bool, steps: &str, verdict: Value) -> AgentEnv {
+    let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
+    milestones::config(&a, "[limits]\nmax_running_agents=1");
+    // Synthetic independent Codex final answer.
+    let path = a.env.dir.path().join("approval.jsonl");
+    let input = fs::read_to_string(scenario("codex_schedule_start")).unwrap()
+        + r#"{"send":{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"id":"m","type":"agentMessage","phase":"final_answer","text":REPLY}}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}}
+{"expect_eof":true}
+"#;
+    fs::write(
+        &path,
+        input.replace(
+            "REPLY",
+            &serde_json::to_string(&verdict.to_string()).unwrap(),
+        ),
+    )
+    .unwrap();
+    write_wrapper(&a.env.dir.path().join("bin"), "codex", CODEX_VERSION, &path);
+    let project = parallel_project(&a);
+    let repo = a.env.dir.path().join("parallel");
+    fs::write(
+        repo.join("dgc.json"),
+        serde_json::json!({"version":1,"scripts":{"check":{"command":command}}}).to_string(),
+    )
+    .unwrap();
+    git(&repo, &["add", "dgc.json"]);
+    git(&repo, &["commit", "-qm", "cycle check"]);
+    if trust {
+        let ws = json(&a.run(&["--json", "workspace", "create", "--project", &project]));
+        assert_success(&a.run(&[
+            "script",
+            "trust",
+            "--workspace",
+            ws["id"].as_str().unwrap(),
+            "--yes",
+        ]));
+    }
+    submit(
+        &a,
+        &project,
+        &format!("[workflows.build]\ncycle_check='check'\n{steps}"),
+    );
+    a
+}
+#[test]
+fn daemon_workflow_cycle_requires_explicit_trust() {
+    let a = cycle_fixture("exit 0", false, ONE);
+    let s = wait_for(&a, |s| s["auto_advance"] == false);
+    assert_eq!(s["steps"][0]["status"], "review_script_trust", "{s}");
+    assert_eq!(s["complete"], false);
+}
+#[test]
+fn daemon_workflow_cycle_repairs_retests_and_merges() {
+    let a = cycle_fixture(
+        "marker=$(git rev-parse --git-common-dir)/tested; test -f \"$marker\" || { touch \"$marker\"; exit 1; }",
+        true,
+        ONE,
+    );
+    let out = a.run(&["--json", "workflow", "wait", ID, "--timeout", "45s"]);
+    let s = json(&out);
+    assert_eq!(s["complete"], true, "{s}");
+    assert_eq!(s["integration"]["status"], "passed");
+    assert_eq!(s["steps"][0]["fixes"], 1);
+    assert!(s["steps"][0]["reviewer"].is_string());
+    wait_for(&a, |s| s["auto_advance"] == false);
+    assert_success(&a.run(&["daemon", "stop"]));
+    assert_eq!(control(&a, "show")["integration"], s["integration"]);
+    let ws = s["integration"]["workspace_id"].as_str().unwrap();
+    let path = PathBuf::from(stdout(&a.run(&["workspace", "path", ws])).trim());
+    fs::write(path.join("after-review"), "later edit").unwrap();
+    let stale = control(&a, "show");
+    assert_eq!(stale["complete"], false, "{stale}");
+    assert_eq!(stale["integration"]["status"], "stale");
+}
+
+#[test]
+fn daemon_workflow_cycle_stops_on_repeated_failure() {
+    let a = cycle_fixture("exit 7", true, ONE);
+    let out = a.run(&["--json", "workflow", "wait", ID, "--timeout", "45s"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let s = control(&a, "show");
+    assert_eq!(s["steps"][0]["status"], "no_progress", "{s}");
+    assert_eq!(s["steps"][0]["fixes"], 1);
+    assert!(s["integration"]["workspace_id"].is_null());
+}
+
+#[test]
+fn daemon_workflow_cycle_checks_dependencies_and_final_tree() {
+    let a = cycle_fixture(
+        "case $(git branch --show-current) in dgc/integration-*) exit 7;; esac",
+        true,
+        GRAPH,
+    );
+    let out = a.run(&["--json", "workflow", "wait", ID, "--timeout", "70s"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let s = control(&a, "show");
+    assert_eq!(s["complete"], false);
+    assert_eq!(s["integration"]["status"], "failed", "{s}");
+    for row in s["steps"].as_array().unwrap() {
+        assert_eq!(row["status"], "succeeded");
+        assert!(row["reviewer"].is_string());
+    }
+    assert_eq!(
+        stdout(&git_output(
+            &a.env.dir.path().join("parallel"),
+            &["branch", "--show-current"]
+        ))
+        .trim(),
+        "main"
+    );
+}
+
+#[test]
+fn daemon_workflow_cycle_crash_before_receipt_never_replays() {
+    let a = cycle_fixture("exit 0", false, ONE);
+    wait_for(&a, |s| s["auto_advance"] == false);
+    assert_success(&a.run(&["daemon", "stop"]));
+    // Model a crash between the write-ahead marker and a launch receipt.
+    let mut saved: Value = serde_json::from_slice(&fs::read(record(&a)).unwrap()).unwrap();
+    let project = saved["data"]["project"].as_str().unwrap().to_owned();
+    saved["data"]["cycle"]["pending"] = serde_json::json!(true);
+    fs::write(record(&a), serde_json::to_vec(&saved).unwrap()).unwrap();
+    let s = submit(
+        &a,
+        &project,
+        &format!("[workflows.build]\ncycle_check='check'\n{ONE}"),
+    );
+    assert_eq!(s["auto_advance"], false, "{s}");
+    assert_eq!(s["steps"][0]["status"], "delivery_unknown");
+    assert_eq!(s["integration"]["status"], "delivery_unknown");
+}
+
+#[test]
+fn daemon_workflow_cycle_returns_findings_and_demands_fresh_review() {
+    let a = cycle_with_review(
+        "exit 0",
+        true,
+        ONE,
+        serde_json::json!({"verdict":"changes_requested","findings":[{"severity":"medium","file":"lib.rs","line":2,"description":"wrong limit","reproduction":"try nine"}]}),
+    );
+    let out = a.run(&["--json", "workflow", "wait", ID, "--timeout", "60s"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let s = control(&a, "show");
+    assert_eq!(s["steps"][0]["status"], "no_progress", "{s}");
+    assert_eq!(s["steps"][0]["fixes"], 1);
+    assert!(s["steps"][0]["reviewer"].is_string());
+    assert!(s["integration"]["workspace_id"].is_null());
+    assert!(
+        !fs::read_to_string(record(&a))
+            .unwrap()
+            .contains("wrong limit")
+    );
+}
+
+#[test]
+fn daemon_workflow_cycle_rejects_changes_during_check() {
+    let a = cycle_fixture("touch generated", true, ONE);
+    let s = wait_for(&a, |s| s["auto_advance"] == false);
+    assert_eq!(s["steps"][0]["status"], "needs_review", "{s}");
+    assert!(s["steps"][0]["reviewer"].is_null());
 }

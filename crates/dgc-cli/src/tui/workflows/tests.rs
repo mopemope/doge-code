@@ -218,3 +218,26 @@ fn workflow_review_requires_full_size_last_page_and_successful_save() {
     b.done(stale, Ok(Value::Null), &mut fx);
     assert!(b.draft.is_some() && !b.automatic() && fx.is_empty());
 }
+
+#[test]
+fn workflow_cycle_requires_explicit_test_and_confirmation() {
+    let mut b = board();
+    let d = b.draft.as_mut().unwrap();
+    let plain = d.compile().unwrap().0;
+    d.check.set_text("bad command");
+    assert!(d.compile().is_err());
+    d.check.set_text("check");
+    let (cycle, text) = d.compile().unwrap();
+    assert_ne!(plain["digest"], cycle["digest"]);
+    assert!(text.contains("cycle_check"));
+    assert!(press(&mut b, Key::Char('g')).is_empty());
+    assert!(b.review_lines(110).join(" ").contains("other provider"));
+    press(&mut b, Key::PageDown);
+    assert!(matches!(
+        press(&mut b, Key::Char('y')).as_slice(),
+        [Effect::SaveWorkflow(_, _, _)]
+    ));
+    assert!(
+        matches!(reply(&mut b,Ok(Value::Null)).as_slice(),[Effect::Call{params,..}] if params["action"]=="cycle" && params["cycle_check"]=="check")
+    );
+}

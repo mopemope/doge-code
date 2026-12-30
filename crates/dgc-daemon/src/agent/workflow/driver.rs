@@ -19,6 +19,9 @@ impl Flow {
         agents: &AgentManager,
         prompts: &[Option<String>],
     ) -> Result<String, RpcError> {
+        if self.cycle.is_some() {
+            Runs::enabled(agents)?;
+        }
         let mut settings = Vec::new();
         for step in &self.steps {
             let profile = step
@@ -26,6 +29,9 @@ impl Flow {
                 .as_ref()
                 .and_then(|n| agents.profiles.get(n))
                 .ok_or_else(|| invalid("daemon drive requires agent steps with launch profiles"))?;
+            if self.cycle.is_some() {
+                agents.adapter(cycle::other(profile.provider))?;
+            }
             if Some(profile.provider) != step.provider
                 || profile.mcp.unwrap_or_default()
                 || agents
@@ -47,7 +53,12 @@ impl Flow {
             settings,
         ))
         .map_err(|_| invalid("cannot identify workflow configuration"))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        let mut hash = Sha256::new();
+        hash.update(bytes);
+        if let Some(cycle) = &self.cycle {
+            hash.update(cycle.check.as_bytes());
+        }
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     pub(super) fn enable(&mut self, agents: &AgentManager, input: &Input) -> Result<(), RpcError> {
@@ -309,7 +320,7 @@ impl Runs {
         Ok(state)
     }
 
-    async fn guarded_turn(&self, f: &Flow, input: Input) -> Result<Value, RpcError> {
+    async fn guarded_turn(&self, f: &mut Flow, input: Input) -> Result<Value, RpcError> {
         let state = self.evaluate(f, None, &[], None).await?;
         if let Some(d) = &f.driver {
             for (i, receipt) in d.receipts.iter().enumerate() {
@@ -320,6 +331,9 @@ impl Runs {
                     }
                 }
             }
+        }
+        if f.cycle.is_some() && state["reason"] == "running" && self.cycle_tick(f, &state).await? {
+            return self.evaluate(f, None, &[], None).await;
         }
         if can_advance(&state) {
             self.evaluate(f, Some(input), &[], None).await

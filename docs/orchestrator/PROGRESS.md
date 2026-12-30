@@ -23,6 +23,12 @@
 
 ## 現在の作業
 
+- 2026-12-30 daemon 開発サイクル（codex/daemon-development-cycle → develop）。G の Cycle または TOML の cycle_check と --background で有効化。TUI 終了後もタスクごとに指定テスト、別プロバイダーによるレビュー、元の担当による修正、再検証を実行。承認後に依存先を起動し、全件承認後に別 worktree で統合して同じテストを実行。[端末記録](development-cycle-screen.txt)。
+  - Linux、Rust 1.99.0、Git 2.98.0。develop 2354e65 の隔離クローンに検証専用の Rust ファイル2本と rustc --test の cycle スクリプトを追加。専用 DGC_STATE_ROOT と tmux の TUI で Claude Code 2.1.358 と codex-cli 0.180.0 を並列起動し TUI を終了。Claude Code の2回の書き込み要求を内容確認後に個別許可。
+  - Claude Code は Codex の切り上げ除算を承認。Codex が Claude Code の上限値の誤り（8のところ9）を指摘し、元の Claude Code が修正と境界値テストをコミット。再検証後 Codex が承認。スクリプトは各初回、修正後、統合後の計4回成功。両 HEAD の取り込みと元ブランチ不変、TUI 再表示で完了2件・修正1回、daemon 再起動後の状態一致と保留権限0を確認。検証 daemon と tmux を停止し一時領域を削除。
+  - 独立レビューと再確認（計約7.6万トークン）で起動枠待ち、無効化された上限の復旧、最終統合の競合、未コミットとテスト後の変更の区別、競合画面の案内を修正。子プロセス起動の静的チェックと衝突した状態表示メソッドを改名し再確認。
+  - workflow 37件、tui:: 416件、tui-deps、rust（fmt、Clippy、1372件）、guidance 40件成功。macOS 未実施。
+
 - 2026-12-30 daemon によるワークフロー自動進行と再起動復旧（codex/daemon-workflow-driver → develop）。TUI の G で実行を確認するか CLI の workflow run --background を指定。TUI 終了後も並列実行、進捗管理、成功したグループの後続予約を継続する。G で再表示、s または workflow stop-auto で解除。[端末記録](workflows-screen.txt)。
   - Linux、Rust 1.99.0。develop a2233eb の隔離クローンと専用 DGC_STATE_ROOT で Claude Code 2.1.358 と codex-cli 0.180.0 を使用。tmux の TUI から読み取り専用の先行2件と両方に依存する1件を設定し、TUI を終了。1回目は daemon だけで後続を起動。2回目は先行2件が成功し後続が ready の時点で daemon を停止。元 TOML を退避して再起動し、後続のみ起動することを確認。
   - 3回目は別 Run で実行枠を埋め、先行2件とも queued の状態で TUI と daemon を終了。TOML を退避し枠を1から2に変更して再起動。両方の attempt ID を維持し、各ターンは一度だけ開始。別 Run は中断のまま、3ワークフロー計9件が成功。完了後にもう一度再起動し、合計10 Run、保留権限0。検証用 daemon と tmux を停止し、一時ディレクトリを削除。
@@ -411,6 +417,8 @@
 | M15 | [delivery watch / show](../../README.md#following-github-delivery) | 合成 gh 応答で同一 PR の base 不一致、再実行、キャンセル、指摘、整理候補を検証。実際の #227 のマージ後 SHA で成功6件と設定によるスキップ1件を照合 |
 
 ## 決定事項
+
+- 開発サイクルは agent のみのグラフで明示的に有効化。信頼済みテスト名を起動設定に含め、担当ターン、スナップショット、検証結果、レビュー ID を再確認する。修正はタスクごとに最大2回。同一状態で同じ失敗が続く場合、配送結果不明、競合、統合検証失敗では停止する。権限回答とスクリプト信頼は自動化しない。統合はローカルの専用 worktree まで。通常のワークフローと前景の手動ゲートは維持する。
 
 - G の前景での自動予約を daemon の明示的に承認された実行に変更。対象は非自動承認・非 MCP のエージェントステップ。従来の CLI の単発実行と確認ゲートは維持する。自動進行中と一時停止中のみ、既存の 0600 の workflow レコードにプロンプト、設定との対応、予約 ID を保存。確認済みの Reserved だけを復旧し、起動済みまたは不確定のターンは再送しない。権限待ちは利用者に委ねる。失敗・競合・停止・完了時は自動進行を解除し、追加のプロンプトを削除する。新規依存なし。
 
