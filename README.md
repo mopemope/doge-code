@@ -752,7 +752,16 @@ ASCII letters, digits, underscores and hyphens. Unknown dependencies and
 cycles fail before launch. Dry runs only check the local plan and its order.
 
 Each profile step has its own worktree. Commit changes before dependent
-agents start. A script step must depend directly on one profile step.
+agents start. A `ready` step can still fail Git checks when you advance it.
+If two prerequisites conflict, dgc leaves both worktrees intact. You can
+merge one prerequisite's commit into the other stopped, clean worktree.
+Resolve the conflicts there, review the result and commit the merge.
+Check `workflow show` for other steps that depend on the head you changed.
+If dgc already reserved a Run against its old commit, even one still
+queued, use a new request ID. Otherwise repeat the original workflow
+command with the same request ID.
+
+A script step must depend directly on one profile step.
 It checks verification evidence for that step's current snapshot. Add
 `--start-checks` to launch missing checks from a previously trusted
 `dgc.json`. Inspect failures and use `review verify` for an explicit retry.
@@ -1025,6 +1034,7 @@ dgc runs wait "$RUN" --timeout 30m --json
   `runs wait` pins the current attempt
   of each task at the first read, even if a retry starts later.
   The JSON report includes `reason` and per-target `status` and IDs.
+  Only `runs wait` targets also include `task_id` and `workspace_id`.
 - Exit codes are 0 for explicit success, 3 for failure, 4 for a pending
   permission, 5 for an unknown result, 6 for interruption, 124 for timeout.
   Unknown results and permission requests return immediately, even with
