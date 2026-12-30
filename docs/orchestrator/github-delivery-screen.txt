@@ -1,0 +1,65 @@
+dgc tui · 126 × 30 · isolated doge-code clone · synthetic GitHub API · local bare remote
+
+Waiting for the second passing CI observation after repair
+┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│delivery.trial   ·   running                                                                                                │
+│━━━━━━━━━━━━━━━━━━━━  2/2 done   0 active   DAEMON AUTO                                                                     │
+│↑↓ select  s stop auto  Enter inspect  Esc leave · daemon keeps running                                                     │
+│GitHub fixture/doge-code #7 · passing · repairs 1  —                                                                        │
+│     TASK                         STATUS               PROVIDER   DEPENDS ON                                                │
+│› 01 author                       succeeded            claude     root                                                      │
+│  02 dgc-ci-1                     succeeded            claude     root                                                      │
+│                                                                                                                            │
+│author   ·   dev   ·   succeeded                                                                                            │
+│Needs   root                                                                                                                │
+│Agent   agt_01a2c71631c9757ea3380cc387ea892d                                                                                │
+│Fixes 0/2   Reviewer agt_01a2c71688ec7241a55f1be81d39ca61                                                                   │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+Verified merge receipt
+┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│delivery.trial   ·   complete                                                                                               │
+│━━━━━━━━━━━━━━━━━━━━  2/2 done   0 active   OBSERVE                                                                         │
+│↑↓ select   Enter step   R refresh   Esc back                                                                               │
+│GitHub fixture/doge-code #7 · merged · repairs 1  —                                                                         │
+│     TASK                         STATUS               PROVIDER   DEPENDS ON                                                │
+│› 01 author                       succeeded            claude     root                                                      │
+│  02 dgc-ci-1                     succeeded            claude     root                                                      │
+│                                                                                                                            │
+│author   ·   dev   ·   succeeded                                                                                            │
+│Needs   root                                                                                                                │
+│Agent   agt_01a2c71631c9757ea3380cc387ea892d                                                                                │
+│Fixes 0/2   Reviewer agt_01a2c71688ec7241a55f1be81d39ca61                                                                   │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+│                                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

@@ -2,6 +2,7 @@
 //! Deterministic run receipts also recover a lost workflow reply.
 mod cycle;
 mod driver;
+mod ship;
 pub(crate) use driver::Recovery;
 pub(super) use driver::bind_ticket;
 mod resolution;
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(super) struct Step {
     name: String,
     depends_on: Vec<String>,
@@ -45,6 +46,8 @@ pub(crate) struct Flow {
     driver: Option<driver::Driver>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cycle: Option<cycle::Cycle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery: Option<ship::Delivery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_stop: Option<String>,
 }
@@ -80,12 +83,14 @@ pub(super) enum Action {
     StopAuto {
         id: String,
     },
+    Ship(Plan),
     Cycle(Plan),
     Drive(Plan),
     Advance(Plan),
 }
 #[derive(Deserialize)]
 pub(super) struct Plan {
+    publish: Option<ship::Target>,
     cycle_check: Option<String>,
     id: String,
     project: ProjectId,
@@ -249,7 +254,7 @@ impl Runs {
         let id = match &action {
             Action::Capabilities => {
                 return Ok(
-                    json!({"guarded_turns":true,"daemon_drive":true,"development_cycle":true,"resolution":true}),
+                    json!({"guarded_turns":true,"daemon_drive":true,"github_delivery":true,"development_cycle":true,"resolution":true}),
                 );
             }
             Action::List => {
@@ -263,6 +268,7 @@ impl Runs {
             }
             Action::Inspect { id, .. }
             | Action::Show { id }
+            | Action::Ship(Plan { id, .. })
             | Action::Cycle(Plan { id, .. })
             | Action::Drive(Plan { id, .. })
             | Action::Advance(Plan { id, .. })
@@ -280,13 +286,22 @@ impl Runs {
         if saved.as_ref().is_some_and(|r| r.id != *id) {
             return Err(invalid("workflow ID mismatch"));
         }
-        let cycle = matches!(action, Action::Cycle(_));
+        let shipping = matches!(action, Action::Ship(_));
+        let cycle = shipping || matches!(action, Action::Cycle(_));
         let background = cycle || matches!(action, Action::Drive(_));
-        if let Action::Advance(plan) | Action::Drive(plan) | Action::Cycle(plan) = action {
+        if let Action::Advance(plan)
+        | Action::Drive(plan)
+        | Action::Cycle(plan)
+        | Action::Ship(plan) = action
+        {
+            if plan.publish.is_some() != shipping {
+                return Err(invalid("explicit delivery action required"));
+            }
             if plan.cycle_check.is_some() != cycle {
                 return Err(invalid("explicit cycle action and test name required"));
             }
             let Plan {
+                publish,
                 cycle_check,
                 id,
                 project,
@@ -318,13 +333,17 @@ impl Runs {
                     return Err(invalid("resolve an existing dependent workflow step"));
                 }
             }
-            let input = Input {
+            let mut input = Input {
                 resolve: resolve.map(|r| *r),
                 prompts,
                 confirm,
                 start_checks,
             };
+            let delivery = publish
+                .map(|t| ship::Delivery::new(t, &base, &steps))
+                .transpose()?;
             let mut f = Flow {
+                delivery,
                 cycle: cycle_check
                     .map(|check| cycle::Cycle::new(check, steps.len()))
                     .transpose()?,
@@ -337,6 +356,15 @@ impl Runs {
                 digest,
                 phase: "active".into(),
             };
+            if let Some(old) = &saved {
+                if old.delivery.as_ref().map(|d| &d.target)
+                    != f.delivery.as_ref().map(|d| &d.target)
+                {
+                    return Err(invalid("workflow delivery target changed"));
+                }
+                f.delivery = old.delivery.clone();
+                f.restore_repairs(&mut input)?;
+            }
             f.validate(&input)?;
             if background {
                 f.enable(&self.agents, &input)?;
@@ -365,6 +393,9 @@ impl Runs {
                     return Err(invalid("stop automatic advancement first"));
                 }
                 f.cycle = old.cycle;
+                if let Some(d) = &mut f.delivery {
+                    d.rearm();
+                }
                 if let Some(c) = &mut f.cycle {
                     c.rearm();
                 }
@@ -419,7 +450,12 @@ impl Runs {
                 return Ok(state);
             }
             Action::Show { .. } => return self.evaluate(&f, None, &[], None).await,
-            Action::Pause { .. } if f.phase == "active" => f.phase = "paused".into(),
+            Action::Pause { .. } if f.phase == "active" => {
+                if let Some(d) = &mut f.delivery {
+                    d.invalidate_reads();
+                }
+                f.phase = "paused".into();
+            }
             Action::Resume { .. } if f.phase == "paused" => f.phase = "active".into(),
             Action::Cancel { .. } => {
                 f.phase = "cancelled".into();
@@ -592,7 +628,7 @@ impl Runs {
                             development: None,
                             project_id: f.project.clone(),
                             request_id: key,
-                            base: pinned.clone(),
+                            base: f.repair_base(i).unwrap_or(&pinned).to_owned(),
                             workflow_digest: Some(f.digest.clone()),
                             provider,
                             profile: s.profile.clone(),
@@ -818,12 +854,15 @@ impl Runs {
         } else {
             Value::Null
         };
-        let complete = all_ready && (f.cycle.is_none() || integration["status"] == "passed");
+        let local_pass = all_ready && (f.cycle.is_none() || integration["status"] == "passed");
+        let complete = local_pass && f.delivery.as_ref().is_none_or(ship::Delivery::merged);
         let has = |status: &str| rows.iter().any(|r| r["status"] == status);
         let reason = if f.phase != "active" {
             &f.phase
         } else if complete {
             "complete"
+        } else if local_pass && let Some(d) = &f.delivery {
+            d.reason(f.driver.is_some())
         } else if has("waiting_permission") {
             "waiting_permission"
         } else if integration["status"] == "merge_unavailable"
@@ -870,7 +909,7 @@ impl Runs {
             "action_required"
         };
         Ok(
-            json!({"id":f.id,"digest":f.digest,"phase":f.phase,"base":pinned,"cycle_check":f.cycle.as_ref().map(|c|&c.check),"integration":integration,"auto_advance":f.driver.is_some(),"auto_stop":f.auto_stop,"steps":rows,"complete":complete,"reason":reason}),
+            json!({"id":f.id,"digest":f.digest,"phase":f.phase,"base":pinned,"cycle_check":f.cycle.as_ref().map(|c|&c.check),"integration":integration,"delivery":f.delivery.as_ref().map(ship::Delivery::view),"auto_advance":f.driver.is_some(),"auto_stop":f.auto_stop,"steps":rows,"complete":complete,"reason":reason}),
         )
     }
 }

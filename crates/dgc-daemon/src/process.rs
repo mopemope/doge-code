@@ -111,13 +111,7 @@ impl ChildSpec {
         })?;
 
         // From here on ChildProcess owns the group, even if pipe setup fails.
-        let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
-        Ok(ChildProcess {
-            child,
-            pgid: pgid.unwrap_or(0),
-            armed: pgid.is_some_and(|pgid| pgid > 0),
-            status: None,
-        })
+        Ok(ChildProcess::own(child))
     }
 }
 
@@ -178,6 +172,26 @@ pub struct ChildProcess {
 }
 
 impl ChildProcess {
+    fn own(child: Child) -> Self {
+        let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
+        Self {
+            child,
+            pgid: pgid.unwrap_or(0),
+            armed: pgid.is_some_and(|pgid| pgid > 0),
+            status: None,
+        }
+    }
+
+    /// Run an already configured local command and own its whole group, so
+    /// that helpers and hooks it started end with it.
+    pub(crate) fn spawn_command(command: Command) -> io::Result<Self> {
+        command.spawn(None).map(Self::own)
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.take_stdout()
+    }
+
     /// Spawn `spec` with piped stdio. Must be called inside a tokio runtime
     /// (the stdout/stderr reader tasks are spawned here).
     pub fn spawn(spec: ChildSpec) -> Result<(Self, ChildIo)> {

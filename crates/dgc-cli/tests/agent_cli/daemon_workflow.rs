@@ -268,6 +268,15 @@ fn cycle_fixture(command: &str, trust: bool, steps: &str) -> AgentEnv {
     )
 }
 fn cycle_with_review(command: &str, trust: bool, steps: &str, verdict: Value) -> AgentEnv {
+    let (a, project) = cycle_setup(command, trust, verdict);
+    submit(
+        &a,
+        &project,
+        &format!("[workflows.build]\ncycle_check='check'\n{steps}"),
+    );
+    a
+}
+fn cycle_setup(command: &str, trust: bool, verdict: Value) -> (AgentEnv, String) {
     let a = AgentEnv::new("claude_turn", Some("codex_schedule_start"));
     milestones::config(&a, "[limits]\nmax_running_agents=1");
     // Synthetic independent Codex final answer.
@@ -305,12 +314,7 @@ fn cycle_with_review(command: &str, trust: bool, steps: &str, verdict: Value) ->
             "--yes",
         ]));
     }
-    submit(
-        &a,
-        &project,
-        &format!("[workflows.build]\ncycle_check='check'\n{steps}"),
-    );
-    a
+    (a, project)
 }
 #[test]
 fn daemon_workflow_cycle_requires_explicit_trust() {
@@ -428,4 +432,201 @@ fn daemon_workflow_cycle_rejects_changes_during_check() {
     let s = wait_for(&a, |s| s["auto_advance"] == false);
     assert_eq!(s["steps"][0]["status"], "needs_review", "{s}");
     assert!(s["steps"][0]["reviewer"].is_null());
+}
+
+#[test]
+fn workflow_ship_retests_failed_ci_and_restores_watch() {
+    let (a, project) = cycle_setup(
+        "exit 0",
+        true,
+        serde_json::json!({"verdict":"approved","findings":[]}),
+    );
+    assert_success(&a.run(&["daemon", "stop"]));
+    let root = a.env.dir.path();
+    let bin = root.join("bin");
+    let repo = root.join("parallel");
+    git(
+        &repo,
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            ".",
+            bin.join("origin.git").to_str().unwrap(),
+        ],
+    );
+    // Synthetic API and a transport shim. Even a failing test must never
+    // send a push or PR to a real remote.
+    write_script(
+        &bin.join("gh"),
+        include_str!("../fixtures/ship-gh.py"),
+        0o700,
+    );
+    write_script(
+        &bin.join("git"),
+        r#"#!/bin/sh
+if [ "$*" = 'remote get-url --push --all origin' ]; then
+    echo git@github.com:fixture/doge-code.git
+    exit 0
+fi
+case " $* " in
+  *" push "*)
+    case "$6" in --force-with-lease=refs/heads/dgc/integration-run_*:*) ;; *) exit 4 ;; esac
+    [ "$7" = git@github.com:fixture/doge-code.git ] || exit 2
+    case "$8" in *:refs/heads/dgc/integration-run_*) ;; *) exit 3 ;; esac
+    # Hooks run here, so this must be the tested worktree.
+    [ "$(/usr/bin/git rev-parse HEAD)" = "${8%%:*}" ] || exit 5
+    exec /usr/bin/git push "$6" "$(dirname "$0")/origin.git" "$8" ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+        0o700,
+    );
+    write_script(
+        &bin.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+set -e
+if [ "$1" = "--version" ]; then echo '{CLAUDE_VERSION}'; exit 0; fi
+if test -e ci-proof.txt; then echo fixed >ci-proof.txt; else echo initial >ci-proof.txt; fi
+git add ci-proof.txt
+git -c user.name=test -c user.email=test@example.invalid commit -qm exercise
+exec '{}' '{}' "$@"
+"#,
+            common::fake_provider().display(),
+            scenario("claude_turn").display()
+        ),
+        0o700,
+    );
+    let start_daemon = || {
+        assert_success(
+            &a.env
+                .command(&["daemon", "start"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap(),
+        )
+    };
+    start_daemon();
+    let file = root.join("ship.toml");
+    fs::write(
+        &file,
+        format!("[workflows.build]\ncycle_check='check'\n{ONE}"),
+    )
+    .unwrap();
+    let args = [
+        "--json",
+        "workflow",
+        "run",
+        "build",
+        "--project",
+        &project,
+        "--file",
+        file.to_str().unwrap(),
+        "--request-id",
+        "x",
+        "--base",
+        "main",
+        "--background",
+        "--publish",
+        "fixture/doge-code",
+        "--pr-title",
+        "Fixture",
+        "--ci-workflow",
+        "CI",
+        "--require-job",
+        "Test",
+        "--merge",
+    ];
+    assert!(!a.run(&args[..args.len() - 1]).status.success());
+    let response = json(&a.run(&args));
+    assert_eq!(response["delivery"]["status"], "local");
+    let started = Instant::now();
+    let green = loop {
+        let state = control(&a, "show");
+        if state["delivery"]["status"] == "passing" {
+            break state;
+        }
+        assert!(
+            state["auto_advance"] == true && started.elapsed() < Duration::from_secs(90),
+            "{state}"
+        );
+        sleep(Duration::from_millis(500));
+    };
+    assert_eq!(green["complete"], false);
+    assert_eq!(green["delivery"]["repairs"], 1);
+    assert_eq!(green["steps"][1]["status"], "succeeded");
+    assert!(green["steps"][1]["reviewer"].is_string());
+    assert_success(&a.run(&["daemon", "stop"]));
+    // A permanent delivery error releases the driver instead of looping.
+    let saved = fs::read(record(&a)).unwrap();
+    let mut changed: Value = serde_json::from_slice(&saved).unwrap();
+    changed["data"]["delivery"]["head"] = serde_json::json!("0".repeat(40));
+    changed["data"]["delivery"]["next"] = serde_json::json!(0);
+    fs::write(record(&a), serde_json::to_vec(&changed).unwrap()).unwrap();
+    start_daemon();
+    let stopped = wait_for(&a, |s| s["auto_advance"] == false);
+    assert_eq!(stopped["auto_stop"], "driver_unavailable", "{stopped}");
+    assert_eq!(stopped["reason"], "action_required");
+    assert_success(&a.run(&["daemon", "stop"]));
+    let disabled: Value = serde_json::from_slice(&fs::read(record(&a)).unwrap()).unwrap();
+    assert!(disabled["data"]["driver"].is_null());
+    assert_eq!(disabled["data"]["auto_stop"], "driver_unavailable");
+    fs::write(record(&a), saved).unwrap();
+    // The second green read is normal. Only the last read before the merge
+    // reports another base. That must stop, even if it is back a moment later.
+    let retarget = bin.join("retarget");
+    fs::write(&retarget, "1").unwrap();
+    start_daemon();
+    assert_eq!(json(&a.run(&args))["delivery"]["pr"], 7);
+    assert!(
+        !a.run(&["workflow", "wait", ID, "--timeout", "90s"])
+            .status
+            .success()
+    );
+    let blocked = control(&a, "show");
+    assert_eq!(blocked["delivery"]["status"], "blocked", "{blocked}");
+    assert_eq!(blocked["delivery"]["detail"], "remote_changed");
+    assert_eq!(blocked["auto_advance"], false);
+    assert!(!bin.join("merged").exists());
+    assert!(!retarget.exists());
+    // Repeating the request right after the observed stop re-arms it. A
+    // finding added while the last read is in flight must stop the merge.
+    fs::write(bin.join("delay"), "2").unwrap();
+    let resumed = json(&a.run(&args));
+    assert_eq!(resumed["auto_advance"], true, "{resumed}");
+    assert_eq!(resumed["delivery"]["status"], "watching");
+    let started = Instant::now();
+    while !bin.join("delayed").exists() {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        sleep(Duration::from_millis(100));
+    }
+    let agent = resumed["steps"][0]["agent_id"].as_str().unwrap();
+    let review = json(&a.run(&["--json", "review", "status", agent]));
+    let snapshot = review["snapshot"].as_str().unwrap();
+    assert_success(&a.run(&[
+        "review",
+        "note",
+        agent,
+        "--snapshot",
+        snapshot,
+        "--text",
+        "late finding",
+    ]));
+    fs::write(bin.join("release"), "").unwrap();
+    let objected = wait_for(&a, |s| s["auto_advance"] == false);
+    assert_eq!(objected["reason"], "needs_review", "{objected}");
+    assert!(!bin.join("merged").exists());
+    assert_success(&a.run(&["review", "resolve", agent, "1"]));
+    assert_eq!(json(&a.run(&args))["auto_advance"], true);
+    let s = json(&a.run(&["--json", "workflow", "wait", ID, "--timeout", "60s"]));
+    assert_eq!(s["complete"], true);
+    assert_eq!(s["delivery"]["status"], "merged");
+    assert_eq!(
+        s["delivery"]["head"],
+        fs::read_to_string(bin.join("merged")).unwrap()
+    );
+    assert_eq!(s["delivery"]["head"], s["integration"]["head"]);
 }

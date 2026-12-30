@@ -435,28 +435,72 @@ impl DaemonDispatcher {
     }
 }
 
-async fn advance_workflows(dispatcher: Arc<DaemonDispatcher>, mut shutdown: watch::Receiver<bool>) {
-    // A delay between passes avoids catch-up bursts after slow Git operations.
-    loop {
-        tokio::select! {
-            biased;
-            () = wait_shutdown(&mut shutdown) => return,
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-        }
-        tokio::select! {
-            biased;
-            () = wait_shutdown(&mut shutdown) => return,
-            () = async {
-                for id in dispatcher.runs.active_workflows().await {
-                    let _launch = dispatcher.launches.read().await;
-                    if *dispatcher.shutdown.borrow() {return;}
-                    if let Err(e)=dispatcher.runs.drive_workflow(&id).await {
-                        tracing::warn!(error_kind=e.code,"workflow advance stopped");
-                    }
-                }
-            } => {}
+/// At most one running turn per workflow. A turn that waits for GitHub does
+/// not delay the others; local state changes stay serialized by the workflow
+/// lock inside each turn.
+#[derive(Default)]
+struct WorkflowTurns {
+    tasks: JoinSet<()>,
+    running: HashMap<tokio::task::Id, String>,
+}
+
+impl WorkflowTurns {
+    fn start(&mut self, id: String, turn: impl Future<Output = ()> + Send + 'static) {
+        if !self.running.values().any(|running| *running == id) {
+            let task = self.tasks.spawn(turn);
+            self.running.insert(task.id(), id);
         }
     }
+
+    /// Forget finished turns and return the workflows whose turn panicked.
+    #[must_use]
+    fn reap(&mut self) -> Vec<String> {
+        let mut failed = Vec::new();
+        while let Some(done) = self.tasks.try_join_next_with_id() {
+            match done {
+                Ok((task, ())) => {
+                    self.running.remove(&task);
+                }
+                Err(error) => {
+                    tracing::warn!("workflow turn stopped unexpectedly");
+                    failed.extend(self.running.remove(&error.id()));
+                }
+            }
+        }
+        failed
+    }
+}
+
+async fn advance_workflows(dispatcher: Arc<DaemonDispatcher>, mut shutdown: watch::Receiver<bool>) {
+    let mut turns = WorkflowTurns::default();
+    // A delay between passes avoids catch-up bursts after slow Git operations.
+    loop {
+        let active = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            active = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                for id in turns.reap() {
+                    dispatcher.runs.abandon_workflow(&id).await;
+                }
+                dispatcher.runs.active_workflows().await
+            } => active,
+        };
+        for id in active {
+            let dispatcher = Arc::clone(&dispatcher);
+            turns.start(id.clone(), async move {
+                let _launch = dispatcher.launches.read().await;
+                if *dispatcher.shutdown.borrow() {
+                    return;
+                }
+                if let Err(e) = dispatcher.runs.drive_workflow(&id).await {
+                    tracing::warn!(error_kind = e.code, "workflow advance stopped");
+                }
+            });
+        }
+    }
+    // Cancel turns and wait, so none outlives the provider shutdown.
+    turns.tasks.shutdown().await;
 }
 
 /// Run the daemon until `shutdown` becomes true (a signal handler or the
@@ -1070,6 +1114,68 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_workflow_turn_does_not_delay_others() {
+        let mut turns = WorkflowTurns::default();
+        let (release, held) = oneshot::channel::<()>();
+        turns.start("slow".into(), async {
+            let _ = held.await;
+        });
+        for _ in 0..2 {
+            let (done, finished) = oneshot::channel();
+            turns.start("other".into(), async {
+                let _ = done.send(());
+            });
+            timeout(Duration::from_secs(5), finished)
+                .await
+                .expect("the other workflow must advance")
+                .expect("turn must run");
+            while turns.running.len() > 1 {
+                tokio::task::yield_now().await;
+                assert!(turns.reap().is_empty());
+            }
+        }
+        // The waiting turn is neither repeated nor forgotten.
+        turns.start("slow".into(), async { panic!("overlapping turn") });
+        assert_eq!(turns.tasks.len(), 1);
+        release.send(()).expect("slow turn must still wait");
+        timeout(Duration::from_secs(5), async {
+            while !turns.running.is_empty() {
+                tokio::task::yield_now().await;
+                assert!(turns.reap().is_empty());
+            }
+        })
+        .await
+        .expect("slow turn must finish");
+        assert!(turns.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn panicked_workflow_turn_is_reported_and_can_restart() {
+        let mut turns = WorkflowTurns::default();
+        turns.start("broken".into(), async { panic!("synthetic") });
+        let failed = timeout(Duration::from_secs(5), async {
+            loop {
+                let failed = turns.reap();
+                if !failed.is_empty() {
+                    return failed;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("panic must be reported");
+        assert_eq!(failed, ["broken"]);
+        let (done, finished) = oneshot::channel();
+        turns.start("broken".into(), async {
+            let _ = done.send(());
+        });
+        timeout(Duration::from_secs(5), finished)
+            .await
+            .expect("the workflow must be able to restart")
+            .expect("turn must run");
+    }
 
     #[test]
     fn retention_skips_entire_pass_when_clock_is_behind() {

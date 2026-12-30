@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Driver {
-    prompts: Vec<Option<String>>,
+    pub(super) prompts: Vec<Option<String>>,
     pub(super) binding: String,
-    receipts: Vec<Option<(RunId, AttemptId)>>,
+    pub(super) receipts: Vec<Option<(RunId, AttemptId)>>,
 }
 
 impl Flow {
-    fn binding(
+    pub(super) fn binding(
         &self,
         agents: &AgentManager,
         prompts: &[Option<String>],
@@ -57,6 +57,12 @@ impl Flow {
         hash.update(bytes);
         if let Some(cycle) = &self.cycle {
             hash.update(cycle.check.as_bytes());
+        }
+        if let Some(d) = &self.delivery {
+            hash.update(
+                serde_json::to_vec(&(&d.target, &d.repairs))
+                    .map_err(|_| invalid("invalid delivery settings"))?,
+            );
         }
         Ok(format!("{:x}", hash.finalize()))
     }
@@ -262,13 +268,62 @@ impl Runs {
                 .map_err(unavailable)?
                 .filter(|f| f.id == id && f.phase == "active" && f.driver.is_some())
                 .ok_or_else(|| invalid("workflow state unavailable"))?;
-            self.drive_once(&mut f, &mut active).await.map(drop)
+            let state = self.drive_once(&mut f, &mut active).await?;
+            Ok((f, state))
         }
         .await;
-        if result.is_err() {
-            active.remove(id);
+        let (mut f, state) = match result {
+            Err(e) => {
+                active.remove(id);
+                return Err(e);
+            }
+            Ok(pair) => pair,
+        };
+        drop(active);
+        if f.delivery.is_some()
+            && state["integration"]["status"] == "passed"
+            && state["reason"] == "running"
+        {
+            // Any remaining error is not a counted GitHub read failure. Stop
+            // here too instead of retrying it on every daemon turn.
+            if let Err(e) = self.ship_tick(&mut f, &state).await {
+                let mut active = self.flows.lock().await;
+                match self.current_delivery(&f, &active) {
+                    Ok(true) => {
+                        f.disable("driver_unavailable");
+                        active.remove(id);
+                        self.persist(&f, &mut active)?;
+                    }
+                    Err(_) => {
+                        active.remove(id);
+                    }
+                    Ok(false) => (),
+                }
+                return Err(e);
+            }
         }
-        result
+        Ok(())
+    }
+
+    /// Release the driver of a turn that panicked. Its effects are unknown,
+    /// so only a new request may continue the workflow.
+    pub(crate) async fn abandon_workflow(&self, id: &str) {
+        let mut active = self.flows.lock().await;
+        // A pause or stop recorded in the meantime already released it.
+        if !active.remove(id) {
+            return;
+        }
+        let store = &self.agents.shared.store;
+        let saved = match store.workflow(id) {
+            Ok(Some(mut f)) if f.id == id => {
+                f.disable("driver_unavailable");
+                self.persist(&f, &mut active).is_ok()
+            }
+            _ => false,
+        };
+        if !saved {
+            tracing::warn!("cannot record a stopped workflow driver");
+        }
     }
 
     pub(super) async fn drive_once(
@@ -340,5 +395,63 @@ impl Runs {
         } else {
             Ok(state)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DaemonConfig;
+    use crate::paths::DaemonPaths;
+    use crate::script::ScriptManager;
+    use crate::store::Store;
+    use crate::workspace::WorkspaceManager;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn workflow_abandon_persists_the_released_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DaemonPaths::under(tmp.path());
+        let store = Arc::new(Store::open(&paths.state_dir).unwrap());
+        let workspaces = Arc::new(WorkspaceManager::new(
+            store.clone(),
+            paths.worktrees_dir.clone(),
+        ));
+        let agents = Arc::new(AgentManager::new(
+            store.clone(),
+            paths.clone(),
+            DaemonConfig::default(),
+            Default::default(),
+        ));
+        let scripts = Arc::new(ScriptManager::new(&paths.state_dir, workspaces.clone()).unwrap());
+        for (id, phase) in [("build.x", "active"), ("build.y", "paused")] {
+            let f: Flow = serde_json::from_value(json!({
+                "id":id, "project":ProjectId::generate(), "base":"main", "digest":"d",
+                "steps":[], "phase":phase,
+                "driver":{"prompts":[],"binding":"b","receipts":[]},
+            }))
+            .unwrap();
+            store.save_workflow(&f).unwrap();
+        }
+        let (runs, _) = Runs::start(
+            agents,
+            workspaces,
+            scripts,
+            1,
+            tokio::sync::watch::channel(false).1,
+            Recovery {
+                active: BTreeSet::from(["build.x".to_owned()]),
+                tickets: vec![],
+            },
+        );
+        for id in ["build.x", "build.y"] {
+            runs.abandon_workflow(id).await;
+        }
+        assert!(runs.active_workflows().await.is_empty());
+        let stopped = store.workflow("build.x").unwrap().unwrap();
+        assert!(stopped.driver.is_none());
+        assert_eq!(stopped.auto_stop.as_deref(), Some("driver_unavailable"));
+        // The paused workflow keeps its approved driver.
+        assert!(store.workflow("build.y").unwrap().unwrap().driver.is_some());
     }
 }

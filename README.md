@@ -942,7 +942,8 @@ This can consume several provider turns per task.
 3. Dependent tasks wait for current approvals. Once every task passes,
    the daemon merges the committed heads into a new local worktree and
    tests the combined result. Only a passing final check completes the
-   workflow. The original branch stays unchanged. Nothing is pushed.
+   local cycle. The original branch stays unchanged. Publishing requires
+   [explicit GitHub delivery options](#github-delivery-from-the-daemon).
 4. Reopen `G` or use `dgc workflow show ID` to see repairs, reviewer IDs,
    integration status and workspace ID. Use `dgc workspace path WS` to
    inspect the result. See the [terminal captures](docs/orchestrator/development-cycle-screen.txt).
@@ -952,6 +953,76 @@ evidence, uncertain delivery and a failed integration check stop automation.
 Inspect the work before starting a new workflow. For a conflict, inspect
 the affected heads and resolve manually before starting a new cycle.
 The interactive resolver applies to foreground workflows.
+
+### GitHub delivery from the daemon
+
+Use the local CLI to authorize publication and a merge for one background
+development cycle. Use a local base branch at the exact GitHub base SHA.
+For example, with the `feature` definition above and a pull request workflow
+named `CI` with two mandatory job names
+
+```sh
+dgc workflow run feature --file feature.toml --project "$PROJECT" \
+  --request-id ticket44 --base develop --background \
+  --publish owner/repo --pr-title "Fix the reported regression" \
+  --ci-workflow CI --require-job Build --require-job Test --merge
+dgc workflow show feature.ticket44
+dgc workflow wait feature.ticket44 --timeout 60m
+```
+
+- This authorizes real network writes including updates after CI repairs.
+  The daemon must have Git push access and an authenticated GitHub CLI
+  (`gh`) for github.com. It never asks the client for credentials.
+  Set `--pr-body-file PATH` for an optional public description of up to
+  8192 bytes. The private workflow record retains the PR text, targets,
+  revisions and delivery state. Keep secrets out of the text.
+- Use up to 30 agent steps. Names starting with `dgc-ci-` are reserved.
+  The daemon checks one matching GitHub origin push URL. Git URL rewrites,
+  any commit that changes `.github/workflows` or `.github/actions` (even if
+  a later commit reverts it), a moved base, unexpected branches or a
+  changed PR head stop publication. The daemon pushes a tested commit to a new `dgc/integration-<run>` branch. Each push
+  requires the remote branch to be absent or at the last observed SHA, and
+  the new commit must descend from it. The daemon never rewrites history,
+  approves reviews, bypasses branch protection or deletes branches.
+  Git hooks such as `pre-push` run in the tested integration worktree.
+- Supply every mandatory job with `--require-job`. The daemon checks the
+  current PR, commit, branch, workflow and review threads. It checks that
+  required jobs match the latest attempt of the latest completed Actions
+  run. It waits until every workflow on this branch and SHA has finished,
+  including push workflows. It stops if this SHA has more than 100 runs or
+  the required run has more than 100 jobs.
+  The GitHub CLI needs read access to Actions. The daemon requires two
+  green observations at least 30 seconds apart before requesting a merge
+  commit with an exact head SHA. The repository must allow merge commits.
+  Before the request the daemon reads the PR, base and checks again, then
+  confirms the local approvals and findings. A changed target or a new
+  finding stops the merge. The merge API itself compares only the head, so
+  a base changed after that last read is not refused. Use branch protection
+  to enforce an up-to-date base at merge time. Completion requires reading
+  back the merged PR. Monitor any subsequent base branch CI separately.
+- A failed required job can start up to two repair tasks using the first
+  step's profile. Each starts from the failed SHA and receives the job
+  name to reproduce locally. Repairs can start while reviews are pending
+  and when other checks failed too, once all checks have finished.
+  The merge still waits for any required approvals. Raw CI logs and review
+  comments are excluded.
+  Local tests, cross-review and integration verification run again before
+  updating the same PR. Missing or skipped required checks cannot pass.
+  Incomplete results and unrelated failures cannot trigger a merge.
+- Close the TUI freely. Reopen `G` for progress or use `workflow show`
+  for the branch, head, PR link and stop reason. [Terminal captures](docs/orchestrator/github-delivery-screen.txt)
+  show an isolated exercise. Permissions still require human action.
+  Use `workflow pause`, `resume` or `stop-auto` as above. A submitted
+  remote operation may finish after a stop. Monitoring waits up to 120
+  polls per head. Failed reads count, and both green observations must fit
+  in that limit. It stops after three consecutive read errors, including
+  the last read before a merge and a merged PR without a merge commit.
+  Other delivery errors stop automatic advancement at once. A Git or `gh` call that exceeds 20 seconds is stopped
+  together with its hooks and helper processes. To retry observation after a
+  stop, inspect GitHub first and repeat the same CLI request. After the
+  repair limit this checks the same commit again, such as a CI rerun,
+  without further repairs. An uncertain push, PR creation or merge is
+  checked against GitHub before further progress and is never blindly resent.
 
 ### Parallel workflows in the TUI
 

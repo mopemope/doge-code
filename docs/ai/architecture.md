@@ -310,6 +310,32 @@ the ordinary driver state. Dependency admission rechecks approval evidence.
 Final integration uses the existing Git object builder, separate worktree
 and integration check records. It never updates a source branch.
 
+`agent/workflow/ship.rs` extends only an explicit `ship` request. The
+driver binding includes the destination, required CI jobs, PR text and
+repair bases. Observation RPCs return persisted progress without contacting
+GitHub. The daemon queries GitHub outside the workflow lock and checks the
+active record and integration again before writing an intent. The Git and
+gh subprocesses in `ship/github.rs` use the spawn registry, bounded reads
+and deadlines. Each remote mutation has a separate read-back phase.
+The daemon loop runs one task per active workflow, never two for the same
+one, so a slow GitHub reply does not delay the others. A panicked turn
+releases its driver, so only a new request continues it. The workflow lock
+still serializes local turns. Shutdown cancels these tasks and waits.
+Git commands for a delivery run in the integration worktree.
+A rerun keeps its Actions run ID, so the required jobs are read again from
+the latest attempt before a success or failure counts.
+Each command owns its process group, which a timeout terminates.
+A push carries an exact lease on the observed remote SHA. A merge follows
+a second full read. After it the driver evaluates local evidence again and
+holds the admission lock until the merge intent is durable, because findings
+and reviews are stored outside the workflow record. A stopped or
+merged stage releases the driver in the same record write, and an
+unexpected delivery error removes the workflow from the active set.
+A required CI failure adds a reserved repair step at the pushed SHA.
+It reuses the normal Run ledger, check, review and recovery paths. The
+next integration tests the reviewed descendant in a fresh worktree.
+The remote branch stays fixed for the lifetime of the PR.
+
 Before ledger reconciliation, recovery selects only matching Reserved
 attempts of armed workflows. A paused workflow retains existing submissions
 and stays out of the active set. A digest in the atomic Run record binds

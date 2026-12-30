@@ -9,7 +9,44 @@ use dgc_protocol::{
 };
 use serde_json::{Value, json};
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+// The daemon enforces the same limit.
+const MAX_PR_BODY: u64 = 8192;
+
+fn read_pr_body(path: &Path) -> CliResult<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PR_BODY + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PR_BODY {
+        return Err("PR body exceeds 8192 bytes".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "PR body is not UTF-8 text".into())
+}
+
+#[derive(clap::Args)]
+pub struct Publication {
+    /// Publish the tested integration to this exact GitHub OWNER/REPO.
+    #[arg(long,requires_all=["background","pr_title","ci_workflow","require_job","merge"])]
+    publish: Option<String>,
+    /// Explicitly authorize a merge after two green CI observations.
+    #[arg(long, requires = "publish")]
+    merge: bool,
+    #[arg(long, requires = "publish")]
+    pr_title: Option<String>,
+    #[arg(long, requires = "publish")]
+    pr_body_file: Option<PathBuf>,
+    #[arg(long, requires = "publish")]
+    ci_workflow: Option<String>,
+    /// Required pull_request job, repeat for every job that must pass.
+    #[arg(long, requires = "publish")]
+    require_job: Vec<String>,
+}
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -77,6 +114,8 @@ pub enum Command {
         /// Save prompts and advance agent steps in the daemon across restarts.
         #[arg(long, conflicts_with_all=["dry_run","start_checks","resolve","confirm"])]
         background: bool,
+        #[command(flatten)]
+        delivery: Box<Publication>,
         /// Show ordered steps without contacting the daemon.
         #[arg(long)]
         dry_run: bool,
@@ -172,6 +211,26 @@ fn display(r: &Value, json: bool) -> CliResult<()> {
             } else if r["auto_stop"].is_string() {
                 write_line!("auto-advance stopped  {}", field(r, "auto_stop"))?;
             }
+            let d = &r["delivery"];
+            if d.is_object() {
+                write_line!(
+                    "github  {}  {}  {}  {}  repairs {}  {}",
+                    field(d, "repo"),
+                    field(d, "status"),
+                    field(d, "branch"),
+                    field(d, "head"),
+                    d["repairs"],
+                    field(d, "detail")
+                )?;
+                if let Some(pr) = d["pr"].as_u64() {
+                    write_line!(
+                        "  https://github.com/{}/pull/{}  merge {}",
+                        field(d, "repo"),
+                        pr,
+                        field(d, "merge")
+                    )?;
+                }
+            }
             if let Some(check) = r["cycle_check"].as_str() {
                 write_line!(
                     "cycle  {}  {}  {}",
@@ -235,11 +294,20 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         check,
         timeout,
         background,
+        delivery,
         dry_run,
     } = command
     else {
         return control(command, json).await;
     };
+    let Publication {
+        publish,
+        merge,
+        pr_title,
+        pr_body_file,
+        ci_workflow,
+        require_job,
+    } = *delivery;
     if !valid(&name) || !valid(&request_id) {
         return Err("use 1..64 letters, digits, _ or - for workflow and request names".into());
     }
@@ -247,6 +315,9 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         toml::from_str(&std::fs::read_to_string(file)?).map_err(|_| "invalid workflow TOML")?;
     let plan = file.workflows.remove(&name).ok_or("unknown workflow")?;
     let steps = order(&plan, prompt.as_deref())?;
+    if publish.is_some() && plan.cycle_check.is_none() {
+        return Err("--publish requires cycle_check".into());
+    }
     if confirm
         .iter()
         .any(|c| !steps.iter().any(|s| s.require_user && &s.name == c))
@@ -278,7 +349,18 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         if !background {
             return Err("cycle_check requires --background".into());
         }
-        request["action"] = json!("cycle");
+        if let Some(repo) = publish {
+            let body = match pr_body_file {
+                Some(file) => read_pr_body(&file)?,
+                None => format!(
+                    "Development cycle {name}.{request_id}. Local verification and independent review completed. CI repairs may follow on this branch."
+                ),
+            };
+            request["action"] = json!("ship");
+            request["publish"] = json!({"repo":repo,"title":pr_title,"body":body,"workflow":ci_workflow,"jobs":require_job,"merge":merge});
+        } else {
+            request["action"] = json!("cycle");
+        }
     } else if background {
         request["action"] = json!("drive");
     }
@@ -331,4 +413,22 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     tokio::time::timeout(timeout.unwrap_or(std::time::Duration::from_secs(900)), poll)
         .await
         .unwrap_or(Ok(ExitCode::from(124)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_pr_body_read_is_bounded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("body");
+        std::fs::write(&file, "x".repeat(8192)).expect("body");
+        assert_eq!(read_pr_body(&file).expect("at the limit").len(), 8192);
+        std::fs::write(&file, "\u{3042}".repeat(2731)).expect("body");
+        let error = read_pr_body(&file).expect_err("over the limit");
+        assert!(error.to_string().contains("8192"));
+        // An endless source must fail instead of filling memory.
+        assert!(read_pr_body(Path::new("/dev/zero")).is_err());
+    }
 }
