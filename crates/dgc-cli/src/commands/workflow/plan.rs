@@ -45,6 +45,20 @@ struct Task {
     depends_on: Vec<String>,
 }
 
+fn step_prompt(task: &Task, commit: bool) -> CliResult<String> {
+    let instruction = if commit {
+        " Commit your changes for dependent tasks."
+    } else {
+        ""
+    };
+    Ok(format!(
+        "Role {}. Limit edits to {}.{instruction} Do not push.\n{}",
+        task.role,
+        serde_json::to_string(&task.files)?,
+        task.prompt
+    ))
+}
+
 fn compile(p: &Proposal) -> CliResult<Definition> {
     let mut plan = Definition {
         description: None,
@@ -63,7 +77,21 @@ fn compile(p: &Proposal) -> CliResult<Definition> {
         {
             return Err("expected a prompt and literal relative paths".into());
         }
-        plan.steps.push(Step{name:t.name.clone(),profile:Some(t.role.clone()),prompt:Some(format!("Role {}. Limit edits to {}. Commit your changes for dependent tasks. Do not push.\n{}",t.role,serde_json::to_string(&t.files)?,t.prompt)),depends_on:t.depends_on.clone(),script:None,require_user:false,require_review:false,require_integration:false,required_checks:vec![]});
+        let prerequisite = p
+            .tasks
+            .iter()
+            .any(|other| other.depends_on.contains(&t.name));
+        plan.steps.push(Step {
+            name: t.name.clone(),
+            profile: Some(t.role.clone()),
+            prompt: Some(step_prompt(t, prerequisite)?),
+            depends_on: t.depends_on.clone(),
+            script: None,
+            require_user: false,
+            require_review: false,
+            require_integration: false,
+            required_checks: vec![],
+        });
     }
     let mut ancestors: HashMap<&str, HashSet<&str>> = HashMap::new();
     for step in order(&plan, None)? {
@@ -216,6 +244,27 @@ async fn aggregate(c: &mut Client, mut result: Value, p: &Proposal) -> CliResult
     Ok(result)
 }
 
+fn bind_prompts(
+    request: &mut Value,
+    legacy: Vec<String>,
+    saved: Option<&Value>,
+    hash: impl Fn(&Value) -> CliResult<String>,
+) -> CliResult<String> {
+    let current = hash(request)?;
+    let Some(state) = saved else {
+        return Ok(current);
+    };
+    if state["digest"] == current {
+        return Ok(current);
+    }
+    request["prompts"] = json!(legacy);
+    let previous = hash(request)?;
+    if state["digest"] != previous {
+        return Err("workflow or roles changed, use workflow show to inspect".into());
+    }
+    Ok(previous)
+}
+
 pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
     let mut c = connect().await?;
     let deadline = match &cmd {
@@ -244,6 +293,7 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
     let profiles: ProfileListResult = c.call(PROFILE_LIST, &json!({})).await?;
     let mut spec = vec![];
     let mut prompts = vec![];
+    let mut legacy_prompts = vec![];
     let mut roles = BTreeMap::new();
     for step in order(&plan, None)? {
         let role = profiles
@@ -257,19 +307,39 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
         );
         spec.push(json!({"name":step.name,"profile":role.name,"provider":role.provider,"depends_on":step.depends_on,"script":null,"require_user":false,"require_review":false,"require_integration":false}));
         prompts.push(&step.prompt);
+        let task = p
+            .tasks
+            .iter()
+            .find(|t| t.name == step.name)
+            .ok_or("missing task")?;
+        legacy_prompts.push(step_prompt(task, true)?);
     }
     let mut request = json!({"action":"advance","id":format!("plan.{run}"),"project":project,"base":base,"steps":spec,"prompts":prompts,"confirm":[],"start_checks":false});
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(&request, &roles, &p))?)
-    );
-    let result = if status {
-        let state: Value = c
-            .call(WORKFLOW, &json!({"action":"show","id":request["id"]}))
-            .await?;
-        if state["digest"] != digest {
-            return Err("workflow or roles changed, use workflow show to inspect".into());
+    let hash_request = |v: &Value| -> CliResult<String> {
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(v, &roles, &p))?)
+        ))
+    };
+    // Already-started workflows retain the exact approved prompts. A
+    // pre-upgrade preview alone cannot authorize a different request.
+    let saved: Option<Value> = match c
+        .call(WORKFLOW, &json!({"action":"show","id":request["id"]}))
+        .await
+    {
+        Ok(v) => Some(v),
+        Err(dgc_client::ClientError::Rpc(e))
+            if e.code == dgc_protocol::rpc::INVALID_STATE
+                && e.message == "workflow missing"
+                && !status =>
+        {
+            None
         }
+        Err(e) => return Err(e.into()),
+    };
+    let digest = bind_prompts(&mut request, legacy_prompts, saved.as_ref(), hash_request)?;
+    let result = if status {
+        let state = saved.ok_or("workflow missing")?;
         aggregate(&mut c, state, &p).await?
     } else if let Some(hash) = approve {
         if hash != digest {
@@ -312,7 +382,7 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
         let state = c.call(WORKFLOW, &request).await?;
         aggregate(&mut c, state, &p).await?
     } else {
-        json!({"id":request["id"],"project":project,"base":base,"roles":roles,"tasks":p.tasks,"prompts":prompts,"digest":digest})
+        json!({"id":request["id"],"project":project,"base":base,"roles":roles,"tasks":p.tasks,"prompts":request["prompts"],"digest":digest})
     };
     dev::display(&result, json)?;
     Ok(ExitCode::SUCCESS)
@@ -322,11 +392,58 @@ pub async fn run(cmd: Command, json: bool) -> CliResult<ExitCode> {
 mod tests {
     use super::*;
     #[test]
+    fn m19_prior_prompts_require_a_matching_saved_workflow() {
+        let hash = |v: &Value| -> CliResult<String> {
+            Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(v)?)))
+        };
+        let mut request = json!({"prompts":["new"]});
+        let old = json!({"prompts":["old"]});
+        let previous = hash(&old).unwrap();
+        let current = hash(&request).unwrap();
+        let legacy = || vec!["old".to_owned()];
+        assert_ne!(
+            bind_prompts(&mut request, legacy(), None, hash).unwrap(),
+            previous
+        );
+        assert_eq!(
+            bind_prompts(
+                &mut request,
+                legacy(),
+                Some(&json!({"digest":current})),
+                hash
+            )
+            .unwrap(),
+            current
+        );
+        let saved = json!({"digest":previous});
+        assert_eq!(
+            bind_prompts(&mut request, legacy(), Some(&saved), hash).unwrap(),
+            previous
+        );
+        assert_eq!(request, old);
+        request["project"] = json!("changed");
+        assert!(bind_prompts(&mut request, legacy(), Some(&saved), hash).is_err());
+    }
+    #[test]
     fn m19_scope_and_graph() {
         let mut p:Proposal=serde_json::from_value(json!({"tasks":[{"name":"a","role":"dev","files":["src"],"prompt":"a","depends_on":[]},{"name":"b","role":"dev","files":["src/x"],"prompt":"b","depends_on":[]}]})).unwrap();
         assert!(compile(&p).is_err());
         p.tasks[1].depends_on.push("a".into());
-        assert!(compile(&p).is_ok());
+        let plan = compile(&p).unwrap();
+        assert!(
+            plan.steps[0]
+                .prompt
+                .as_deref()
+                .unwrap()
+                .contains("Commit your changes")
+        );
+        assert!(
+            !plan.steps[1]
+                .prompt
+                .as_deref()
+                .unwrap()
+                .contains("Commit your changes")
+        );
         p.tasks[0].depends_on.push("b".into());
         assert!(compile(&p).is_err());
         p.tasks[0].depends_on.clear();

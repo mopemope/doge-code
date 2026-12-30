@@ -184,6 +184,11 @@ commits must be clean and mergeable. A conflict blocks the dependent task.
 Use `workflow show plan.RUN` to inspect execution independently of the planner.
 Keep the planning agent's history for show, apply and status.
 
+For new plans, dgc adds a commit instruction only to tasks whose changes
+feed dependent tasks. Started workflows keep their approved prompts. If you
+previewed a plan before upgrading and have yet to start it, inspect the new
+preview and approve its current digest.
+
 ### Foreground development loop
 
 ```sh
@@ -208,6 +213,10 @@ attention is needed and 124 means timeout. Timeout and disconnect leave
 already submitted operations under daemon supervision. There is no automatic
 resubmission. Check status and explicitly supply the current turn to restart.
 Use matching CLI and daemon builds for turn checks.
+
+When drive reports a completed task, `observed_output_tokens` includes the
+final review, even if you run drive again. The value is `null` when the
+total cannot be established.
 
 For approved plans, `--until-blocked` advances ready dependencies until
 completion, timeout or a gate such as permission or failure. This option
@@ -917,6 +926,9 @@ The daemon rechecks the snapshot after provider initialization, before
 sending. During that review it refuses follow-up messages, including steering
 and interrupt-and-send. You can still respond to requests or interrupt the turn.
 No review is forwarded automatically or counted as verification.
+An active review can show a `pending` verdict while waiting for a permission.
+After a one-shot review finishes or is interrupted, `task wait` waits for
+the reviewer to stop before returning the next task state.
 
 **Feedback.** On a patch row press `c`, type a note and press Enter to
 keep it locally. Use `u` to undo the last note, `s` to preview all notes,

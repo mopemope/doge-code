@@ -40,6 +40,13 @@ fn m19_approved_plan() {
     let out = a.run(&["--json", "plan", "show", id]);
     assert_success(&out);
     let preview = json(&out);
+    assert!(
+        preview["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| !p.as_str().unwrap().contains("Commit your changes"))
+    );
     let hash = preview["digest"].as_str().unwrap();
     let apply = |h: &str| {
         a.run(&[
@@ -87,6 +94,7 @@ fn m19_approved_plan() {
         fs::read_to_string(path).unwrap().replace("haiku", "sonnet"),
     )
     .unwrap();
+    assert!(!a.run(&["plan", "show", id]).status.success());
     let changed = a.run(&["plan", "status", id]);
     assert!(!changed.status.success());
     assert!(String::from_utf8_lossy(&changed.stderr).contains("workflow or roles changed"));
@@ -661,8 +669,42 @@ fn m23_finalize_rechecks_a_changed_snapshot() {
     };
     assert!(!finalize(&s).status.success());
     let now = json(&a.run(&["--json", "task", "status", task]));
-    assert_eq!(json(&finalize(&now))["reason"], "complete");
+    let result = json(&finalize(&now));
+    assert_eq!(result["reason"], "complete");
+    // Author plus both consecutive one-token reviews, including the last one.
+    assert_eq!(result["observed_output_tokens"], 3);
+    let repeat = drive(&a, &s, "1");
+    assert_eq!(repeat["reason"], "complete");
+    assert_eq!(repeat["observed_output_tokens"], 3);
     assert_success(&a.run(&["task", "wait", task, "--timeout", "5s"]));
+}
+
+#[test]
+fn m23_wait_tracks_review_shutdown() {
+    let (a, s, _) = drive_setup("true");
+    let task = s["task_id"].as_str().unwrap();
+    assert_success(&a.run(&["task", "verify", task, "check"]));
+    assert_eq!(
+        a.run(&["task", "wait", task, "--timeout", "5s"])
+            .status
+            .code(),
+        Some(5)
+    );
+    reply(&a, r#"{"verdict":"approved","findings":[]}"#);
+    // Synthetic: the provider sends a result but takes time to exit on EOF.
+    let file = a.env.dir.path().join("reply.jsonl");
+    let slow = fs::read_to_string(&file).unwrap().replace(
+        r#"{"expect_eof":true}"#,
+        "{\"sleep_ms\":1300}\n{\"expect_eof\":true}",
+    );
+    fs::write(file, slow).unwrap();
+    let r = json(&a.run(&["--json", "task", "review", task, "--provider", "claude"]));
+    let reviewer = r["agent_id"].as_str().unwrap();
+    a.wait_state(reviewer, "idle");
+    let result = json(&a.run(&["--json", "task", "status", task]));
+    assert_eq!(result["state"], "running");
+    assert_success(&a.run(&["task", "wait", task, "--timeout", "8s"]));
+    assert_eq!(a.agent(reviewer)["state"], "stopped");
 }
 
 #[test]
@@ -746,7 +788,15 @@ fn m23_codex_resume_can_finish_after_repair() {
     ]));
     let result = drive(&a, &s, "100");
     assert_eq!(result["reason"], "complete", "{result}");
-    assert_eq!(result["observed_output_tokens"], 12);
+    // Codex cumulative 12, plus the independent Claude review's one token.
+    let usage = json(&a.run(&[
+        "--json",
+        "usage",
+        "--agent",
+        receipt["agent_id"].as_str().unwrap(),
+    ]));
+    assert_eq!(usage["codex"]["output_tokens"]["observed"], 12);
+    assert_eq!(result["observed_output_tokens"], 13);
 }
 
 #[test]

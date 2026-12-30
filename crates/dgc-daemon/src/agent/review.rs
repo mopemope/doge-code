@@ -409,9 +409,10 @@ impl Runs {
     ) -> Result<IndependentReview, RpcError> {
         let events = self.agents.review_events(&reviewer.id)?;
         // A later conversation on a resumed reviewer never replaces the review.
-        let outcome = crate::answer::latest_turn(&events)
-            .filter(|(id, _)| id == &link.reviewer_turn_id)
-            .and_then(|(_, o)| o);
+        let review_turn =
+            crate::answer::latest_turn(&events).filter(|(id, _)| id == &link.reviewer_turn_id);
+        let pending = matches!(review_turn, Some((_, None)));
+        let outcome = review_turn.and_then(|(_, o)| o);
         let answer = crate::answer::completed_with_id(&events, 4100)
             .filter(|(id, _)| id == &link.reviewer_turn_id)
             .map(|(_, text)| text);
@@ -424,6 +425,15 @@ impl Runs {
         let parsed = answer.as_deref().filter(|_| !partial).and_then(assess);
         let verdict = if !matches_snapshot {
             "stale"
+        } else if pending
+            && matches!(
+                reviewer.state,
+                dgc_protocol::model::AgentState::Starting
+                    | dgc_protocol::model::AgentState::Running
+                    | dgc_protocol::model::AgentState::WaitingPermission
+            )
+        {
+            "pending"
         } else if outcome != Some(TurnOutcome::Succeeded) {
             "failed"
         } else {
