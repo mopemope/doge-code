@@ -37,6 +37,15 @@ if args[3] == f"repos/{repo}/pulls/7/merge":
     assert git("show", head + ":ci-proof.txt") == "fixed"
     merged.write_text(head)
     emit({"merged": True})
+if args[3].startswith(f"repos/{repo}/actions/runs?"):
+    assert not (root / "retargeted").exists(), "Actions unavailable on retarget"
+    branch = json.loads(pr.read_text())["head"]
+    head = git("rev-parse", branch)
+    assert f"head_sha={head}&event=pull_request" in args[3]
+    ok = git("show", head + ":ci-proof.txt") == "fixed"
+    emit(dict(total_count=1, workflow_runs=[dict(id=34, head_branch=branch,
+              head_sha=head, head_repository=dict(full_name=repo), event="pull_request",
+              name="CI", status="completed", conclusion="success" if ok else "failure")]))
 assert args[3] == "graphql"
 assert fields["owner"] + "/" + fields["name"] == repo
 base = git("rev-parse", fields["base"])
@@ -59,6 +68,10 @@ def due(name):
 
 # Report another target branch in a single reply.
 moved = due("retarget")
+if moved:
+    (root / "retargeted").touch()
+else:
+    (root / "retargeted").unlink(missing_ok=True)
 # Hold a single reply until the test has changed local evidence.
 if due("delay"):
     (root / "delayed").touch()

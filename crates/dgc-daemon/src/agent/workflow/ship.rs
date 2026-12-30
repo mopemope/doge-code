@@ -168,6 +168,9 @@ impl Delivery {
     // A merged PR without a usable merge commit is an incomplete observation.
     // Count it like a failed read so that it cannot be retried forever.
     fn receipt(&mut self, pr: &Value) {
+        // The create response may have been lost before the PR number
+        // was stored. Snapshot::current already validated its identity.
+        self.pr = self.pr.or_else(|| pr["number"].as_u64());
         match github::sha(&pr["mergeCommit"]["oid"]) {
             Ok(oid) => {
                 self.merge = Some(oid.to_owned());
@@ -316,11 +319,18 @@ impl Runs {
         } else {
             None
         };
-        let snapshot = remote.read().await;
+        let snapshot = remote.read(base, head, &d).await;
         let mut active = self.flows.lock().await;
         if !self.current_delivery(f, &active)? {
             return Ok(());
         }
+        // A review note cannot invalidate an earlier step while we
+        // evaluate later steps and record the push or PR intent.
+        let admission = if matches!(d.stage, Local | Repairing | Pushed) {
+            Some(self.admission.lock().await)
+        } else {
+            None
+        };
         let fresh = self.evaluate(f, None, &[], None).await?;
         if !unchanged(&fresh, state) {
             return Ok(());
@@ -337,7 +347,7 @@ impl Runs {
         };
         if let Some(p) = pr
             && p["state"] == "MERGED"
-            && d.pr.is_some()
+            && (d.pr.is_some() || d.stage == Creating)
             && p["headRefOid"] == head
         {
             d.receipt(p);
@@ -365,8 +375,14 @@ impl Runs {
                     d.head = Some(head.to_owned());
                     d.stage = Pushing;
                     self.save_delivery(f, &d, &mut active)?;
-                    // Never resend a push after an ambiguous result.
-                    if !remote.push(head, &url, ref_head).await {
+                    drop(admission);
+                    drop(active);
+                    let pushed = remote.push(head, &url, ref_head).await;
+                    active = self.flows.lock().await;
+                    if !self.current_delivery(f, &active)? {
+                        return Ok(());
+                    }
+                    if !pushed {
                         d.detail = Some("verify_push".into());
                     }
                 } else {
@@ -377,7 +393,14 @@ impl Runs {
             Pushed if ref_head == Some(head) && pr.is_none() => {
                 d.stage = Creating;
                 self.save_delivery(f, &d, &mut active)?;
-                if let Ok(number) = remote.create(&d.target).await {
+                drop(admission);
+                drop(active);
+                let created = remote.create(&d.target).await;
+                active = self.flows.lock().await;
+                if !self.current_delivery(f, &active)? {
+                    return Ok(());
+                }
+                if let Ok(number) = created {
                     d.pr = Some(number);
                 }
             }
@@ -398,7 +421,7 @@ impl Runs {
                 let n = d.pr.ok_or_else(|| invalid("missing PR number"))?;
                 d.polls += 1;
                 d.next = now() + POLL;
-                match github::checks(pr, &d.target, head) {
+                match snapshot.checked(pr, &d.target, head) {
                     Checks::Wait if d.polls < 120 => d.stage = Watching,
                     Checks::Wait => d.stop(Blocked, "ci_timeout"),
                     Checks::Blocked => d.stop(Blocked, "check_ci_or_reviews"),
@@ -425,7 +448,7 @@ impl Runs {
                     // once more. Stops stay possible during the read.
                     Checks::Pass => {
                         drop(active);
-                        let last = remote.read().await;
+                        let last = remote.read(base, head, &d).await;
                         active = self.flows.lock().await;
                         if !self.current_delivery(f, &active)? {
                             return Ok(());
@@ -448,7 +471,13 @@ impl Runs {
                                 d.next = 0;
                                 self.save_delivery(f, &d, &mut active)?;
                                 drop(admission);
-                                if !remote.merge(n, head).await {
+                                drop(active);
+                                let merged = remote.merge(n, head).await;
+                                active = self.flows.lock().await;
+                                if !self.current_delivery(f, &active)? {
+                                    return Ok(());
+                                }
+                                if !merged {
                                     d.detail = Some("verify_merge".into());
                                 }
                             }
@@ -493,6 +522,15 @@ mod tests {
             errors: 0,
             detail: None,
         }
+    }
+
+    #[test]
+    fn workflow_ship_restores_lost_create_receipt_after_merge() {
+        let mut d = delivery(Stage::Creating);
+        d.pr = None;
+        d.receipt(&json!({"number":7,"mergeCommit":{"oid":"a".repeat(40)}}));
+        assert_eq!(d.pr, Some(7));
+        assert!(d.merged());
     }
 
     #[test]

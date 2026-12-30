@@ -24,7 +24,7 @@ pub(super) struct Remote<'a> {
     pub base: String,
     pub branch: String,
 }
-pub(super) struct Snapshot(Value);
+pub(super) struct Snapshot(Value, Value);
 pub(super) fn sha(v: &Value) -> Result<&str, RpcError> {
     v.as_str()
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -85,7 +85,12 @@ impl Remote<'_> {
         Ok(reply)
     }
 
-    pub(super) async fn read(&self) -> Result<Snapshot, ()> {
+    pub(super) async fn read(
+        &self,
+        base: &str,
+        head: &str,
+        delivery: &Delivery,
+    ) -> Result<Snapshot, ()> {
         let (owner, name) = self.repo.split_once('/').ok_or(())?;
         let mut v = self
             .api(&[
@@ -104,9 +109,35 @@ impl Remote<'_> {
                 &format!("base=refs/heads/{}", self.base),
             ])
             .await?;
-        Ok(Snapshot(
-            v.pointer_mut("/data/repository").ok_or(())?.take(),
-        ))
+        let data = v.pointer_mut("/data/repository").ok_or(())?.take();
+        let mut snapshot = Snapshot(data, Value::Null);
+        // A failed supplementary request must never discard an observed
+        // change of repository, PR or refs. Return that evidence directly.
+        if !matches!(delivery.stage, Stage::Watching | Stage::Passing) || !snapshot.same_base(base)
+        {
+            return Ok(snapshot);
+        }
+        let Ok((Some(branch), Some(pr))) = snapshot.current(self, base, delivery.pr) else {
+            return Ok(snapshot);
+        };
+        // The rollup can still show an earlier run while a new one has
+        // no jobs yet. Check the run list separately before acting on it.
+        if branch == head
+            && pr["state"] == "OPEN"
+            && pr["headRefOid"] == head
+            && matches!(
+                checks(pr, &delivery.target, head),
+                Checks::Pass | Checks::Failed(_)
+            )
+        {
+            snapshot.1 = self
+                .api(&[&format!(
+                    "repos/{}/actions/runs?head_sha={head}&event=pull_request&per_page=30",
+                    self.repo
+                )])
+                .await?;
+        }
+        Ok(snapshot)
     }
 
     async fn direct_transport(&self) -> bool {
@@ -320,7 +351,65 @@ impl Snapshot {
         if ref_head != Some(head) || p["headRefOid"] != head || p["state"] != "OPEN" {
             return Err("remote_changed");
         }
-        Ok(checks(p, target, head))
+        Ok(self.checked(p, target, head))
+    }
+
+    pub(super) fn checked(&self, p: &Value, target: &Target, head: &str) -> Checks {
+        let result = checks(p, target, head);
+        let expected = match &result {
+            Checks::Pass => "success",
+            Checks::Failed(_) => "failure",
+            _ => return result,
+        };
+        let Some(runs) = self.1["workflow_runs"].as_array() else {
+            return Checks::Blocked;
+        };
+        if self.1["total_count"].as_u64() != Some(runs.len() as u64) {
+            return Checks::Blocked;
+        }
+        let mut latest = 0;
+        for run in runs {
+            if run["name"] != target.workflow || run["head_branch"] != p["headRefName"] {
+                continue;
+            }
+            if run["event"] != "pull_request"
+                || run["head_sha"] != head
+                || run["head_repository"]["full_name"] != target.repo
+            {
+                return Checks::Blocked;
+            }
+            let Some(id) = run["id"].as_u64() else {
+                return Checks::Blocked;
+            };
+            if run["status"] != "completed" {
+                return Checks::Wait;
+            }
+            latest = latest.max(id);
+        }
+        if latest == 0
+            || !runs
+                .iter()
+                .any(|r| r["id"] == latest && r["conclusion"] == expected)
+        {
+            return Checks::Wait;
+        }
+        // checks() already required every mandatory job to have the
+        // same run id and to belong to this PR.
+        let rows = &p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
+        if rows.as_array().is_some_and(|jobs| {
+            jobs.iter().any(|j| {
+                let suite = &j["checkSuite"];
+                suite["workflowRun"]["databaseId"] == latest
+                    && suite["app"]["slug"] == "github-actions"
+                    && suite["workflowRun"]["event"] == "pull_request"
+                    && suite["workflowRun"]["workflow"]["name"] == target.workflow
+                    && target.jobs.iter().any(|n| j["name"] == *n)
+            })
+        }) {
+            result
+        } else {
+            Checks::Wait
+        }
     }
 }
 
@@ -555,6 +644,31 @@ mod tests {
         p["isDraft"] = json!(true);
         assert_eq!(checks(&p, &target(), "sha"), Checks::Wait);
     }
+    fn runs(head: &str) -> Value {
+        json!({"total_count":1,"workflow_runs":[{"id":1,"status":"completed","conclusion":"success","event":"pull_request","name":"CI","head_branch":"topic","head_sha":head,"head_repository":{"full_name":"a/b"}}]})
+    }
+
+    #[test]
+    fn workflow_ship_requires_latest_completed_run() {
+        let p = pull();
+        let check = |runs| Snapshot(Value::Null, runs).checked(&p, &target(), "sha");
+        let mut v = runs("sha");
+        assert_eq!(check(v.clone()), Checks::Pass);
+        let mut queued = v["workflow_runs"][0].clone();
+        queued["status"] = json!("queued");
+        queued["id"] = json!(2);
+        v["workflow_runs"].as_array_mut().unwrap().insert(0, queued);
+        assert_eq!(check(v.clone()), Checks::Blocked);
+        v["total_count"] = json!(2);
+        assert_eq!(check(v.clone()), Checks::Wait);
+        v["workflow_runs"][0]["status"] = json!("completed");
+        assert_eq!(check(v.clone()), Checks::Wait);
+        v["workflow_runs"][0]["id"] = json!(1);
+        v["workflow_runs"][0]["conclusion"] = json!("failure");
+        v["workflow_runs"].as_array_mut().unwrap().pop();
+        v["total_count"] = json!(1);
+        assert_eq!(check(v), Checks::Wait);
+    }
     #[test]
     fn workflow_ship_merges_only_the_recorded_target() {
         let (base, head) = ("b".repeat(40), "a".repeat(40));
@@ -572,7 +686,7 @@ mod tests {
         p["baseRefOid"] = json!(base);
         p["commits"]["nodes"][0]["commit"]["oid"] = json!(head);
         let good = json!({"nameWithOwner":"a/b","head":{"target":{"oid":head}},"base":{"target":{"oid":base}},"pullRequests":{"nodes":[p]}});
-        let last = |v: Value| Snapshot(v).recheck(&r, &base, 3, &head, &target());
+        let last = |v: Value| Snapshot(v, runs(&head)).recheck(&r, &base, 3, &head, &target());
         assert_eq!(last(good.clone()), Ok(Checks::Pass));
         for (pointer, value, expected) in [
             (

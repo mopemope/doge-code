@@ -985,7 +985,10 @@ dgc workflow wait feature.ticket44 --timeout 60m
   the new commit must descend from it. The daemon never rewrites history,
   approves reviews, bypasses branch protection or deletes branches.
 - Supply every mandatory job with `--require-job`. The daemon checks the
-  current PR, commit, branch, workflow and review threads. It requires two
+  current PR, commit, branch, workflow and review threads. It checks that
+  required jobs match the latest completed Actions run, and waits for
+  queued runs. It stops if the list for this SHA has more than 30 PR runs.
+  The GitHub CLI needs read access to Actions. The daemon requires two
   green observations at least 30 seconds apart before requesting a merge
   commit with an exact head SHA. The repository must allow merge commits.
   Before the request the daemon reads the PR, base and checks again, then
