@@ -310,6 +310,18 @@ the ordinary driver state. Dependency admission rechecks approval evidence.
 Final integration uses the existing Git object builder, separate worktree
 and integration check records. It never updates a source branch.
 
+`agent/workflow/ship.rs` extends only an explicit `ship` request. The
+driver binding includes the destination, required CI jobs, PR text and
+repair bases. Observation RPCs return persisted progress without contacting
+GitHub. The daemon queries GitHub outside the workflow lock and checks the
+active record and integration again before writing an intent. The Git and
+gh subprocesses in `ship/github.rs` use the spawn registry, bounded reads
+and deadlines. Each remote mutation has a separate read-back phase.
+A required CI failure adds a reserved repair step at the pushed SHA.
+It reuses the normal Run ledger, check, review and recovery paths. The
+next integration tests the reviewed descendant in a fresh worktree.
+The remote branch stays fixed for the lifetime of the PR.
+
 Before ledger reconciliation, recovery selects only matching Reserved
 attempts of armed workflows. A paused workflow retains existing submissions
 and stays out of the active set. A digest in the atomic Run record binds

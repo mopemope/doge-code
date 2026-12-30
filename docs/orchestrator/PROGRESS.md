@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-30 daemon の GitHub 公開（codex/daemon-github-delivery → develop）。ローカル CLI で cycle_check、--background、--publish、--pr-title、--ci-workflow、--require-job、--merge を明示。TUI 終了後も統合結果の push、PR 作成、CI 監視、失敗時の修正と再検証、マージ確認を続ける。[端末記録](github-delivery-screen.txt)。
+  - Linux、Rust 1.99.0、Git 2.98.0、gh 2.108.0。develop dae538b の隔離クローン、専用 DGC_STATE_ROOT、ローカル bare リモートと模擬 GitHub API を使用。実際の Claude Code 2.1.358 が Rust を変更し、codex-cli 0.180.0 が承認。模擬 CI 失敗後に Claude Code が専用スクリプトで失敗を再現し、修正してコミット。Codex の再承認、再テスト、同じブランチへの再 push、成功2回、模擬マージと bare の SHA 一致を確認。権限3件を個別確認し許可。TUI 再表示後に検証 daemon と tmux を停止。
+  - 独立レビューと再確認（計約5.5万トークン）で CI の PR 紐付け、再開、送信先 URL の固定と書き換え拒否、失敗に伴う後続スキップ、照会中の停止操作を修正。GitHub API の実際のフィールドは #247 で確認。
+  - workflow_ship の実プロセス試験と単体試験3件、tui:: 416件、tui-deps、rust（fmt、Clippy、1376件）、guidance 40件成功。模擬 CI で再起動後も同じ PR を監視し完了することを確認。macOS 未実施。
+
 - 2026-12-30 daemon 開発サイクル（codex/daemon-development-cycle → develop）。G の Cycle または TOML の cycle_check と --background で有効化。TUI 終了後もタスクごとに指定テスト、別プロバイダーによるレビュー、元の担当による修正、再検証を実行。承認後に依存先を起動し、全件承認後に別 worktree で統合して同じテストを実行。[端末記録](development-cycle-screen.txt)。
   - Linux、Rust 1.99.0、Git 2.98.0。develop 2354e65 の隔離クローンに検証専用の Rust ファイル2本と rustc --test の cycle スクリプトを追加。専用 DGC_STATE_ROOT と tmux の TUI で Claude Code 2.1.358 と codex-cli 0.180.0 を並列起動し TUI を終了。Claude Code の2回の書き込み要求を内容確認後に個別許可。
   - Claude Code は Codex の切り上げ除算を承認。Codex が Claude Code の上限値の誤り（8のところ9）を指摘し、元の Claude Code が修正と境界値テストをコミット。再検証後 Codex が承認。スクリプトは各初回、修正後、統合後の計4回成功。両 HEAD の取り込みと元ブランチ不変、TUI 再表示で完了2件・修正1回、daemon 再起動後の状態一致と保留権限0を確認。検証 daemon と tmux を停止し一時領域を削除。
@@ -417,6 +422,8 @@
 | M15 | [delivery watch / show](../../README.md#following-github-delivery) | 合成 gh 応答で同一 PR の base 不一致、再実行、キャンセル、指摘、整理候補を検証。実際の #227 のマージ後 SHA で成功6件と設定によるスキップ1件を照合 |
 
 ## 決定事項
+
+- 公開はワークフロー定義だけから有効にしない。明示された GitHub 宛先・ジョブ・マージ権限を起動時に固定する。CI 修正は先頭の担当プロファイルで失敗 SHA から最大2回。データとして渡すのは指定ジョブ名で、外部のログやレビュー本文は自動転送しない。マージ条件は対象 PR の全必須ジョブと全体の成功、未解決のレビューなし、30秒以上離した2回の確認。リモート操作の応答が不明な場合は再照合する。マージ後の push CI は別途確認する。
 
 - 開発サイクルは agent のみのグラフで明示的に有効化。信頼済みテスト名を起動設定に含め、担当ターン、スナップショット、検証結果、レビュー ID を再確認する。修正はタスクごとに最大2回。同一状態で同じ失敗が続く場合、配送結果不明、競合、統合検証失敗では停止する。権限回答とスクリプト信頼は自動化しない。統合はローカルの専用 worktree まで。通常のワークフローと前景の手動ゲートは維持する。
 

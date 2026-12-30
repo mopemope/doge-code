@@ -462,7 +462,22 @@ impl Board {
         } else {
             "↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back"
         }));
-        if self.state["integration"]["status"] == "merge_unavailable" {
+        let delivery = &self.state["delivery"];
+        if delivery.is_object()
+            && delivery["status"] != "local"
+            && delivery["status"] != "repairing"
+        {
+            lines.push(label(format!(
+                "GitHub {} #{} · {} · repairs {}  {}",
+                field(&delivery["repo"]),
+                delivery["pr"]
+                    .as_u64()
+                    .map_or_else(|| "-".to_owned(), |n| n.to_string()),
+                field(&delivery["status"]),
+                delivery["repairs"],
+                field(&delivery["detail"])
+            )));
+        } else if self.state["integration"]["status"] == "merge_unavailable" {
             lines.push(hint(
                 "Integration blocked · check Git conflicts and start a new workflow",
             ));

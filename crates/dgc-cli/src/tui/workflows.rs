@@ -412,6 +412,9 @@ impl Board {
                 } else if key.key == Key::Enter && rows.is_some_and(|r| !r.is_empty()) {
                     return Ok(Navigation::Step);
                 } else if c == Some('g') && !self.automatic() {
+                    if self.state["delivery"].is_object() {
+                        return Err("Use the original CLI delivery options to re-arm publication");
+                    }
                     if !self.supported
                         || self.state["phase"] != "active"
                         || self.state["complete"] == true

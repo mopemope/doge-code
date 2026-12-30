@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Driver {
-    prompts: Vec<Option<String>>,
+    pub(super) prompts: Vec<Option<String>>,
     pub(super) binding: String,
-    receipts: Vec<Option<(RunId, AttemptId)>>,
+    pub(super) receipts: Vec<Option<(RunId, AttemptId)>>,
 }
 
 impl Flow {
-    fn binding(
+    pub(super) fn binding(
         &self,
         agents: &AgentManager,
         prompts: &[Option<String>],
@@ -57,6 +57,12 @@ impl Flow {
         hash.update(bytes);
         if let Some(cycle) = &self.cycle {
             hash.update(cycle.check.as_bytes());
+        }
+        if let Some(d) = &self.delivery {
+            hash.update(
+                serde_json::to_vec(&(&d.target, &d.repairs))
+                    .map_err(|_| invalid("invalid delivery settings"))?,
+            );
         }
         Ok(format!("{:x}", hash.finalize()))
     }
@@ -262,13 +268,25 @@ impl Runs {
                 .map_err(unavailable)?
                 .filter(|f| f.id == id && f.phase == "active" && f.driver.is_some())
                 .ok_or_else(|| invalid("workflow state unavailable"))?;
-            self.drive_once(&mut f, &mut active).await.map(drop)
+            let state = self.drive_once(&mut f, &mut active).await?;
+            Ok((f, state))
         }
         .await;
-        if result.is_err() {
-            active.remove(id);
+        let (mut f, state) = match result {
+            Err(e) => {
+                active.remove(id);
+                return Err(e);
+            }
+            Ok(pair) => pair,
+        };
+        drop(active);
+        if f.delivery.is_some()
+            && state["integration"]["status"] == "passed"
+            && state["reason"] == "running"
+        {
+            self.ship_tick(&mut f, &state).await?;
         }
-        result
+        Ok(())
     }
 
     pub(super) async fn drive_once(

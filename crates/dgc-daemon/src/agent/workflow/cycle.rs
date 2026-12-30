@@ -51,6 +51,11 @@ impl Cycle {
             merge_unavailable: false,
         })
     }
+    pub(super) fn add_repair(&mut self) {
+        self.workspace = None;
+        self.tested = false;
+        self.tasks.push(Progress::default());
+    }
     pub(super) fn rearm(&mut self) {
         self.merge_unavailable = false;
     }
@@ -436,8 +441,20 @@ impl Runs {
             .ok_or_else(|| invalid("missing origin"))?
             .base_commit;
         // Object creation has no externally visible checkout or ref to recover.
-        let Ok(head) = self.combine(&f.project, base.clone(), &heads).await else {
-            return Ok(None);
+        let (head, branch) = if let Some(previous) = f.repair_base(ids.len() - 1) {
+            let head = &heads[ids.len() - 1].1;
+            if head == previous {
+                return Ok(None);
+            }
+            (
+                head.clone(),
+                format!("dgc/integration-{}", ids[ids.len() - 1]),
+            )
+        } else {
+            let Ok(head) = self.combine(&f.project, base.clone(), &heads).await else {
+                return Ok(None);
+            };
+            (head, format!("dgc/integration-{}", ids[0]))
         };
         // Re-read proofs after Git work. No source index or ref is updated.
         for (i, id) in ids.iter().enumerate() {
@@ -460,7 +477,7 @@ impl Runs {
                 project_id: f.project.clone(),
                 isolation: Isolation::Worktree,
                 base_ref: Some(head.clone()),
-                branch: Some(format!("dgc/integration-{}", ids[0])),
+                branch: Some(branch),
                 slug: None,
             })
             .await?;

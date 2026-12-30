@@ -11,6 +11,25 @@ use serde_json::{Value, json};
 
 use std::{path::PathBuf, process::ExitCode};
 
+#[derive(clap::Args)]
+pub struct Publication {
+    /// Publish the tested integration to this exact GitHub OWNER/REPO.
+    #[arg(long,requires_all=["background","pr_title","ci_workflow","require_job","merge"])]
+    publish: Option<String>,
+    /// Explicitly authorize a merge after two green CI observations.
+    #[arg(long, requires = "publish")]
+    merge: bool,
+    #[arg(long, requires = "publish")]
+    pr_title: Option<String>,
+    #[arg(long, requires = "publish")]
+    pr_body_file: Option<PathBuf>,
+    #[arg(long, requires = "publish")]
+    ci_workflow: Option<String>,
+    /// Required pull_request job, repeat for every job that must pass.
+    #[arg(long, requires = "publish")]
+    require_job: Vec<String>,
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     Ls,
@@ -77,6 +96,8 @@ pub enum Command {
         /// Save prompts and advance agent steps in the daemon across restarts.
         #[arg(long, conflicts_with_all=["dry_run","start_checks","resolve","confirm"])]
         background: bool,
+        #[command(flatten)]
+        delivery: Box<Publication>,
         /// Show ordered steps without contacting the daemon.
         #[arg(long)]
         dry_run: bool,
@@ -172,6 +193,26 @@ fn display(r: &Value, json: bool) -> CliResult<()> {
             } else if r["auto_stop"].is_string() {
                 write_line!("auto-advance stopped  {}", field(r, "auto_stop"))?;
             }
+            let d = &r["delivery"];
+            if d.is_object() {
+                write_line!(
+                    "github  {}  {}  {}  {}  repairs {}  {}",
+                    field(d, "repo"),
+                    field(d, "status"),
+                    field(d, "branch"),
+                    field(d, "head"),
+                    d["repairs"],
+                    field(d, "detail")
+                )?;
+                if let Some(pr) = d["pr"].as_u64() {
+                    write_line!(
+                        "  https://github.com/{}/pull/{}  merge {}",
+                        field(d, "repo"),
+                        pr,
+                        field(d, "merge")
+                    )?;
+                }
+            }
             if let Some(check) = r["cycle_check"].as_str() {
                 write_line!(
                     "cycle  {}  {}  {}",
@@ -235,11 +276,20 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         check,
         timeout,
         background,
+        delivery,
         dry_run,
     } = command
     else {
         return control(command, json).await;
     };
+    let Publication {
+        publish,
+        merge,
+        pr_title,
+        pr_body_file,
+        ci_workflow,
+        require_job,
+    } = *delivery;
     if !valid(&name) || !valid(&request_id) {
         return Err("use 1..64 letters, digits, _ or - for workflow and request names".into());
     }
@@ -247,6 +297,9 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         toml::from_str(&std::fs::read_to_string(file)?).map_err(|_| "invalid workflow TOML")?;
     let plan = file.workflows.remove(&name).ok_or("unknown workflow")?;
     let steps = order(&plan, prompt.as_deref())?;
+    if publish.is_some() && plan.cycle_check.is_none() {
+        return Err("--publish requires cycle_check".into());
+    }
     if confirm
         .iter()
         .any(|c| !steps.iter().any(|s| s.require_user && &s.name == c))
@@ -278,7 +331,18 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         if !background {
             return Err("cycle_check requires --background".into());
         }
-        request["action"] = json!("cycle");
+        if let Some(repo) = publish {
+            let body = match pr_body_file {
+                Some(file) => std::fs::read_to_string(file)?,
+                None => format!(
+                    "Development cycle {name}.{request_id}. Local verification and independent review completed. CI repairs may follow on this branch."
+                ),
+            };
+            request["action"] = json!("ship");
+            request["publish"] = json!({"repo":repo,"title":pr_title,"body":body,"workflow":ci_workflow,"jobs":require_job,"merge":merge});
+        } else {
+            request["action"] = json!("cycle");
+        }
     } else if background {
         request["action"] = json!("drive");
     }
