@@ -16,6 +16,19 @@ use crate::output;
 
 #[derive(Subcommand)]
 pub enum WorkspaceCommand {
+    /// Open an existing local file with VISUAL, EDITOR or vi.
+    Edit {
+        id: WorkspaceId,
+        file: String,
+        #[arg(long)]
+        editor: Option<std::path::PathBuf>,
+    },
+    /// Start a local interactive shell or a new tmux window.
+    Terminal {
+        id: WorkspaceId,
+        #[arg(long)]
+        tmux: bool,
+    },
     /// Create a workspace: the project directory, or a new git worktree.
     Create {
         /// Project to create the workspace in.
@@ -64,6 +77,56 @@ pub enum WorkspaceCommand {
 pub async fn run(command: WorkspaceCommand, json: bool) -> CliResult<ExitCode> {
     let mut client = connect().await?;
     match command {
+        WorkspaceCommand::Edit { ref id, .. } | WorkspaceCommand::Terminal { ref id, .. } => {
+            use crate::tui::files;
+            use std::io::IsTerminal;
+            if json || crate::endpoint::remote() {
+                return Err("use a local client without --json".into());
+            }
+            let ws = lookup(&mut client, id)
+                .await?
+                .filter(|w| {
+                    w.id == *id
+                        && w.state == dgc_protocol::model::WorkspaceState::Active
+                        && w.path.is_absolute()
+                        && !w.path.is_symlink()
+                        && w.path.is_dir()
+                })
+                .ok_or("active local workspace required")?;
+            let mut cmd = match command {
+                WorkspaceCommand::Edit { file, editor, .. } => {
+                    files::regular(&ws.path, &file).map_err(|_| "need a regular workspace file")?;
+                    let exe = match editor {
+                        Some(p) => files::executable(p.as_os_str())?,
+                        None => files::editor()?,
+                    };
+                    let mut cmd = tokio::process::Command::new(exe);
+                    cmd.arg(ws.path.join(file));
+                    cmd
+                }
+                WorkspaceCommand::Terminal { tmux: true, .. } => {
+                    files::tmux(&ws.path, None).await?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                _ => {
+                    if !std::io::stdin().is_terminal() {
+                        return Err("need an interactive terminal".into());
+                    }
+                    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+                    let mut cmd = tokio::process::Command::new(files::executable(&shell)?);
+                    cmd.arg("-i");
+                    cmd
+                }
+            };
+            for (k, _) in std::env::vars_os() {
+                if dgc_protocol::is_git_repository_env(k.as_encoded_bytes()) {
+                    cmd.env_remove(k);
+                }
+            }
+            if !cmd.current_dir(&ws.path).status().await?.success() {
+                return Err("workspace program failed".into());
+            }
+        }
         WorkspaceCommand::Create {
             project,
             worktree,

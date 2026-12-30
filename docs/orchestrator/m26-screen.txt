@@ -1,0 +1,246 @@
+Linux tmux 156x24 / synthetic Claude in a temporary Git checkout / empty lines omitted
+begin with needs_verification
+keys ('f',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle      ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││[8] state: stopped   │Files · filter · Enter open · ^R up · /                               │                     │
+│                                      ││                     │› dgc.json                                                            │                     │
+│                                      ││                     │  foo.txt                                                             │                     │
+│                                      ││                     │  sample.png                                                          │                     │
+│                                      ││                     │  ▸ src/                                                              │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+keys ('Down', 'Down', 'Down', 'Enter')
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      ││                     ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││                     │Files · filter · Enter open · ^R up · /src/                           │                     │
+│                                      ││                     │› lib.rs                                                              │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+keys ('Enter',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle      ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││[8] state: stopped   │Tab mark · ^G quote · ^R files · ^E edit · src/lib.rs                 │                     │
+│                                      ││                     │›     1  pub fn height() -> usize {                                   │                     │
+│                                      ││                     │      2      let size = 42;                                           │                     │
+│                                      ││                     │      3      size                                                     │                     │
+│                                      ││                     │      4  }                                                            │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+keys ('let',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      ││                     ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││                     │Tab mark · ^G quote · ^R files · ^E edit · src/lib.rs                 │                     │
+│                                      ││                     │> let                                                                 │                     │
+│                                      ││                     │›     2      let size = 42;                                           │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+keys ('Tab', 'Down')
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle      ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││[8] state: stopped   │Tab mark · ^G quote · ^R files · ^E edit · src/lib.rs                 │                     │
+│                                      ││                     │      1  pub fn height() -> usize {                                   │                     │
+│                                      ││                     ││     2      let size = 42;                                           │                     │
+│                                      ││                     │›     3      size                                                     │                     │
+│                                      ││                     │      4  }                                                            │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││> press i to type to the selected agent                                                                           │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+keys ('C-g',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││> >     size                                                                                                      │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Added to draft. Review before sending.  │  Enter send  Tab mode  PgUp/PgDn scroll  Esc b
+keys ('Escape',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││> >     size                                                                                                      │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Added to draft. Review before sending.  │  ↑↓ move  ? commands  Enter open  i type  ! at
+keys ('f',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle      ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││[8] state: stopped   │Files · filter · Enter open · ^R up · /                               │                     │
+│                                      ││                     │› dgc.json                                                            │                     │
+│                                      ││                     │  foo.txt                                                             │                     │
+│                                      ││                     │  sample.png                                                          │                     │
+│                                      ││                     │  ▸ src/                                                              │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││> >     size                                                                                                      │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Added to draft. Review before sending.
+keys ('png', 'Enter')
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      ││                     ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││                     │Ctrl-G add image path · Ctrl-R files                                  │                     │
+│                                      ││                     │› sample.png · PNG · 17 bytes                                         │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││> >     size                                                                                                      │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Added to draft. Review before sending.
+keys ('C-g',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││  >     size                                                                                                      │
+│                                      ││> Please inspect this workspace image (PNG · 17 bytes): "sample.png"                                              │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Added to draft. Review before sending.  │  Enter send  Tab mode  PgUp/PgDn scroll  Esc b
+keys ('Escape',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││  >     size                                                                                                      │
+│                                      ││> Please inspect this workspace image (PNG · 17 bytes): "sample.png"                                              │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Added to draft. Review before sending.  │  ↑↓ move  ? commands  Enter open  i type  ! at
+keys ('f',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle      ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││[8] state: stopped   │Files · filter · Enter open · ^R up · /                               │                     │
+│                                      ││                     │› dgc.json                                                            │                     │
+│                                      ││                     │  foo.txt                                                             │                     │
+│                                      ││                     │  sample.png                                                          │                     │
+│                                      ││                     │  ▸ src/                                                              │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││  >     size                                                                                                      │
+│                                      ││> Please inspect this workspace image (PNG · 17 bytes): "sample.png"                                              │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Added to draft. Review before sending.
+keys ('lib', 'Enter')
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle      ┌Development · Esc close───────────────────────────────────────────────┐                     │
+│                                      ││[8] state: stopped   │Tab mark · ^G quote · ^R files · ^E edit · src/lib.rs                 │                     │
+│                                      ││                     │›     1  pub fn height() -> usize {                                   │                     │
+│                                      ││                     │      2      let size = 42;                                           │                     │
+│                                      ││                     │      3      size                                                     │                     │
+│                                      ││                     │      4  }                                                            │                     │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││  >     size                                                                                                      │
+│                                      ││> Please inspect this workspace image (PNG · 17 bytes): "sample.png"                                              │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0
+keys ('C-e',)
+┌ dgc ─────────────────────────────────┐┌ agt_…4abf99 claude stopped Fix foo · dgc/task_01a2c5dd776c7064a8b296a57dee09dd ──────────────────────────────────┐
+│▾ repo                                ││[1] state: starting                                                                                               │
+│  ▾ ws dgc/task_01a2c5dd776c7064a8b29…││[2] user (queue): Fix foo                                                                                         │
+│    ■ claude Fix foo                  ││[3] turn started                                                                                                  │
+│                                      ││[4] state: running                                                                                                │
+│                                      ││[5] assistant: pong                                                                                               │
+│                                      ││[6] turn completed (succeeded)                                                                                    │
+│                                      ││[7] state: idle                                                                                                   │
+│                                      ││[8] state: stopped                                                                                                │
+│                                      │┌ send: queue│steer│interrupt → agt_…4abf99 Fix foo ───────────────────────────────────────────────────────────────┐
+│                                      ││  Excerpt from src/lib.rs:2-3                                                                                     │
+│                                      ││  >     let size = 42;                                                                                            │
+│                                      ││  >     size                                                                                                      │
+│                                      ││> Please inspect this workspace image (PNG · 17 bytes): "sample.png"                                              │
+daemon ok · 1 agents · pending: approvals 0  questions 0  plans 0 · Opened tmux window  │  ↑↓ move  ? commands  Enter open  i type  ! attention  n agent  B
+tmux opened the selected path with the fake editor
+keys ('T',)
+-sh-5.3$
+tmux terminal opened in task worktree; no prompt sent
+daemon stopped

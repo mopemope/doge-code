@@ -1,6 +1,7 @@
 //! Small tree actions. Bind targets at open time, including filtered results.
 use super::{
     Effect, RequestTag,
+    files::{self, Page},
     input::{Key, KeyInput, LineEditor},
     state::{AppState, Dialog, NodeId},
 };
@@ -17,6 +18,8 @@ const ACTIONS: &[(char, &str)] = &[
     ('/', "Search tasks"),
     ('D', "Diff and checks · v verify · C/L review"),
     ('l', "Script output"),
+    ('T', "Open workspace terminal in tmux"),
+    ('f', "Workspace files and excerpts"),
     ('g', "Fold tool calls"),
     ('B', "Browse runs"),
     ('!', "Attention"),
@@ -35,6 +38,7 @@ pub(super) enum Action {
     Task(ProjectId),
     Logs(WorkspaceId),
     Results(Vec<String>),
+    Files(Page),
     Search(Vec<(AgentId, String)>),
     Palette(Option<NodeId>),
 }
@@ -44,6 +48,9 @@ pub struct Desk {
     pub(super) input: LineEditor,
     pub(super) selected: usize,
     pub(super) offset: usize,
+    pub(super) target: Option<files::Target>,
+    pub(super) anchor: Option<usize>,
+    pub(super) folder: String,
     pub(super) claude: bool,
     pub(super) pending: Option<RunId>,
     pub(super) notice: Option<String>,
@@ -55,14 +62,21 @@ impl Desk {
             input: Default::default(),
             selected: 0,
             offset: 0,
+            target: None,
+            anchor: None,
+            folder: String::new(),
             claude: false,
             pending: None,
             notice: None,
         }
     }
     pub(super) fn editor(&mut self) -> Option<&mut LineEditor> {
-        (self.pending.is_none() && !matches!(self.action, Action::Results(_)))
-            .then_some(&mut self.input)
+        (self.pending.is_none()
+            && !matches!(
+                self.action,
+                Action::Results(_) | Action::Files(Page::Image(..))
+            ))
+        .then_some(&mut self.input)
     }
     pub(super) fn rows(&self) -> Vec<(usize, String)> {
         let query = self.input.text().to_lowercase();
@@ -80,6 +94,35 @@ impl Desk {
                 .filter(|(_, (_, s))| include(s))
                 .map(|(i, (k, s))| (i, format!("{k}  {s}")))
                 .collect(),
+            Action::Files(Page::Opened) => vec![],
+            Action::Files(Page::Paths(paths)) => {
+                let mut previous = None;
+                paths
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        let name = s.strip_prefix(&self.folder)?;
+                        if !query.is_empty() {
+                            return include(name).then(|| (i, name.to_owned()));
+                        }
+                        if let Some((child, _)) = name.split_once('/') {
+                            if previous == Some(child) {
+                                return None;
+                            }
+                            previous = Some(child);
+                            return Some((i, format!("▸ {child}/")));
+                        }
+                        Some((i, name.to_owned()))
+                    })
+                    .collect()
+            }
+            Action::Files(Page::Code { lines, .. }) => lines
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| include(s))
+                .map(|(i, s)| (i, format!("{:5}  {}", i + 1, escape_line(s))))
+                .collect(),
+            Action::Files(Page::Image(path, details)) => vec![(0, format!("{path} · {details}"))],
             Action::Results(lines) => lines.iter().cloned().enumerate().collect(),
             _ => vec![],
         }
@@ -92,7 +135,15 @@ impl Desk {
                 if self.claude { "Claude" } else { "Codex" }
             ),
             Action::Logs(_) => "Script output · type script name".into(),
-            Action::Results(_) => "Script output · ↑↓ PgUp/PgDn · ←→ columns".into(),
+            Action::Files(Page::Opened) => "Open tmux window".into(),
+            Action::Files(Page::Paths(_)) => {
+                format!("Files · filter · Enter open · ^R up · /{}", self.folder)
+            }
+            Action::Files(Page::Code { path, .. }) => {
+                format!("Tab mark · ^G quote · ^R files · ^E edit · {path}")
+            }
+            Action::Files(Page::Image(..)) => "Ctrl-G add image path · Ctrl-R files".into(),
+            Action::Results(_) => "Script output · Enter path:line · ←→ columns".into(),
             Action::Search(_) => "Search by agent title, ID or branch".into(),
             Action::Palette(_) => "Commands · filter and select".into(),
         }
@@ -100,6 +151,12 @@ impl Desk {
 }
 
 pub(super) fn key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
+    if key.key != Key::Esc
+        && matches!(&state.dialog,Some(Dialog::Desk(form)) if matches!(form.action,Action::Files(_)|Action::Results(_))&&form.target.as_ref().is_some_and(|target|!target.current(state)))
+    {
+        state.set_error("Selection changed. Reopen files.".into());
+        return;
+    }
     let Some(Dialog::Desk(form)) = &mut state.dialog else {
         return;
     };
@@ -112,7 +169,54 @@ pub(super) fn key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     }
     let rows = form.rows();
     match key.key {
-        Key::Left | Key::Right if matches!(form.action, Action::Results(_)) => {
+        Key::Char('g')
+            if key.ctrl
+                && !key.alt
+                && matches!(
+                    form.action,
+                    Action::Files(Page::Code { .. } | Page::Image(..))
+                ) =>
+        {
+            if let Some((idx, _)) = rows.get(form.selected) {
+                files::enter(state, *idx, fx);
+            }
+        }
+        Key::Char('e')
+            if key.ctrl && !key.alt && matches!(form.action, Action::Files(Page::Code { .. })) =>
+        {
+            if let Action::Files(Page::Code { path, .. }) = &form.action {
+                files::request(form, files::ReadRequest::Tmux(Some(path.clone())), fx)
+            }
+        }
+        Key::Char('r') if key.ctrl && matches!(form.action, Action::Files(_)) => {
+            if matches!(form.action, Action::Files(Page::Paths(_))) && !form.folder.is_empty() {
+                form.folder = form
+                    .folder
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .map(|(p, _)| format!("{p}/"))
+                    .unwrap_or_default();
+                form.input.take();
+                form.selected = 0;
+                form.offset = 0;
+            } else {
+                files::request(form, files::ReadRequest::List, fx)
+            }
+        }
+        Key::Tab if matches!(form.action, Action::Files(Page::Code { .. })) => {
+            if form.input.is_empty() {
+                form.anchor = if form.anchor.is_some() {
+                    None
+                } else {
+                    rows.get(form.selected).map(|r| r.0)
+                };
+            } else if let Some(row) = rows.get(form.selected) {
+                form.selected = row.0;
+                form.input.take();
+                form.anchor = Some(row.0);
+            }
+        }
+        Key::Left | Key::Right if matches!(form.action, Action::Results(_) | Action::Files(_)) => {
             form.offset = if key.key == Key::Left {
                 form.offset.saturating_sub(1)
             } else {
@@ -138,6 +242,13 @@ pub(super) fn key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
             let text = form.input.text();
             let token = RunId::generate();
             let (method, params) = match &form.action {
+                Action::Files(Page::Paths(_)) | Action::Results(_) => {
+                    if let Some((idx, _)) = rows.get(form.selected) {
+                        files::enter(state, *idx, fx);
+                    }
+                    return;
+                }
+                Action::Files(_) => return,
                 Action::Search(all) => {
                     if let Some((i, _)) = rows.get(form.selected) {
                         let id = all[*i].0.clone();
@@ -188,6 +299,8 @@ pub(super) fn key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
             if let Some(input) = form.editor() {
                 input.handle(&key);
                 form.selected = 0;
+                form.offset = 0;
+                form.anchor = None;
             }
         }
     }

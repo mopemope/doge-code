@@ -375,6 +375,38 @@ chosen provider. It starts a fresh session with the original check
 names, default permissions and dirty capture off. Both actions support
 `--dry-run`. Review the fork prompt before omitting that flag.
 
+### Workspace files and terminal
+
+In the local tree, select an agent and press `f`. Browse directories
+with Enter or type a case-insensitive substring to search paths under
+the current directory. Ctrl-R goes up or returns from a file to the list.
+The list uses Git's tracked and non-ignored new paths (20,000 paths,
+1 MiB total). Select an existing regular file, without symlinks.
+For script output, press `l`, enter the script name and press Enter on
+a diagnostic with a relative `path:line[:column]` without spaces.
+
+- Read UTF-8 text up to 256 KiB and 8,192 lines with line numbers and
+  basic coloring for comments and declarations. Type to filter lines.
+  Use Up/Down or PgUp/PgDn, and Left/Right for long rows.
+- Tab marks a line and clears the filter. Move to the other end of the
+  range and press Ctrl-G to append an excerpt (up to 16 KiB) to that
+  agent's draft. Without a mark it quotes one line. Tab again unmarks.
+  Review the draft before pressing Enter to send.
+- For a PNG, JPEG or WebP signature, Ctrl-G adds a workspace path
+  reference. The provider needs a suitable tool and permission to read
+  the image at that path. The reference can change with the file.
+  No image bytes are embedded or uploaded by dgc.
+- Inside tmux, `T` in the tree opens a shell window at the workspace.
+  Ctrl-E in the text viewer opens that file in a new editor window.
+  tmux paths containing `#` or `;` are unsupported. Esc closes the viewer.
+
+The CLI also supports `dgc workspace edit WS src/lib.rs --editor vi`,
+`dgc workspace terminal WS` (interactive shell) and
+`dgc workspace terminal WS --tmux`. Editors default to VISUAL, then
+EDITOR, then vi. Set these to a single executable name or absolute path.
+These local programs run as you, outside daemon supervision.
+[Terminal recording](docs/orchestrator/m26-screen.txt).
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
@@ -2132,6 +2164,8 @@ can probe an unconfigured provider with `--version`.
 - **M24** Development in the TUI.
 
 - **M25** Turn checkpoints and forks.
+
+- **M26** Workspace files and terminal.
 
 ## License
 
