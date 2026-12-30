@@ -167,6 +167,11 @@ pub(super) async fn run_actor(
             .filter(|b| b.worktree_run)
             .map(|b| (b.attempt.clone(), None))
     });
+    let checkpoints = tracked.is_some()
+        && agent
+            .labels
+            .get("dgc.checkpoints")
+            .is_some_and(|v| v == "true");
     let result = if let Some((attempt, resume_id)) = tracked {
         let store = shared.store.clone();
         let observe = move |id: &dgc_protocol::ids::AgentId, spawn| {
@@ -234,6 +239,7 @@ pub(super) async fn run_actor(
         }
     };
     let mut actor = Actor {
+        checkpoints,
         before: None,
         history: None,
         // Independent reviewers own no run slot, but their first answer must
@@ -403,6 +409,7 @@ fn end_turn(
 const OUTCOME_WRITE_FAILED: &str = "could not record turn outcome; review required before resuming";
 
 struct Actor {
+    checkpoints: bool,
     before: Option<Option<TurnSnapshot>>,
     history: Option<TurnChange>,
     independent_review: bool,
@@ -431,7 +438,8 @@ impl Actor {
             .store
             .get_workspace(&self.agent.workspace_id)
             .ok()??;
-        super::review::turn_snapshot(&ws).await
+        let enabled = ws.owned && self.checkpoints;
+        super::review::turn_snapshot(&ws, enabled).await
     }
 
     fn save_change(&self, change: TurnChange) {

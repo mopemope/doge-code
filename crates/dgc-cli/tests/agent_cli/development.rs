@@ -748,3 +748,176 @@ fn m23_codex_resume_can_finish_after_repair() {
     assert_eq!(result["reason"], "complete", "{result}");
     assert_eq!(result["observed_output_tokens"], 12);
 }
+
+#[test]
+fn m25_restore_and_fork_preserve_source() {
+    let a = AgentEnv::new("claude_turn", None);
+    parallel_project(&a);
+    let repo = a.env.dir.path().join("parallel");
+    fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+    fs::write(repo.join("base"), "initial\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "initial"]);
+    let wrap = a.env.dir.path().join("bin/claude");
+    let original = fs::read_to_string(&wrap).unwrap();
+    fs::write(
+        &wrap,
+        original.replace(
+            "DGC_FAKE_TIMEOUT_MS",
+            r#"{ IFS= read -r init && printf '%s\n' "$init"
+IFS= read -r msg || exit 1
+echo staged >base
+git add base
+echo work >base
+echo fresh >new
+echo private >ignored
+printf '%s\n' "$msg"
+cat
+} | DGC_FAKE_TIMEOUT_MS"#,
+        ),
+    )
+    .unwrap();
+    let s = json(
+        &a.env
+            .command(&[
+                "--json",
+                "dev",
+                "--checkpoints",
+                "--provider",
+                "claude",
+                "first input",
+            ])
+            .current_dir(repo)
+            .output()
+            .unwrap(),
+    );
+    let task = s["task_id"].as_str().unwrap();
+    parallel_wait(&a, s["run_id"].as_str().unwrap(), &["succeeded"]);
+    fs::write(&wrap, original).unwrap();
+    let path = PathBuf::from(
+        stdout(&a.run(&["workspace", "path", s["workspace_id"].as_str().unwrap()])).trim(),
+    );
+    let history = || json(&a.run(&["--json", "task", "checkpoints", task]));
+    let h = history();
+    let turn = h["turns"][0]["turn_id"].as_str().unwrap();
+    let before = json(&a.run(&[
+        "--json",
+        "task",
+        "restore",
+        task,
+        "--turn",
+        turn,
+        "--before",
+        "--dry-run",
+    ]));
+    assert_eq!(before["base"], s["base"]);
+    let source = path.join("new");
+    fs::write(&source, "later").unwrap();
+    assert_success(&a.run(&["task", "send", task, "later prompt"]));
+    a.run(&["task", "wait", task, "--timeout", "10s"]);
+    let h = history();
+    assert_eq!(h["turns"][1]["turn_id"], turn);
+    assert!(h["turns"][0]["after"]["checkpoint"].is_string(), "{h}");
+    let patch = json(&a.run(&["--json", "task", "diff", task, "--turn", turn]))["patch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        patch.contains("+fresh")
+            && patch.contains("+work")
+            && !patch.contains("private")
+            && !patch.contains("later")
+            && !patch.contains("staged"),
+        "{patch}"
+    );
+    let preview = json(&a.run(&[
+        "--json",
+        "task",
+        "restore",
+        task,
+        "--turn",
+        turn,
+        "--dry-run",
+    ]));
+    assert!(preview["path"].is_null());
+    let ws = json(&a.run(&["--json", "task", "restore", task, "--turn", turn]));
+    let dest = PathBuf::from(ws["path"].as_str().unwrap());
+    assert_ne!(dest, path);
+    assert_eq!(fs::read_to_string(dest.join("new")).unwrap(), "fresh\n");
+    assert_eq!(fs::read_to_string(dest.join("base")).unwrap(), "work\n");
+    assert!(!dest.join("ignored").exists());
+    assert_eq!(fs::read_to_string(source).unwrap(), "later");
+    git(&path, &["diff", "--cached", "--exit-code", "--", "new"]);
+    let fork = [
+        "--json",
+        "task",
+        "fork",
+        task,
+        "--turn",
+        turn,
+        "--provider",
+        "claude",
+        "continue",
+    ];
+    let mut preview = fork.to_vec();
+    preview.push("--dry-run");
+    let prompt = json(&a.run(&preview))["prompt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        prompt.contains("first input")
+            && prompt.contains("pong")
+            && !prompt.contains("later prompt")
+    );
+    let f = json(&a.run(&fork));
+    assert_ne!(s["workspace_id"], f["workspace_id"]);
+    assert_eq!(f["base"], ws["base_ref"]);
+    parallel_wait(&a, f["run_id"].as_str().unwrap(), &["succeeded"]);
+    git(&path, &["rm", "-q", "--cached", "-f", "base"]);
+    fs::write(path.join(".gitignore"), "ignored\nbase\n").unwrap();
+    fs::write(path.join("base"), "private local copy").unwrap();
+    assert_success(&a.run(&["task", "send", task, "remove"]));
+    a.run(&["task", "wait", task, "--timeout", "10s"]);
+    let latest = history();
+    let id = latest["turns"][0]["turn_id"].as_str().unwrap();
+    assert_ne!(id, turn);
+    assert_ne!(id, h["turns"][0]["turn_id"]);
+    let clean = json(&a.run(&["--json", "task", "restore", task, "--turn", id]));
+    assert!(
+        !Path::new(clean["path"].as_str().unwrap())
+            .join("base")
+            .exists()
+    );
+    git(
+        &path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},module", s["base"].as_str().unwrap()),
+        ],
+    );
+    fs::create_dir(path.join("module")).unwrap();
+    assert_success(&a.run(&["task", "send", task, "with submodule"]));
+    a.run(&["task", "wait", task, "--timeout", "10s"]);
+    let last = history();
+    assert_eq!(last["turns"][1]["turn_id"], id);
+    assert!(last["turns"][0]["after"]["snapshot"].is_string());
+    assert!(last["turns"][0]["after"]["checkpoint"].is_null());
+}
+
+#[test]
+fn m25_dirty_without_opt_in_is_not_recoverable() {
+    let (a, s, path) = drive_setup("true");
+    fs::write(path.join("new"), "untouched").unwrap();
+    let task = s["task_id"].as_str().unwrap();
+    assert_success(&a.run(&["task", "send", task, "next"]));
+    a.run(&["task", "wait", task, "--timeout", "10s"]);
+    let history = json(&a.run(&["--json", "task", "history", task]));
+    let turn = history["turns"][0]["turn_id"].as_str().unwrap();
+    assert_eq!(history["turns"][1]["turn_id"], s["latest_turn"]);
+    assert!(history["turns"][0]["after"]["checkpoint"].is_null());
+    let out = a.run(&["task", "restore", task, "--turn", turn]);
+    assert!(!out.status.success() && stderr(&out).contains("checkpoint missing"));
+}

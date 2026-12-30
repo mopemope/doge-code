@@ -198,6 +198,9 @@ pub struct ReviewRequest {
 /// not authorship. Missing data must never be interpreted as a clean tree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnSnapshot {
+    /// Git object in the originating project. May have expired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
     pub base: String,
     pub head: String,
     pub snapshot: Option<String>,

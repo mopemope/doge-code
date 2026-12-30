@@ -80,7 +80,7 @@ pub enum Command {
     },
 }
 
-async fn git(dir: &Path, args: &[&str]) -> CliResult<String> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> CliResult<String> {
     let mut command = tokio::process::Command::new("git");
     for (key, _) in std::env::vars_os() {
         if dgc_protocol::is_git_repository_env(key.as_encoded_bytes()) {

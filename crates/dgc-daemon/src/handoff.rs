@@ -204,9 +204,37 @@ pub(crate) async fn capture_git(
     args: &[&str],
     limit: usize,
 ) -> Result<Vec<u8>, String> {
+    capture_index(cwd, None, command, args, limit).await
+}
+
+pub(crate) async fn capture_index(
+    cwd: &Path,
+    index: Option<&Path>,
+    command: &str,
+    args: &[&str],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let kind = |error: io::Error| error.kind().to_string();
     let mut child = local_command("git", cwd)
         .configure(|git| {
+            if let Some(index) = index {
+                git.env("GIT_INDEX_FILE", index)
+                    .env("GIT_AUTHOR_NAME", "dgc")
+                    .env("GIT_AUTHOR_EMAIL", "checkpoint@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "dgc")
+                    .env("GIT_COMMITTER_EMAIL", "checkpoint@example.invalid")
+                    .args([
+                        "--no-replace-objects",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "core.splitIndex=false",
+                        "-c",
+                        "commit.gpgSign=false",
+                        "-c",
+                        "core.sparseCheckout=false",
+                    ]);
+            }
             git.args([
                 "--no-pager",
                 "--no-optional-locks",
