@@ -752,9 +752,49 @@ ASCII letters, digits, underscores and hyphens. Unknown dependencies and
 cycles fail before launch. Dry runs only check the local plan and its order.
 
 Each profile step has its own worktree. Commit changes before dependent
-agents start. A `ready` step can still fail Git checks when you advance it.
-If two prerequisites conflict, dgc leaves both worktrees intact. You can
-merge one prerequisite's commit into the other stopped, clean worktree.
+agents start. For a new dependent profile step, `workflow show`, `wait` and
+`run` rehearse the merge of the committed heads. Git may write temporary
+objects. The probe leaves source branches, indexes and worktrees intact.
+An unavailable prerequisite or merge blocks advancement. For a conflict,
+inspect the step's `conflicts` and `conflict_count` in JSON or the paths
+under the step in text output. A blocked merge makes `run` exit 5.
+
+For example, suppose the existing `combine` workflow has a `join` step
+depending on two conflicting profile steps. Repeat its original command
+with a resolver and a check.
+
+```sh
+dgc workflow show combine.ticket42
+dgc workflow run combine --file workflow.toml --project "$PROJECT" \
+  --base main --request-id ticket42 --resolve join --provider codex \
+  --check check --timeout 15m
+```
+
+- Choose `claude` or `codex`. A dedicated one-turn agent edits a separate
+  worktree containing conflict markers. Inspect `resolver` for its run,
+  agent, workspace, attempt and check. Exit 4 means a permission is pending.
+  Review it separately and repeat the command. The foreground wait defaults
+  to 15 minutes. Exit 124 stops waiting and leaves submitted work intact.
+- After the agent succeeds and stops, dgc requires unstaged edits confined
+  to the conflicting paths, without markers or mode changes. Automatic
+  resolution supports at most 32 regular UTF-8 text files up to 1 MiB each
+  and 8 KiB of path names. Handle unsupported conflicts manually.
+- dgc runs the named script (default `check`) from a trusted `dgc.json`.
+  For `review_script_trust`, inspect `dgc script trust --workspace WS` in
+  the resolver workspace before retrying. For `check_failed`, fix the
+  checkout or explicitly retry the same snapshot with
+  `dgc review verify AGENT SCRIPT --snapshot HASH`. For a failed agent,
+  use `workflow retry` with the step name and the resolver's failed attempt
+  ID after shutdown. Then repeat the same `--resolve` command.
+- Exit 5 means the target could not advance. Only a passing check on the
+  current snapshot, unchanged prerequisites and satisfied gates allow the
+  dependent step to start. Exit 0 acknowledges its reservation. Look for
+  `resolved_by` on the step. Its worktree starts at a merge of the source
+  heads without the marker commit in its history. Repeat the ordinary
+  workflow command for later steps. `show` and `wait` never launch work.
+
+For manual recovery, merge one prerequisite's commit into the other
+stopped, clean worktree.
 Resolve the conflicts there, review the result and commit the merge.
 Check `workflow show` for other steps that depend on the head you changed.
 If dgc already reserved a Run against its old commit, even one still

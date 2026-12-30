@@ -220,6 +220,7 @@ fn validate_branch_text(branch: &str) -> Result<(), WorkspaceError> {
 // --- git -------------------------------------------------------------------
 
 struct GitOutput {
+    code: Option<i32>,
     success: bool,
     stdout: String,
     stderr: String,
@@ -276,6 +277,7 @@ async fn run_process(
 
     match timeout(limit, child.wait_with_output()).await {
         Ok(Ok(output)) => Ok(GitOutput {
+            code: output.status.code(),
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -406,6 +408,15 @@ pub(crate) async fn integration_commit(
     {
         return Err(fail());
     }
+    merge_commit(path, tree, base, head).await
+}
+
+async fn merge_commit(
+    path: &Path,
+    tree: &str,
+    base: &str,
+    head: &str,
+) -> Result<String, WorkspaceError> {
     let commit = git(
         path,
         &[
@@ -425,7 +436,9 @@ pub(crate) async fn integration_commit(
     )
     .await?;
     if !commit.success {
-        return Err(fail());
+        return Err(WorkspaceError::InvalidState(
+            "Git could not create the merge commit".into(),
+        ));
     }
     resolve_commit(path, commit.stdout.trim()).await
 }
@@ -1274,6 +1287,74 @@ fn repo_key(project: &Project) -> String {
     let skip = uuid.chars().count().saturating_sub(REPO_KEY_ID_CHARS);
     let short: String = uuid.chars().skip(skip).collect();
     format!("{base}-{short}")
+}
+
+/// Rehearse the ordered merge without touching an index, ref or checkout.
+/// Exit 1 is a conflict, other non-zero statuses are operational failures.
+pub(crate) async fn conflict_tree(
+    path: &Path,
+    mut left: String,
+    heads: &[(dgc_protocol::ids::AttemptId, String)],
+    prepare: bool,
+) -> Result<Option<(String, Vec<String>)>, WorkspaceError> {
+    let error = || WorkspaceError::InvalidState("cannot inspect workflow merge".into());
+    let mut files = std::collections::BTreeSet::new();
+    for (index, (_, right)) in heads.iter().enumerate() {
+        if &left == right {
+            continue;
+        }
+        if git(
+            path,
+            &[os("merge-base"), os("--is-ancestor"), os(&left), os(right)],
+        )
+        .await?
+        .success
+        {
+            left = right.clone();
+            continue;
+        }
+        let result = git(
+            path,
+            &[
+                os("merge-tree"),
+                os("--write-tree"),
+                os("--name-only"),
+                os("-z"),
+                os("--no-messages"),
+                os(&left),
+                os(right),
+            ],
+        )
+        .await?;
+        let mut fields = result.stdout.split_terminator('\0');
+        let tree = fields.next().ok_or_else(error)?;
+        if !matches!(tree.len(), 40 | 64) || !tree.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(error());
+        }
+        match result.code {
+            Some(0) => (),
+            Some(1) => {
+                let mut found = false;
+                for file in fields.take_while(|s| !s.is_empty()) {
+                    if file.contains('\u{fffd}') || file.len() > 4096 {
+                        return Ok(Some((left, vec![])));
+                    }
+                    files.insert(file.to_owned());
+                    found = true;
+                }
+                if !found {
+                    // A directory conflict need not have individual paths.
+                    return Ok(Some((left, vec![])));
+                }
+            }
+            _ => return Err(error()),
+        }
+        if index + 1 == heads.len() && (!prepare || files.is_empty()) {
+            break;
+        }
+        left = merge_commit(path, tree, &left, right).await?;
+    }
+    Ok((!files.is_empty()).then(|| (left, files.into_iter().collect())))
 }
 
 #[cfg(test)]

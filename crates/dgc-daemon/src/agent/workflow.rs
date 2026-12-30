@@ -1,5 +1,6 @@
 //! Only explicit advancement may submit work. Prompt bytes remain in the run
 //! ledger, whose deterministic request keys also recover a lost workflow reply.
+mod resolution;
 use super::{integration, ledger::unavailable, runs::Runs};
 use dgc_protocol::{
     event::TurnOutcome,
@@ -10,6 +11,7 @@ use dgc_protocol::{
     rpc::{INVALID_STATE, RpcError},
     run::{AttemptStatus, Run, RunAction, StartRun},
 };
+use resolution::{Conflict, Resolve};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -70,6 +72,8 @@ pub(super) enum Action {
         start_checks: bool,
         #[serde(default)]
         continuous: bool,
+        #[serde(default)]
+        resolve: Option<Resolve>,
     },
 }
 fn invalid(s: &str) -> RpcError {
@@ -88,8 +92,12 @@ struct Input {
     prompts: Vec<Option<String>>,
     confirm: Vec<String>,
     start_checks: bool,
+    resolve: Option<Resolve>,
 }
 impl Flow {
+    fn resolver_key(&self, index: usize) -> String {
+        format!("resolve.{}.{index}", self.id)
+    }
     fn key(&self, index: usize) -> String {
         format!("workflow.{}.{index}", self.id)
     }
@@ -144,6 +152,7 @@ impl Flow {
     }
 }
 pub(super) enum Gate {
+    Resolution(resolution::Verified),
     Integration(RunId, WorkspaceId, Vec<String>),
     Snapshot(RunId, dgc_protocol::ids::AgentId, String, Option<String>),
 }
@@ -151,19 +160,23 @@ impl Runs {
     pub(super) async fn recheck_gates(
         &self,
         gates: &[Gate],
-        p: &StartRun,
+        request: &str,
+        project: &ProjectId,
+        deps: &[RunId],
         heads: &[(AttemptId, String)],
     ) -> Result<(), RpcError> {
-        let mut checked = false;
         for gate in gates {
             let ok = match gate {
-                Gate::Integration(run, ws, required) if p.depends_on.contains(run) => {
-                    self.integration_gate(run, &p.project_id, required)
+                Gate::Resolution(result) if result.request == request => {
+                    result.current(self, heads).await?
+                }
+                Gate::Integration(run, ws, required) if deps.contains(run) => {
+                    self.integration_gate(run, project, required)
                         .await?
                         .as_ref()
                         == Some(ws)
                 }
-                Gate::Snapshot(run, agent, snapshot, script) if p.depends_on.contains(run) => {
+                Gate::Snapshot(run, agent, snapshot, script) if deps.contains(run) => {
                     let report = self
                         .review_status(AgentIdParams { id: agent.clone() })
                         .await?;
@@ -182,9 +195,8 @@ impl Runs {
             if !ok {
                 return Err(invalid("workflow evidence changed"));
             }
-            checked = true;
         }
-        if checked && self.prerequisites(&p.project_id, &p.depends_on).await? != heads {
+        if self.prerequisites(project, deps).await? != heads {
             return Err(invalid("workflow prerequisite changed"));
         }
         Ok(())
@@ -209,7 +221,7 @@ impl Runs {
     pub(super) async fn workflow(&self, action: Action) -> Result<Value, RpcError> {
         let store = &self.agents.shared.store;
         let id = match &action {
-            Action::Capabilities => return Ok(json!({"guarded_turns":true})),
+            Action::Capabilities => return Ok(json!({"guarded_turns":true,"resolution":true})),
             Action::List => {
                 return Ok(
                     json!({"workflows":store.workflows().map_err(unavailable)?.iter().map(|f|json!({"id":f.id,"project":f.project,"phase":f.phase,"steps":f.steps.len()})).collect::<Vec<_>>()}),
@@ -240,9 +252,23 @@ impl Runs {
             confirm,
             start_checks,
             continuous,
+            resolve,
         } = action
         {
+            if let Some(r) = &resolve {
+                integration::validate(std::slice::from_ref(&r.check))?;
+                if saved.is_none()
+                    || continuous
+                    || start_checks
+                    || !steps.iter().any(|s| {
+                        s.name == r.step && s.profile.is_some() && !s.depends_on.is_empty()
+                    })
+                {
+                    return Err(invalid("resolve an existing dependent workflow step"));
+                }
+            }
             let input = Input {
+                resolve,
                 prompts,
                 confirm,
                 start_checks,
@@ -305,12 +331,18 @@ impl Runs {
                 let row = report["steps"]
                     .as_array()
                     .and_then(|rows| {
-                        rows.iter().find(|s| {
-                            s["name"] == step
-                                && s["eligible"] != false
-                                && s["status"] == "failed"
-                                && s["attempt_id"] == json!(attempt)
-                        })
+                        rows.iter()
+                            .find(|s| s["name"] == step && s["eligible"] != false)
+                            .map(|s| {
+                                if s["status"] == "resolution_failed" {
+                                    &s["resolver"]
+                                } else {
+                                    s
+                                }
+                            })
+                            .filter(|s| {
+                                s["status"] == "failed" && s["attempt_id"] == json!(attempt)
+                            })
                     })
                     .ok_or_else(|| invalid("expected current failed workflow attempt"))?;
                 let id = serde_json::from_value(row["run_id"].clone())
@@ -408,7 +440,46 @@ impl Runs {
             }
             let key = f.key(i);
             if let Some(provider) = s.provider.filter(|_| s.profile.is_some()) {
-                let id = if let Some(input) = &input {
+                let request = input.as_ref().and_then(|v| v.resolve.as_ref());
+                let active = input
+                    .as_ref()
+                    .filter(|_| request.is_none_or(|r| r.step == s.name));
+                let existing = records.iter().find(|r| r.request_id == key);
+                let resolver_key = f.resolver_key(i);
+                let resolver = records.iter().find(|r| r.request_id == resolver_key);
+                if let Some(record) = existing {
+                    let resolved_by = record.origin.as_ref().and_then(|o| o.resolved_by.as_ref());
+                    if let Some(req) = active.and(request) {
+                        let r = resolver
+                            .filter(|r| resolved_by == Some(&r.id))
+                            .ok_or_else(|| invalid("step already submitted without resolution"))?;
+                        resolution::check_request(r, req)?;
+                    }
+                }
+                if !deps.is_empty() && existing.is_none() {
+                    let ctx = Conflict {
+                        flow: f,
+                        index: i,
+                        pinned: &pinned,
+                        deps: &deps,
+                        resolver,
+                        request: active.and(request),
+                        gates: &gates,
+                    };
+                    let result = self.conflict(ctx, &mut row).await?;
+                    let clean = row["status"] == "ready";
+                    if active.is_none()
+                        || (request.is_some() && result.is_none())
+                        || (!clean && request.is_none())
+                    {
+                        rows.push(row);
+                        continue;
+                    }
+                    if let Some(gate) = result {
+                        gates.push(gate);
+                    }
+                }
+                let id = if let Some(input) = active {
                     self.reserve(
                         StartRun {
                             development: None,
@@ -478,6 +549,9 @@ impl Runs {
                     .page(Some(id.clone()), false)?
                     .run
                     .ok_or_else(|| invalid("workflow run missing"))?;
+                if let Some(resolver) = &run.origin.resolved_by {
+                    row["resolved_by"] = json!(resolver);
+                }
                 if i == 0 {
                     pinned = run.origin.base_commit;
                 }
@@ -622,7 +696,9 @@ impl Runs {
             "complete"
         } else if has("waiting_permission") {
             "waiting_permission"
-        } else if has("failed") {
+        } else if has("conflict") || has("manual_conflict") {
+            "conflict"
+        } else if has("failed") || has("resolution_failed") {
             "failed"
         } else if has("interrupted") {
             "interrupted"
@@ -635,6 +711,8 @@ impl Runs {
             "stopping",
             "awaiting_stop",
             "verification_started",
+            "resolving",
+            "verifying",
         ]
         .into_iter()
         .any(has)

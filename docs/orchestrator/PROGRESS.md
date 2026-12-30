@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-30 workflow の競合可視化と解決後の自動再開（codex/workflow-resolution → develop）。CLI の show / wait / run で競合パスと解決担当の ID を表示し、run --resolve STEP --provider claude|codex で対象の依存ステップを検証後に予約する。解決担当の失敗は workflow retry の対象。予約元は RunOrigin.resolved_by に記録。
+  - Linux、Rust 1.99.0、Git 2.98.0。doge-code の develop 61cb192 の隔離クローンと専用 DGC_STATE_ROOT で3回検証。Claude Code 2.1.358 と codex-cli 0.180.0 が monitor.rs の同じ位置に any と all のテストを並列追加。両方を個別コミット後に conflict を検出。専用 worktree の解決担当は順に Codex、Claude、Codex。Claude の Edit は内容を確認して個別に許可。権限待ちから同じ操作で再開。
+  - 隔離先で信頼した validate_join が両テストの存在と verify.sh test parallel_conflict_ の成功を確認、続いて Claude が自動起動して両テストの内容を確認。3回とも complete。修正版で依存元2件を直接の親に持つこと、元の作業ツリーが clean なことを確認。最終版で daemon 再起動後の再実行も同一 ID、合計12 Run のまま、保留権限0。別チェック名での再実行を拒否。
+  - 独立レビューと再確認（概算6.2万トークン）で失敗後の再試行、手動統合と解決済み予約の区別、検証条件の固定、列挙できない競合、Git 処理の時間制限、未解決指摘の再照合、表示の修正を確認。workflow_resolution は当初 ready で失敗、修正後成功。workflow 7件、milestone_integration_conflict 1件、rust 1330件、guidance 40件成功。macOS 未実施。
+
 - 2026-12-30 同一ファイルの競合解決と依存タスクの順次統合（codex/workflow-conflict-recovery → develop）。Linux、Rust 1.99.0、Git 2.98.0、Claude Code 2.1.358、codex-cli 0.180.0。doge-code の develop 770884f をローカルに隔離クローンし、専用 DGC_STATE_ROOT で検証。
   - runs wait の JSON だけではタスクと作業ツリーを特定できなかった。workflow の並列2ステップで Claude が task_id、Codex が workspace_id を monitor.rs の同一行に追加。実行は約20秒重複。未コミット時と競合時に後続の予約が拒否され、元の両作業ツリーは変更なし。
   - 停止済みの片方の作業ツリーで Git マージを開始し、Codex が競合を解決。両方の ID と既存フィールドを確認して2親のマージコミットを作成。daemon 再起動後、同じ request ID で再開。Codex が回帰テストを追加し、コミット後に Claude が README を更新。各段階で先行コミットの祖先関係とツリーの一致を確認。編集申請は個別に許可。
@@ -390,6 +395,8 @@
 | M15 | [delivery watch / show](../../README.md#following-github-delivery) | 合成 gh 応答で同一 PR の base 不一致、再実行、キャンセル、指摘、整理候補を検証。実際の #227 のマージ後 SHA で成功6件と設定によるスキップ1件を照合 |
 
 ## 決定事項
+
+- workflow の競合検査は Git の一時オブジェクトを使い、元の ref と作業ツリーを更新しない。明示した --resolve の前景処理に限り、解決用 worktree 内の競合パスだけを一時 index に取り込み、信頼済みチェックと同一のスナップショットを再確認する。競合マーカーを含む作業コミットは後続履歴に含めない。権限の承認やスクリプトの信頼は自動化しない。
 
 - M25 Git 用の一時 index をモード 0700 の固有ディレクトリで扱い、時間切れも含めてスコープ終了時に破棄するため、daemon で既存の tempfile を通常依存へ変更。未コミット内容の記録は dev --checkpoints を選んだ時のみ。ブランチと stash は動かさず、復元時だけ新規 worktree を作成。オブジェクトは Git の GC 対象。会話分岐は選択ターンの入力と成功回答を新セッションへ渡す。
 

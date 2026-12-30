@@ -767,3 +767,200 @@ fn m16_integration_needs_current_required_checks() {
     );
     assert_eq!(status(), false);
 }
+
+#[test]
+fn workflow_resolution_rechecks_before_advancing() {
+    let a = AgentEnv::new("claude_turn", None);
+    config(&a, "");
+    let project = parallel_project(&a);
+    let repo = a.env.dir.path().join("parallel");
+    fs::write(repo.join("same"), "base\n").unwrap();
+    fs::write(
+        repo.join("dgc.json"),
+        r#"{"version":1,"scripts":{"check":{"command":"if grep -qx mutate same; then echo combined > same; fi; grep -qx combined same"}}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base files"]);
+    let file = a.env.dir.path().join("steps.toml");
+    fs::write(
+        &file,
+        r#"
+[[workflows.test.steps]]
+name="left"
+profile="dev"
+prompt="one"
+[[workflows.test.steps]]
+name="right"
+profile="dev"
+prompt="two"
+[[workflows.test.steps]]
+name="join"
+profile="dev"
+prompt="both"
+depends_on=["left","right"]
+"#,
+    )
+    .unwrap();
+    let run = |resolve: bool, check: &str| {
+        let mut args = vec![
+            "workflow",
+            "run",
+            "test",
+            "--json",
+            "--file",
+            file.to_str().unwrap(),
+            "--project",
+            &project,
+            "--base",
+            "main",
+            "--request-id",
+            "resolve",
+        ];
+        if resolve {
+            args.extend([
+                "--resolve",
+                "join",
+                "--provider",
+                "claude",
+                "--check",
+                check,
+                "--timeout",
+                "15s",
+            ]);
+        }
+        a.run(&args)
+    };
+    let invoke = |resolve| run(resolve, "check");
+    let first = json(&invoke(false));
+    let checkout = |id: &str| {
+        let r = parallel_wait(&a, id, &["succeeded"]);
+        let t = &r["tasks"][0];
+        a.wait_state(
+            t["attempts"].as_array().unwrap().last().unwrap()["agent_id"]
+                .as_str()
+                .unwrap(),
+            "stopped",
+        );
+        PathBuf::from(
+            stdout(&a.run(&["workspace", "path", t["workspace_id"].as_str().unwrap()])).trim(),
+        )
+    };
+    let mut sources = Vec::new();
+    for i in 0..2 {
+        let path = checkout(first["steps"][i]["run_id"].as_str().unwrap());
+        fs::write(path.join("same"), format!("side{i}\n")).unwrap();
+        git(&path, &["commit", "-qam", "side"]);
+        sources.push(path);
+    }
+    let show = || json(&a.run(&["--json", "workflow", "show", "test.resolve"]));
+    let row = &show()["steps"][2];
+    assert_eq!(row["status"], "conflict");
+    assert_eq!(row["conflicts"], serde_json::json!(["same"]));
+    assert!(!invoke(false).status.success());
+    let switch = |fixture| {
+        write_wrapper(
+            &a.env.dir.path().join("bin"),
+            "claude",
+            CLAUDE_VERSION,
+            &scenario(fixture),
+        );
+    };
+    switch("claude_run_failed");
+    let failed = invoke(true);
+    assert_eq!(failed.status.code(), Some(5), "{failed:?}");
+    let failed_row = &show()["steps"][2];
+    assert_eq!(failed_row["status"], "resolution_failed");
+    let attempt = failed_row["resolver"]["attempt_id"].as_str().unwrap();
+    a.wait_state(
+        failed_row["resolver"]["agent_id"].as_str().unwrap(),
+        "stopped",
+    );
+    switch("claude_turn");
+    let retry = || a.run(&["workflow", "retry", "test.resolve", "join", attempt]);
+    assert_success(&retry());
+    assert!(!retry().status.success());
+    let blocked = invoke(true);
+    assert_eq!(blocked.status.code(), Some(5), "{blocked:?}");
+    let report: Value = serde_json::from_str(&stdout(&blocked)).unwrap();
+    let step = &report["steps"][2];
+    assert_eq!(step["status"], "unresolved", "{step}");
+    let resolver = &step["resolver"];
+    let path = checkout(resolver["run_id"].as_str().unwrap());
+    assert!(!run(true, "other").status.success());
+    let ws = resolver["workspace_id"].as_str().unwrap();
+    assert!(
+        fs::read_to_string(path.join("same"))
+            .unwrap()
+            .contains("<<<<<<<")
+    );
+    fs::write(path.join("same"), "combined\n").unwrap();
+    fs::write(path.join("extra"), "outside scope").unwrap();
+    assert_eq!(invoke(true).status.code(), Some(5));
+    fs::remove_file(path.join("extra")).unwrap();
+    assert_eq!(invoke(true).status.code(), Some(5));
+    assert_success(&a.run(&["script", "trust", "--workspace", ws, "--yes"]));
+    fs::write(path.join("same"), "mutate\n").unwrap();
+    let changed = invoke(true);
+    assert_eq!(changed.status.code(), Some(5), "{changed:?}");
+    assert!(
+        stdout(&changed).contains("resolution_changed"),
+        "{changed:?}"
+    );
+    fs::write(path.join("same"), "<<<<<<< partial\n").unwrap();
+    let partial = invoke(true);
+    assert_eq!(partial.status.code(), Some(5));
+    assert!(stdout(&partial).contains("unresolved"));
+    fs::write(path.join("same"), "wrong\n").unwrap();
+    let failed = invoke(true);
+    assert_eq!(failed.status.code(), Some(5), "{failed:?}");
+    assert!(stdout(&failed).contains("check_failed"));
+    assert_eq!(
+        json(&a.run(&["--json", "runs", "ls"]))["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    fs::write(path.join("same"), "combined\n").unwrap();
+    assert_success(&a.run(&["daemon", "stop"]));
+    let joined = json(&invoke(true));
+    let id = joined["steps"][2]["run_id"].as_str().unwrap();
+    let out = checkout(id);
+    assert_eq!(fs::read_to_string(out.join("same")).unwrap(), "combined\n");
+    assert_eq!(json(&invoke(true))["steps"][2]["run_id"], id);
+    assert_eq!(show()["complete"], true);
+    assert_eq!(show()["steps"][2]["resolved_by"], resolver["run_id"]);
+    assert_eq!(joined["steps"][2]["resolved_by"], resolver["run_id"]);
+    assert_eq!(json(&invoke(false))["steps"][2]["run_id"], id);
+    assert!(!run(true, "other").status.success());
+    let scratch = stdout(&git_output(&path, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        git_output(
+            &out,
+            &["merge-base", "--is-ancestor", scratch.trim(), "HEAD"]
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    for (i, src) in sources.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(src.join("same")).unwrap(),
+            format!("side{i}\n")
+        );
+        let parent = stdout(&git_output(src, &["rev-parse", "HEAD"]));
+        git(
+            &out,
+            &["merge-base", "--is-ancestor", parent.trim(), "HEAD"],
+        );
+        git(src, &["diff", "--exit-code", "HEAD"]);
+    }
+    git(
+        &sources[0],
+        &["commit", "--allow-empty", "-qm", "changed head"],
+    );
+    assert_eq!(show()["steps"][2]["stale_dependencies"], true);
+    assert!(!invoke(true).status.success());
+    assert_eq!(fs::read_to_string(repo.join("same")).unwrap(), "base\n");
+}

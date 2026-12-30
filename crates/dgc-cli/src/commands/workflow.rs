@@ -62,6 +62,18 @@ pub enum Command {
         /// Start missing checks from a previously trusted dgc.json.
         #[arg(long, conflicts_with = "dry_run")]
         start_checks: bool,
+        /// Resolve conflicts for a dependent step, verify and submit it.
+        #[arg(long, requires="provider", conflicts_with_all=["dry_run","start_checks"])]
+        resolve: Option<String>,
+        /// One-shot conflict resolver in a dedicated worktree.
+        #[arg(long, value_enum, requires = "resolve")]
+        provider: Option<super::agent::Provider>,
+        /// Trusted script for the resolved checkout (default: check).
+        #[arg(long, requires = "resolve")]
+        check: Option<String>,
+        /// Bound foreground resolution (default: 15m).
+        #[arg(long,requires="resolve",value_parser=super::monitor::duration)]
+        timeout: Option<std::time::Duration>,
         /// Show ordered steps without contacting the daemon.
         #[arg(long)]
         dry_run: bool,
@@ -200,7 +212,7 @@ async fn control(command: Command, json: bool) -> CliResult<ExitCode> {
                 Some("complete") => 0,
                 Some("failed") => 3,
                 Some("waiting_permission") => 4,
-                Some("needs_review") => 5,
+                Some("needs_review" | "conflict") => 5,
                 Some("interrupted" | "cancelled") => 6,
                 _ => 1,
             };
@@ -246,6 +258,29 @@ fn display(r: &Value, json: bool) -> CliResult<()> {
                     field(s, "agent_id"),
                     field(s, "attempt_id")
                 )?;
+                for path in s["conflicts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    write_line!("  conflict  {}", crate::output::escape_line(path))?;
+                }
+                if s["resolved_by"].is_string() {
+                    write_line!("  resolved by  {}", field(s, "resolved_by"))?;
+                }
+                if s["resolver"].is_object() {
+                    let a = &s["resolver"];
+                    write_line!(
+                        "  resolver  {}  {}  {}  {}  {}  check {}",
+                        field(a, "provider"),
+                        field(a, "run_id"),
+                        field(a, "agent_id"),
+                        field(a, "workspace_id"),
+                        field(a, "attempt_id"),
+                        field(a, "check")
+                    )?;
+                }
             }
         }
     }
@@ -261,6 +296,10 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         prompt,
         confirm,
         start_checks,
+        resolve,
+        provider,
+        check,
+        timeout,
         dry_run,
     } = command
     else {
@@ -310,7 +349,54 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         .iter()
         .map(|s| s.prompt.as_ref().or(prompt.as_ref()))
         .collect();
-    let result:Value=client.call(WORKFLOW,&json!({"action":"advance","id":format!("{name}.{request_id}"),"digest":digest,"project":project,"base":base,"steps":spec,"prompts":prompts,"confirm":confirm,"start_checks":start_checks})).await?;
-    display(&result, json)?;
-    Ok(ExitCode::SUCCESS)
+    let mut request = json!({"action":"advance","id":format!("{name}.{request_id}"),"digest":digest,"project":project,"base":base,"steps":spec,"prompts":prompts,"confirm":confirm,"start_checks":start_checks});
+    let Some(step) = resolve else {
+        let r: Value = client.call(WORKFLOW, &request).await?;
+        display(&r, json)?;
+        let blocked = r["steps"].as_array().is_some_and(|rows| {
+            rows.iter().any(|s| {
+                s["conflicts"].is_array()
+                    || s["status"] == "prerequisite_unavailable"
+                    || s["status"] == "merge_unavailable"
+            })
+        });
+        return Ok(ExitCode::from(if blocked { 5 } else { 0 }));
+    };
+    let capabilities: Value = client
+        .call(WORKFLOW, &json!({"action":"capabilities"}))
+        .await?;
+    if capabilities["resolution"] != true {
+        return Err("restart the daemon for conflict resolution".into());
+    }
+    let provider =
+        dgc_protocol::model::ProviderKind::from(provider.ok_or("missing resolver provider")?);
+    request["resolve"] =
+        json!({"step":step,"provider":provider,"check":check.unwrap_or_else(||"check".to_owned())});
+    let poll = async {
+        loop {
+            let r: Value = client.call(WORKFLOW, &request).await?;
+            let target = r["steps"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|s| s["name"] == step))
+                .ok_or("workflow step missing")?;
+            let code = match target["status"].as_str() {
+                Some("resolving" | "verifying") => {
+                    if target["resolver"]["snapshot"].is_string() {
+                        request["resolve"]["expected_snapshot"] =
+                            target["resolver"]["snapshot"].clone();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+                Some("waiting_permission") => 4,
+                _ if target["run_id"].is_string() && target["eligible"] != false => 0,
+                _ => 5,
+            };
+            display(&r, json)?;
+            return Ok(ExitCode::from(code));
+        }
+    };
+    tokio::time::timeout(timeout.unwrap_or(std::time::Duration::from_secs(900)), poll)
+        .await
+        .unwrap_or(Ok(ExitCode::from(124)))
 }

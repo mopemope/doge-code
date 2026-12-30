@@ -51,6 +51,9 @@ pub enum AttemptState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunOrigin {
+    /// Present only when this run consumed a verified conflict resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<RunId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

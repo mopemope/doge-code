@@ -644,7 +644,8 @@ impl Runs {
         {
             use sha2::{Digest, Sha256};
             let heads = self.prerequisites(&p.project_id, &p.depends_on).await?;
-            self.recheck_gates(gates, &p, &heads).await?;
+            self.recheck_gates(gates, &p.request_id, &p.project_id, &p.depends_on, &heads)
+                .await?;
             let bytes = serde_json::to_vec(&(digest, &heads))
                 .map_err(|_| invalid("cannot identify workflow prerequisites"))?;
             p.workflow_digest = Some(format!("{:x}", Sha256::digest(bytes)));
@@ -721,7 +722,15 @@ impl Runs {
             Some(heads) => heads,
             None => self.prerequisites(&p.project_id, &p.depends_on).await?,
         };
-        let base_commit = self.combine(&p.project_id, base_commit, &heads).await?;
+        let resolution = gates.iter().find_map(|g| match g {
+            super::workflow::Gate::Resolution(r) if r.request == p.request_id => Some(r),
+            _ => None,
+        });
+        let base_commit = if let Some(r) = resolution {
+            r.commit.clone()
+        } else {
+            self.combine(&p.project_id, base_commit, &heads).await?
+        };
         let shared = &self.agents.shared;
         let _guard = lock(&shared.ledger);
         if let Some(run) = shared
@@ -745,6 +754,7 @@ impl Runs {
             .collect();
         let mut run = AgentManager::new_run(&p.request_id, inputs);
         run.origin = Some(RunOrigin {
+            resolved_by: resolution.map(|r| r.run.clone()),
             development: p.development,
             depends_on: p.depends_on,
             profile: p.profile,

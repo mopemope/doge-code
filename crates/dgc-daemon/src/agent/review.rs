@@ -2,7 +2,7 @@
 mod diff;
 pub(super) use diff::capture;
 mod quality;
-pub(super) use quality::turn_snapshot;
+pub(super) use quality::{checkpoint, turn_snapshot};
 
 use super::{CreateOptions, runs::Runs};
 use crate::store::ReviewLink;
