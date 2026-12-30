@@ -347,6 +347,8 @@ pub struct StreamBuffer {
     agent_id: Option<AgentId>,
     lines: VecDeque<String>,
     last_seq: u64,
+    pub(super) active_tool: Option<(String, std::time::Instant)>,
+    pub(super) tool_lines: VecDeque<bool>,
     /// Lines scrolled up from the tail; 0 follows the tail.
     scroll: usize,
     loading: bool,
@@ -395,6 +397,8 @@ impl StreamBuffer {
         self.initial_tail = self.loading;
         self.agent_id = agent_id;
         self.lines.clear();
+        self.active_tool = None;
+        self.tool_lines.clear();
         self.last_seq = 0;
         self.scroll = 0;
         self.pending.clear();
@@ -413,13 +417,34 @@ impl StreamBuffer {
             return false;
         }
         self.last_seq = event.seq;
+        let tool = matches!(
+            event.kind,
+            EventKind::ToolCall { .. }
+                | EventKind::ToolResult {
+                    is_error: false,
+                    ..
+                }
+        );
+        match &event.kind {
+            EventKind::ToolCall { summary, .. } => {
+                self.active_tool = Some((escape_line(summary), std::time::Instant::now()))
+            }
+            EventKind::ToolResult { .. }
+            | EventKind::TurnCompleted { .. }
+            | EventKind::StateChanged {
+                state: AgentState::Stopped | AgentState::Failed,
+            } => self.active_tool = None,
+            _ => (),
+        }
         let before = self.lines.len();
         for line in event_line(event).split('\n') {
             self.lines.push_back(line.to_owned());
+            self.tool_lines.push_back(tool);
         }
         let added = self.lines.len() - before;
         while self.lines.len() > STREAM_CAP {
             self.lines.pop_front();
+            self.tool_lines.pop_front();
         }
         if self.scroll > 0 {
             // Keep the view where it is while new lines arrive below it.
@@ -888,6 +913,7 @@ pub enum PermissionNotice {
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    Desk(Box<super::desk::Desk>),
     /// Stable snapshot: live events cannot move the row under the cursor.
     Attention {
         rows: Vec<(Option<AgentId>, String)>,
@@ -1015,6 +1041,7 @@ pub(super) enum PermissionChange {
 
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub(super) fold_tools: bool,
     pub tree: Tree,
     pub focus: Focus,
     pub stream: StreamBuffer,
@@ -1048,6 +1075,7 @@ pub struct AppState {
     /// other clients have no live event).
     pub(super) ticks_since_snapshot: u32,
     /// The last sent message, restored into the input if sending fails.
+    pub(super) failed_drafts: HashMap<AgentId, Vec<String>>,
     pub(super) unsent: Option<(AgentId, String)>,
     /// The agent the input was opened on; messages go there, whatever the
     /// tree cursor does afterwards.
@@ -1063,6 +1091,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            fold_tools: false,
             tree: Tree::default(),
             focus: Focus::Tree,
             stream: StreamBuffer::default(),
@@ -1089,6 +1118,7 @@ impl Default for AppState {
             rate_limits: HashMap::new(),
             ticks_since_snapshot: 0,
             unsent: None,
+            failed_drafts: HashMap::new(),
             input_target: None,
             drafts: HashMap::new(),
             permission_log: Vec::new(),

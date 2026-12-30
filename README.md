@@ -317,6 +317,28 @@ to commit all staged changes then verify and review the clean checkout.
 Omit -m on an already clean branch. Finalize disables repairs, never pushes,
 and may leave a commit even when a later check fails. Inspect status before retrying.
 
+### Development in the TUI
+
+In the tree press `?` to filter commands, or `/` to search loaded agents
+by title, ID or branch. Up/Down selects, Enter opens and Esc closes.
+Use `P` with an absolute local path to register a project. Select the
+project and press `N` for one managed task on its committed HEAD with
+the default check. Tab switches Codex/Claude. Enter submits the prompt.
+Inspect runs with B before retrying an uncertain submission.
+
+On a stopped one-shot task, `i` then Enter in queue mode sends a
+one-turn follow-up bound to the current turn and snapshot. For ordinary
+stopped sessions use r. The stream title includes the branch. Use g
+to fold tool calls and non-error results. The timer for the latest
+tool starts when the event is displayed, including history reloads.
+D shows conversation and diff side by side when the right pane
+is at least 108 columns wide. File counts describe that patch page.
+Use v in D to verify. Back in the tree use l and enter the script name
+for its recent output. Reopen for fresh output.
+If a send fails while you type, Ctrl-Y in the original input swaps
+with the last failed draft. Empty the input to retrieve older failures.
+[Terminal recording](docs/orchestrator/m24-screen.txt).
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
@@ -2070,6 +2092,8 @@ can probe an unconfigured provider with `--version`.
 - **M22** adds [project operations](#project-operations).
 
 - **M23** Development readiness.
+
+- **M24** Development in the TUI.
 
 ## License
 

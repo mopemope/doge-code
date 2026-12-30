@@ -110,6 +110,16 @@ impl Pane {
                         .map(|text| Row { text, anchor: None })
                         .collect();
                     let d = report.diff;
+                    self.rows.push(Row {
+                        text: format!(
+                            "Files on page · {} committed · {} staged · {} unstaged · {} untracked",
+                            d.committed.matches("diff --git ").count(),
+                            d.staged.matches("diff --git ").count(),
+                            d.unstaged.matches("diff --git ").count(),
+                            d.untracked.len()
+                        ),
+                        anchor: None,
+                    });
                     self.untracked.clear();
                     self.rows.push(Row {
                         text: format!("Base {} → {}", escape_line(&d.base), escape_line(&d.head)),

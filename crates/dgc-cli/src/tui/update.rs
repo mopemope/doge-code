@@ -253,7 +253,11 @@ fn review_permission(state: &mut AppState, summary: PermissionSummary, fx: &mut 
     });
 }
 
-fn request_snapshot(state: &mut AppState, fx: &mut Vec<Effect>, refresh_after_pending: bool) {
+pub(super) fn request_snapshot(
+    state: &mut AppState,
+    fx: &mut Vec<Effect>,
+    refresh_after_pending: bool,
+) {
     if state.status.connection != ConnectionState::Connected {
         return;
     }
@@ -472,6 +476,33 @@ fn on_rpc_done(
     result: Result<serde_json::Value, String>,
     fx: &mut Vec<Effect>,
 ) {
+    if let RequestTag::Desk { token, method } = request {
+        super::desk::done(state, token, method, result, fx);
+        return;
+    }
+    if let RequestTag::PrepareFollowup { agent_id } = request {
+        let send = RequestTag::Send {
+            agent_id: agent_id.clone(),
+            behavior: SendBehavior::Queue,
+        };
+        if let Ok(status) = result
+            && status["agent_id"] == serde_json::json!(agent_id)
+            && status["latest_turn"].is_string()
+            && status["snapshot"].is_string()
+            && let Some((owner, text)) = &state.unsent
+            && owner == &agent_id
+        {
+            fx.push(Effect::Call{request:send,method:dgc_protocol::methods::REVIEW_SEND,
+                params:serde_json::json!({"agent_id":agent_id,"snapshot":status["snapshot"],"expected_turn":status["latest_turn"],"message":text,"notes":[]})});
+        } else {
+            on_rpc_error(
+                state,
+                send,
+                "Cannot continue this task. Check D or resume with r.".to_owned(),
+            );
+        }
+        return;
+    }
     if let RequestTag::Review { token, method } = request {
         if let Some(Dialog::Review(pane)) = &mut state.dialog {
             pane.done(token, method, result);
@@ -520,13 +551,20 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
         RequestTag::Send { agent_id, .. } => {
             if let Some((sent_to, text)) = state.unsent.take()
                 && sent_to == agent_id
-                && state.draft_is_empty(&agent_id)
                 && state
                     .tree
                     .agent(&agent_id)
                     .is_some_and(|a| a.state != AgentState::Archived)
             {
-                state.draft_mut(&agent_id).set_text(&text);
+                if state.draft_is_empty(&agent_id) {
+                    state.draft_mut(&agent_id).set_text(&text);
+                } else {
+                    state.failed_drafts.entry(agent_id).or_default().push(text);
+                    state.set_error(format!(
+                        "{message} · Ctrl-Y in original input recovers failed draft"
+                    ));
+                    return;
+                }
             }
         }
         RequestTag::PermissionDetail { permission_id } => {
@@ -552,7 +590,9 @@ fn on_rpc_error(state: &mut AppState, request: RequestTag, message: String) {
                 form.error = Some(message.clone());
             }
         }
-        RequestTag::Review { .. }
+        RequestTag::Desk { .. }
+        | RequestTag::PrepareFollowup { .. }
+        | RequestTag::Review { .. }
         | RequestTag::Runs { .. }
         | RequestTag::Interrupt { .. }
         | RequestTag::Resume { .. }
@@ -638,6 +678,8 @@ fn on_rpc_ok(
             // say it was accepted, or the user may send it again.
             if let Ok(outcome) = serde_json::from_value::<SendOutcome>(value["outcome"].clone()) {
                 state.set_notice(outcome_notice(outcome));
+            } else if value["sent"] == true {
+                state.set_notice("Follow-up sent");
             }
         }
         RequestTag::PermissionDetail { ref permission_id } => {
@@ -698,7 +740,9 @@ fn on_rpc_ok(
                 Err(_) => request_snapshot(state, fx, false),
             }
         }
-        RequestTag::Review { .. }
+        RequestTag::Desk { .. }
+        | RequestTag::PrepareFollowup { .. }
+        | RequestTag::Review { .. }
         | RequestTag::Runs { .. }
         | RequestTag::Interrupt { .. }
         | RequestTag::Resume { .. }
@@ -783,6 +827,12 @@ fn on_paste(state: &mut AppState, text: &str) {
                 form.mode_editor()
             }
             Some(Dialog::Handoff(_) | Dialog::Attention { .. }) => None,
+            Some(Dialog::Desk(form)) => {
+                if form.editor().is_some() {
+                    form.selected = 0;
+                }
+                form.editor()
+            }
             Some(Dialog::Review(pane)) => pane.editor(),
             Some(Dialog::Runs(browser)) => browser.editor(),
             Some(Dialog::NewAgent(form)) => form.editor_mut(),
@@ -845,8 +895,58 @@ fn tree_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     }
 }
 
-fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
+pub(super) fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
+    use super::desk::{Action, Desk};
     match c {
+        'g' => state.fold_tools = !state.fold_tools,
+        'N' | 'P' | '?' | '/' | 'l' => {
+            let action = match c {
+                '?' => Action::Palette(state.tree.cursor().cloned()),
+                '/' => Action::Search(
+                    state
+                        .tree
+                        .agents_in_order()
+                        .iter()
+                        .map(|a| {
+                            let branch = state
+                                .tree
+                                .workspace(&a.workspace_id)
+                                .and_then(|w| w.branch.as_deref())
+                                .unwrap_or("");
+                            (
+                                a.id.clone(),
+                                format!(
+                                    "{} · {} · {}",
+                                    escape_line(&a.title),
+                                    escape_line(branch),
+                                    a.id
+                                ),
+                            )
+                        })
+                        .collect(),
+                ),
+                'P' if !crate::endpoint::remote() => Action::Project,
+                'N' => {
+                    let Some(p) = cursor_project(state) else {
+                        state.set_error("Select project first".into());
+                        return;
+                    };
+                    Action::Task(p)
+                }
+                'l' => {
+                    let Some(w) = cursor_workspace(state) else {
+                        state.set_error("Select workspace first".into());
+                        return;
+                    };
+                    Action::Logs(w)
+                }
+                _ => {
+                    state.set_error("Project registration is local only".into());
+                    return;
+                }
+            };
+            state.open_dialog(Dialog::Desk(Box::new(Desk::new(action))));
+        }
         'z' => state.zoom = !state.zoom,
         'k' => move_cursor(state, -1),
         'j' => move_cursor(state, 1),
@@ -1147,6 +1247,18 @@ fn go_to_next_waiting_agent(state: &mut AppState, fx: &mut Vec<Effect>) {
 fn input_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     if key.ctrl && !key.alt {
         match key.key {
+            Key::Char('y') => {
+                if let Some(id) = state.input_target().map(|a| a.id.clone())
+                    && let Some(items) = state.failed_drafts.get_mut(&id)
+                    && let Some(previous) = items.pop()
+                {
+                    if !state.input.is_empty() {
+                        items.push(state.input.take());
+                    }
+                    state.input.set_text(&previous);
+                }
+                return;
+            }
             Key::Char('n') => {
                 state.input.newline();
                 return;
@@ -1190,6 +1302,28 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
         state.set_error("select an agent first".to_owned());
         return;
     };
+    if state.unsent.is_some() {
+        state.set_error("Waiting for previous send".into());
+        return;
+    }
+    if state
+        .input_target()
+        .is_some_and(|a| a.state == AgentState::Stopped && a.stop_when_idle)
+    {
+        if state.send_mode != SendBehavior::Queue {
+            state.set_error("Use queue for a one-turn follow-up".into());
+            return;
+        }
+        fx.push(Effect::Call {
+            request: RequestTag::PrepareFollowup {
+                agent_id: agent_id.clone(),
+            },
+            method: dgc_protocol::methods::REVIEW_STATUS,
+            params: serde_json::json!({"id":agent_id}),
+        });
+        state.unsent = Some((agent_id, state.input.take()));
+        return;
+    }
     let params = AgentSendParams {
         agent_id: agent_id.clone(),
         text: text.clone(),
@@ -1215,6 +1349,7 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
 
 fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match &state.dialog {
+        Some(Dialog::Desk(_)) => super::desk::key(state, key, fx),
         Some(Dialog::Attention { .. }) => {
             if let Some(Dialog::Attention { rows, selected, .. }) = &mut state.dialog {
                 match key.key {
@@ -1955,6 +2090,119 @@ mod tests {
             let generation = self.state.stream.generation();
             update(&mut self.state, page(agent, seqs, done, generation));
         }
+    }
+
+    #[test]
+    fn m24_palette_never_retargets() {
+        let mut f = Fixture::new();
+        f.select_a1();
+        press(&mut f.state, '?');
+        press_key(&mut f.state, Key::Down);
+        update(&mut f.state, AppEvent::Paste("Resume agent".into()));
+        f.state.tree.set_cursor(NodeId::Agent(f.a2.id));
+        let effects = press_key(&mut f.state, Key::Enter);
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::LoadHistory { .. }))
+        );
+        assert!(matches!(f.state.dialog, Some(Dialog::Desk(_))));
+    }
+
+    #[test]
+    fn m24_start_and_search() {
+        let mut f = Fixture::new();
+        press(&mut f.state, 'N');
+        assert!(update(&mut f.state, AppEvent::Paste("build".into())).is_empty());
+        let fx = press_key(&mut f.state, Key::Enter);
+        let Effect::Call { method, params, .. } = &fx[0] else {
+            panic!("missing call")
+        };
+        assert_eq!(*method, dgc_protocol::methods::RUN_START);
+        assert_eq!(params["tasks"], serde_json::json!(["build"]));
+        assert_eq!(params["development"]["checks"][0], "check");
+        assert!(press_key(&mut f.state, Key::Enter).is_empty());
+        press_key(&mut f.state, Key::Esc);
+        press(&mut f.state, '/');
+        type_text(&mut f.state, "second");
+        press_key(&mut f.state, Key::Enter);
+        assert_eq!(f.state.selected_agent_id(), Some(f.a2.id));
+    }
+
+    #[test]
+    fn m24_recover_during_followup() {
+        let mut f = Fixture::new();
+        f.a1.stop_when_idle = true;
+        f.a1.state = AgentState::Stopped;
+        f.snapshot_with(vec![]);
+        f.select_a1();
+        press(&mut f.state, 'i');
+        type_text(&mut f.state, "first");
+        let fx = press_key(&mut f.state, Key::Enter);
+        let Effect::Call { request, .. } = &fx[0] else {
+            panic!("missing")
+        };
+        type_text(&mut f.state, "second");
+        update(
+            &mut f.state,
+            AppEvent::RpcDone {
+                request: request.clone(),
+                result: Err("offline".into()),
+            },
+        );
+        assert_eq!(f.state.input.text(), "second");
+        key(&mut f.state, KeyInput::ctrl('y'));
+        assert_eq!(f.state.input.text(), "first");
+        key(&mut f.state, KeyInput::ctrl('y'));
+        assert_eq!(f.state.input.text(), "second");
+    }
+
+    #[test]
+    fn m24_followup_pins_turn_and_keeps_failed_draft() {
+        let mut f = Fixture::new();
+        f.a1.stop_when_idle = true;
+        f.a1.state = AgentState::Stopped;
+        f.snapshot_with(vec![]);
+        f.select_a1();
+        press(&mut f.state, 'i');
+        type_text(&mut f.state, "more");
+        let fx = press_key(&mut f.state, Key::Enter);
+        let Effect::Call {
+            request, method, ..
+        } = &fx[0]
+        else {
+            panic!("missing call")
+        };
+        assert_eq!(*method, dgc_protocol::methods::REVIEW_STATUS);
+        let turn = dgc_protocol::ids::TurnId::generate();
+        let fx = update(
+            &mut f.state,
+            AppEvent::RpcDone {
+                request: request.clone(),
+                result: Ok(
+                    serde_json::json!({"agent_id":f.a1.id,"latest_turn":turn,"snapshot":"first"}),
+                ),
+            },
+        );
+        let Effect::Call {
+            request,
+            method,
+            params,
+        } = &fx[0]
+        else {
+            panic!("missing call")
+        };
+        assert_eq!(*method, dgc_protocol::methods::REVIEW_SEND);
+        assert_eq!(params["expected_turn"], serde_json::json!(turn));
+        assert_eq!(params["snapshot"], "first");
+        update(
+            &mut f.state,
+            AppEvent::RpcDone {
+                request: request.clone(),
+                result: Err("changed".into()),
+            },
+        );
+        assert_eq!(f.state.input.text(), "more");
     }
 
     fn tick(state: &mut AppState, times: usize) {
