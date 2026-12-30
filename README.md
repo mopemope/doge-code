@@ -339,6 +339,42 @@ If a send fails while you type, Ctrl-Y in the original input swaps
 with the last failed draft. Empty the input to retrieve older failures.
 [Terminal recording](docs/orchestrator/m24-screen.txt).
 
+### Turn checkpoints and forks
+
+```sh
+dgc dev --checkpoints "Add a parser"
+dgc task checkpoints TASK
+dgc task diff TASK --turn TURN
+dgc task restore TASK --turn TURN --before --dry-run
+dgc task restore TASK --turn TURN
+dgc task fork TASK --turn TURN --provider claude --dry-run "Try a different approach"
+```
+
+The latest attempt retains up to 24 turn records, newest first. Clean
+boundaries can use HEAD. For dirty worktrees, opt in at creation with
+`--checkpoints`. This stores working file contents, **including new,
+non-ignored files**, in the project's Git object database. Check ignore
+rules and private files first. The temporary index leaves the real index
+alone. Staging boundaries are not saved. No branch, stash or tag pins
+these commits. Git garbage collection can expire them. Keep important
+work on a branch. Inspect checkpoint ancestry before publishing a fork
+or restoration since a push can publish its earlier contents too.
+
+Capture is best effort within the turn observation deadline. Large
+or incomplete changes, special index flags, tracked ignored files or
+submodules can prevent dirty capture. A missing boundary is never
+silently replaced with the current files. Local diff shows the change
+during the turn (up to 64 KiB). Replace refs are unsupported.
+
+Restore makes a fresh managed worktree at the end of the turn. Add
+`--before` for the starting state. The original remains untouched.
+Fork creates a separate development task from the result. It passes
+only the selected successful turn's user messages and assistant answer
+(up to 16 KiB each in retained events) plus your continuation to the
+chosen provider. It starts a fresh session with the original check
+names, default permissions and dirty capture off. Both actions support
+`--dry-run`. Review the fork prompt before omitting that flag.
+
 ## Daemon
 
 `dgc daemon {run [--detach] | start | stop | status}`:
@@ -2094,6 +2130,8 @@ can probe an unconfigured provider with `--version`.
 - **M23** Development readiness.
 
 - **M24** Development in the TUI.
+
+- **M25** Turn checkpoints and forks.
 
 ## License
 

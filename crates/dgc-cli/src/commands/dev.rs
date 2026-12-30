@@ -1,4 +1,5 @@
 //! Development tasks share the persistent run ledger, including retry identity.
+mod checkpoints;
 mod drive;
 use super::{CliResult, agent::Provider, connect, stdout::write_line};
 use crate::output::{escape_json_line, escape_line};
@@ -16,6 +17,9 @@ use std::{process::ExitCode, time::Duration};
 
 #[derive(clap::Args)]
 pub struct Dev {
+    /// Capture dirty files including non-ignored new files as local Git objects.
+    #[arg(long)]
+    checkpoints: bool,
     #[arg(long, value_enum)]
     provider: Option<Provider>,
     #[arg(long)]
@@ -43,6 +47,32 @@ pub struct Dev {
 
 #[derive(clap::Subcommand)]
 pub enum Task {
+    /// Inspect retained turn boundaries for this attempt.
+    Checkpoints {
+        id: TaskId,
+    },
+    /// Show the historical patch, independent of later edits.
+    Diff(checkpoints::Point),
+    /// Recover to a separate worktree only.
+    Restore {
+        #[command(flatten)]
+        point: checkpoints::Point,
+        /// Restore the input state instead of the result.
+        #[arg(long)]
+        before: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Start a new development task with the selected turn's context.
+    Fork {
+        #[command(flatten)]
+        point: checkpoints::Point,
+        #[arg(long, value_enum)]
+        provider: Provider,
+        #[arg(long)]
+        dry_run: bool,
+        message: String,
+    },
     /// Run verification, independent review and bounded fixes in the foreground.
     Drive(drive::Drive),
     /// Commit the reviewed index if requested, then check the final clean HEAD without repairs.
@@ -211,38 +241,50 @@ pub async fn start(mut args: Dev, source: Option<AgentId>, json: bool) -> CliRes
     if args.plan {
         args.prompt = format!("Plan only. Do not edit files.\n{}", args.prompt);
     }
-    let key = args
-        .request_id
-        .unwrap_or_else(|| RunId::generate().to_string());
+    launch(
+        &mut c,
+        args.request_id,
+        StartRun {
+            development: Some(Development {
+                checkpoints: args.checkpoints,
+                checks: args.checks,
+                model: args.model,
+                effort: args.effort,
+                plan: args.plan,
+                from_agent: source,
+            }),
+            profile: args.profile,
+            provider: provider.unwrap_or(ProviderKind::Codex),
+            project_id: project,
+            request_id: String::new(),
+            base,
+            workflow_digest: None,
+            depends_on: vec![],
+            tasks: vec![args.prompt],
+        },
+        json,
+    )
+    .await
+}
+
+async fn launch(
+    c: &mut Client,
+    request: Option<String>,
+    mut params: StartRun,
+    json: bool,
+) -> CliResult<ExitCode> {
+    let project = &params.project_id;
+    let base = &params.base;
+    let key = request.unwrap_or_else(|| RunId::generate().to_string());
     if !json {
         eprintln!(
             "Request {}  ·  new worktree from committed {} (local edits excluded)",
             escape_line(&key),
-            escape_line(&base)
+            escape_line(base)
         );
     }
-    let result: Value = c
-        .call(
-            RUN_START,
-            &StartRun {
-                development: Some(Development {
-                    checks: args.checks,
-                    model: args.model,
-                    effort: args.effort,
-                    plan: args.plan,
-                    from_agent: source,
-                }),
-                profile: args.profile,
-                provider: provider.unwrap_or(ProviderKind::Codex),
-                project_id: project.clone(),
-                request_id: key.clone(),
-                base,
-                workflow_digest: None,
-                depends_on: vec![],
-                tasks: vec![args.prompt],
-            },
-        )
-        .await?;
+    params.request_id = key.clone();
+    let result: Value = c.call(RUN_START, &params).await?;
     let page: RunPage = c.call(RUN_LIST, &json!({"id":result["id"]})).await?;
     let run = page.run.ok_or("missing receipt")?;
     let t = run.tasks.first().ok_or("missing task")?;
@@ -292,7 +334,9 @@ pub async fn task(cmd: Task, json: bool) -> CliResult<ExitCode> {
             };
             return start(args, Some(from_agent), json).await;
         }
-        Task::Status { id }
+        Task::Diff(point) | Task::Restore { point, .. } | Task::Fork { point, .. } => &point.id,
+        Task::Checkpoints { id }
+        | Task::Status { id }
         | Task::Wait { id, .. }
         | Task::History { id }
         | Task::Send { id, .. }
@@ -335,7 +379,10 @@ pub async fn task(cmd: Task, json: bool) -> CliResult<ExitCode> {
                 None => poll.await,
             };
         }
-        Task::History { .. } => {
+        Task::Diff(_) | Task::Restore { .. } | Task::Fork { .. } => {
+            return checkpoints::run(&mut c, &r, agent, &cmd, json).await;
+        }
+        Task::Checkpoints { .. } | Task::History { .. } => {
             let turns: Value = c
                 .call(TURN_LIST, &AgentIdParams { id: agent.clone() })
                 .await?;

@@ -680,6 +680,11 @@ impl Runs {
             if p.tasks.len() != 1 || dev.checks.is_empty() {
                 return Err(invalid("development needs one task and at least one check"));
             }
+            if dev.checkpoints {
+                template
+                    .labels
+                    .insert("dgc.checkpoints".into(), "true".into());
+            }
             template.model = dev.model.clone();
             if let Some(effort) = &dev.effort {
                 if p.provider != dgc_protocol::model::ProviderKind::Codex

@@ -16,7 +16,7 @@ fn paths(diff: &Diff) -> BTreeSet<&str> {
 
 /// Best effort, independent of provider success. Never retain patch text.
 /// Limit checkout work on the actor path, including file selection.
-pub(in crate::agent) async fn turn_snapshot(ws: &Workspace) -> Option<TurnSnapshot> {
+pub(in crate::agent) async fn turn_snapshot(ws: &Workspace, enabled: bool) -> Option<TurnSnapshot> {
     tokio::time::timeout(Duration::from_millis(750), async {
         if !ws.path.join(".git").exists() {
             return None;
@@ -41,7 +41,20 @@ pub(in crate::agent) async fn turn_snapshot(ws: &Workspace) -> Option<TurnSnapsh
                 files.push(path.to_owned());
             }
         }
+        let checkpoint = if incomplete {
+            None
+        } else if diff.staged.is_empty() && diff.unstaged.is_empty() && diff.untracked.is_empty() {
+            Some(diff.head.clone())
+        } else if enabled {
+            tokio::time::timeout(Duration::from_millis(400), checkpoint(ws, &diff))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         Some(TurnSnapshot {
+            checkpoint,
             base: diff.base,
             head: diff.head,
             snapshot: diff.snapshot,
@@ -52,6 +65,93 @@ pub(in crate::agent) async fn turn_snapshot(ws: &Workspace) -> Option<TurnSnapsh
     .await
     .ok()
     .flatten()
+}
+
+// No checkout, branch, stash or real index updates. Capture only when explicitly
+// requested on a managed development run. An absent checkpoint is never HEAD.
+async fn checkpoint(ws: &Workspace, diff: &Diff) -> Option<String> {
+    use crate::handoff::{capture_git, capture_index};
+    use std::os::unix::fs::PermissionsExt;
+    let root = &ws.path;
+    // Start empty, so a staged removal followed by an ignore rule cannot
+    // make a private local copy tracked again. Decline ambiguous checkouts.
+    let flags = capture_git(root, "ls-files", &["-v", "--stage", "-z"], 1024 * 1024 + 1)
+        .await
+        .ok()?;
+    if flags.len() > 1024 * 1024
+        || flags.split(|b| *b == 0).any(|entry| {
+            !entry.is_empty() && (!entry.starts_with(b"H ") || entry.starts_with(b"H 160000 "))
+        })
+    {
+        return None;
+    }
+    if !capture_git(
+        root,
+        "ls-files",
+        &["--cached", "--ignored", "--exclude-standard", "-z"],
+        1,
+    )
+    .await
+    .ok()?
+    .is_empty()
+    {
+        return None;
+    }
+    let tmp = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .ok()?;
+    let index = tmp.path().join("index");
+    let idx = Some(index.as_path());
+    capture_index(root, idx, "read-tree", &["--empty"], 1)
+        .await
+        .ok()?;
+    capture_index(root, idx, "add", &["--all", "--", "."], 1)
+        .await
+        .ok()?;
+    let modes = capture_index(
+        root,
+        idx,
+        "ls-files",
+        &["--stage", "-z"],
+        2 * 1024 * 1024 + 1,
+    )
+    .await
+    .ok()?;
+    if modes.len() > 2 * 1024 * 1024
+        || modes
+            .split(|b| *b == 0)
+            .any(|entry| entry.starts_with(b"160000 "))
+    {
+        return None;
+    }
+    let oid = |bytes: Vec<u8>| {
+        let id = String::from_utf8(bytes).ok()?.trim().to_owned();
+        (id.len() == diff.head.len() && id.bytes().all(|c| c.is_ascii_hexdigit())).then_some(id)
+    };
+    let tree = oid(capture_index(root, idx, "write-tree", &[], 128)
+        .await
+        .ok()?)?;
+    let commit = oid(capture_index(
+        root,
+        idx,
+        "commit-tree",
+        &[&tree, "-p", &diff.head, "-m", "dgc development checkpoint"],
+        128,
+    )
+    .await
+    .ok()?)?;
+    capture_index(
+        root,
+        idx,
+        "diff",
+        &["--quiet", "--no-ext-diff", "--no-textconv", &commit, "--"],
+        1,
+    )
+    .await
+    .ok()?;
+    let current = diff::capture(ws, &diff.base, false).await.ok()?;
+    (current.snapshot == diff.snapshot).then_some(commit)
 }
 
 impl Runs {

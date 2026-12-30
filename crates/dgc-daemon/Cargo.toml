@@ -17,6 +17,4 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 toml.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
-
-[dev-dependencies]
 tempfile.workspace = true
