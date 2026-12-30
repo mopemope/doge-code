@@ -986,8 +986,10 @@ dgc workflow wait feature.ticket44 --timeout 60m
   approves reviews, bypasses branch protection or deletes branches.
 - Supply every mandatory job with `--require-job`. The daemon checks the
   current PR, commit, branch, workflow and review threads. It checks that
-  required jobs match the latest completed Actions run, and waits for
-  queued runs. It stops if the list for this SHA has more than 30 PR runs.
+  required jobs match the latest attempt of the latest completed Actions
+  run. It waits until every workflow on this branch and SHA has finished,
+  including push workflows. It stops if this SHA has more than 100 runs or
+  the required run has more than 100 jobs.
   The GitHub CLI needs read access to Actions. The daemon requires two
   green observations at least 30 seconds apart before requesting a merge
   commit with an exact head SHA. The repository must allow merge commits.
@@ -1010,8 +1012,9 @@ dgc workflow wait feature.ticket44 --timeout 60m
   show an isolated exercise. Permissions still require human action.
   Use `workflow pause`, `resume` or `stop-auto` as above. A submitted
   remote operation may finish after a stop. Monitoring waits up to 120
-  polls per head and stops after three consecutive read errors, including
-  a merged PR without a merge commit. Other delivery errors stop automatic
+  polls per head, and both green observations must fit in that limit. It
+  stops after three consecutive read errors, including the last read before
+  a merge and a merged PR without a merge commit. Other delivery errors stop automatic
   advancement at once. A Git or `gh` call that exceeds 20 seconds is stopped
   together with its hooks and helper processes. To retry observation after a
   stop, inspect GitHub first and repeat the same CLI request. After the

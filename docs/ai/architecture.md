@@ -317,6 +317,11 @@ GitHub. The daemon queries GitHub outside the workflow lock and checks the
 active record and integration again before writing an intent. The Git and
 gh subprocesses in `ship/github.rs` use the spawn registry, bounded reads
 and deadlines. Each remote mutation has a separate read-back phase.
+The daemon loop runs one task per active workflow, never two for the same
+one, so a slow GitHub reply does not delay the others. The workflow lock
+still serializes local turns. Shutdown cancels these tasks and waits.
+A rerun keeps its Actions run ID, so the required jobs are read again from
+the latest attempt before a success or failure counts.
 Each command owns its process group, which a timeout terminates.
 A push carries an exact lease on the observed remote SHA. A merge follows
 a second full read. After it the driver evaluates local evidence again and

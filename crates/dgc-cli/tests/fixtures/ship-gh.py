@@ -41,11 +41,17 @@ if args[3].startswith(f"repos/{repo}/actions/runs?"):
     assert not (root / "retargeted").exists(), "Actions unavailable on retarget"
     branch = json.loads(pr.read_text())["head"]
     head = git("rev-parse", branch)
-    assert f"head_sha={head}&event=pull_request" in args[3]
+    assert f"head_sha={head}&per_page=100" in args[3] and args[4] == "--jq"
     ok = git("show", head + ":ci-proof.txt") == "fixed"
-    emit(dict(total_count=1, workflow_runs=[dict(id=34, head_branch=branch,
+    emit(dict(total_count=1, workflow_runs=[dict(id=34, workflow_id=5, run_attempt=2, head_branch=branch,
               head_sha=head, head_repository=dict(full_name=repo), event="pull_request",
               name="CI", status="completed", conclusion="success" if ok else "failure")]))
+if args[3] == f"repos/{repo}/actions/runs/34/attempts/2/jobs?per_page=100":
+    assert args[4] == "--jq"
+    head = git("rev-parse", json.loads(pr.read_text())["head"])
+    ok = git("show", head + ":ci-proof.txt") == "fixed"
+    emit(dict(total_count=1, jobs=[dict(run_id=34, head_sha=head, name="Test",
+              status="completed", conclusion="success" if ok else "failure")]))
 assert args[3] == "graphql"
 assert fields["owner"] + "/" + fields["name"] == repo
 base = git("rev-parse", fields["base"])

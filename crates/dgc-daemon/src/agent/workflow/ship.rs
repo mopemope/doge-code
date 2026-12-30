@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_REPAIRS: usize = 2;
 const POLL: u64 = 30;
+const MAX_POLLS: u16 = 120;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -165,6 +166,24 @@ impl Delivery {
             self.stop(Stage::Unknown, "check_remote_state");
         }
     }
+    // The last read before a merge. Return whether the merge may proceed. A
+    // failed read counts toward the same limit as any other observation.
+    fn confirm(&mut self, last: Result<Result<Checks, &'static str>, ()>) -> bool {
+        match last {
+            Ok(Ok(Checks::Pass)) => return true,
+            Ok(Ok(Checks::Blocked)) => self.stop(Stage::Blocked, "check_ci_or_reviews"),
+            Ok(Ok(_)) => self.stage = Stage::Watching,
+            Ok(Err(reason)) => self.stop(Stage::Blocked, reason),
+            Err(()) => self.observe_error(),
+        }
+        false
+    }
+    // A first green result on the last poll leaves no poll to confirm it.
+    fn limit_polls(&mut self) {
+        if matches!(self.stage, Stage::Watching | Stage::Passing) && self.polls >= MAX_POLLS {
+            self.stop(Stage::Blocked, "ci_timeout");
+        }
+    }
     // A merged PR without a usable merge commit is an incomplete observation.
     // Count it like a failed read so that it cannot be retried forever.
     fn receipt(&mut self, pr: &Value) {
@@ -311,7 +330,8 @@ impl Runs {
         }
         // Stop, pause and other workflows must remain accessible while gh
         // reads the remote. Recheck both the grant and local evidence before
-        // recording any new intent. Only the daemon loop calls this method.
+        // recording any new intent. The daemon loop runs at most one turn per
+        // workflow, so this method never overlaps itself for one record.
         let url = if matches!(d.stage, Local | Repairing) {
             remote
                 .preflight(d.head.as_deref().unwrap_or(base), head)
@@ -422,8 +442,7 @@ impl Runs {
                 d.polls += 1;
                 d.next = now() + POLL;
                 match snapshot.checked(pr, &d.target, head) {
-                    Checks::Wait if d.polls < 120 => d.stage = Watching,
-                    Checks::Wait => d.stop(Blocked, "ci_timeout"),
+                    Checks::Wait => d.stage = Watching,
                     Checks::Blocked => d.stop(Blocked, "check_ci_or_reviews"),
                     Checks::Failed(job) if d.repairs.len() < MAX_REPAIRS => {
                         let repair = Repair {
@@ -453,41 +472,35 @@ impl Runs {
                         if !self.current_delivery(f, &active)? {
                             return Ok(());
                         }
-                        match last.map_or(Ok(Checks::Wait), |v| {
-                            v.recheck(&remote, base, n, head, &d.target)
-                        }) {
-                            Ok(Checks::Pass) => {
-                                // Findings, reviews and feedback live outside
-                                // the workflow record and are written under
-                                // admission. Hold it from this evaluation to
-                                // the durable intent so that an objection
-                                // either stops the merge or follows it.
-                                let admission = self.admission.lock().await;
-                                let fresh = self.evaluate(f, None, &[], None).await?;
-                                if !unchanged(&fresh, state) {
-                                    return Ok(());
-                                }
-                                d.stage = Merging;
-                                d.next = 0;
-                                self.save_delivery(f, &d, &mut active)?;
-                                drop(admission);
-                                drop(active);
-                                let merged = remote.merge(n, head).await;
-                                active = self.flows.lock().await;
-                                if !self.current_delivery(f, &active)? {
-                                    return Ok(());
-                                }
-                                if !merged {
-                                    d.detail = Some("verify_merge".into());
-                                }
+                        let last = last.map(|v| v.recheck(&remote, base, n, head, &d.target));
+                        if d.confirm(last) {
+                            // Findings, reviews and feedback live outside
+                            // the workflow record and are written under
+                            // admission. Hold it from this evaluation to
+                            // the durable intent so that an objection
+                            // either stops the merge or follows it.
+                            let admission = self.admission.lock().await;
+                            let fresh = self.evaluate(f, None, &[], None).await?;
+                            if !unchanged(&fresh, state) {
+                                return Ok(());
                             }
-                            Ok(Checks::Blocked) => d.stop(Blocked, "check_ci_or_reviews"),
-                            Ok(_) if d.polls < 120 => d.stage = Watching,
-                            Ok(_) => d.stop(Blocked, "ci_timeout"),
-                            Err(reason) => d.stop(Blocked, reason),
+                            d.stage = Merging;
+                            d.next = 0;
+                            self.save_delivery(f, &d, &mut active)?;
+                            drop(admission);
+                            drop(active);
+                            let merged = remote.merge(n, head).await;
+                            active = self.flows.lock().await;
+                            if !self.current_delivery(f, &active)? {
+                                return Ok(());
+                            }
+                            if !merged {
+                                d.detail = Some("verify_merge".into());
+                            }
                         }
                     }
                 }
+                d.limit_polls();
             }
             Pushing | Creating | Merging => d.stop(Unknown, "check_remote_state"),
             _ => d.stop(Blocked, "remote_changed"),
@@ -569,5 +582,56 @@ mod tests {
         assert_eq!(d.stage, Stage::Watching);
         assert!(d.settled().is_none());
         assert_eq!((d.polls, d.next, d.repairs.len()), (0, 0, MAX_REPAIRS));
+    }
+
+    #[test]
+    fn workflow_ship_counts_a_failed_last_read() {
+        let mut d = delivery(Stage::Passing);
+        d.polls = 2;
+        assert!(!d.confirm(Err(())));
+        d.limit_polls();
+        assert_eq!((d.errors, d.settled()), (1, None));
+        assert_eq!(d.detail.as_deref(), Some("github_unavailable"));
+        d.observe_error();
+        assert!(d.settled().is_none());
+        d.observe_error();
+        assert_eq!(d.stage, Stage::Unknown);
+        assert_eq!(d.settled(), Some("needs_review"));
+    }
+
+    #[test]
+    fn workflow_ship_last_read_allows_only_a_pass() {
+        for (last, stage) in [
+            (Ok(Checks::Wait), Stage::Watching),
+            (Ok(Checks::Failed("Test".into())), Stage::Watching),
+            (Ok(Checks::Blocked), Stage::Blocked),
+            (Err("base_changed"), Stage::Blocked),
+        ] {
+            let mut d = delivery(Stage::Passing);
+            assert!(!d.confirm(Ok(last)));
+            assert_eq!(d.stage, stage);
+        }
+        assert!(delivery(Stage::Passing).confirm(Ok(Ok(Checks::Pass))));
+    }
+
+    #[test]
+    fn workflow_ship_never_polls_past_the_limit() {
+        for stage in [Stage::Watching, Stage::Passing] {
+            let mut d = delivery(stage);
+            d.polls = MAX_POLLS - 1;
+            d.limit_polls();
+            assert_eq!(d.stage, stage);
+            d.polls = MAX_POLLS;
+            d.limit_polls();
+            assert_eq!(d.stage, Stage::Blocked);
+            assert_eq!(d.detail.as_deref(), Some("ci_timeout"));
+            d.rearm();
+            assert_eq!((d.stage, d.polls), (Stage::Watching, 0));
+        }
+        // The second green result on the last poll may still merge.
+        let mut d = delivery(Stage::Merging);
+        d.polls = MAX_POLLS;
+        d.limit_polls();
+        assert_eq!(d.stage, Stage::Merging);
     }
 }

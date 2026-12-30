@@ -8,7 +8,7 @@
 //! [`MAX_MESSAGE_BYTES`] bytes. The first request on a connection must be a
 //! valid `hello`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -435,28 +435,66 @@ impl DaemonDispatcher {
     }
 }
 
-async fn advance_workflows(dispatcher: Arc<DaemonDispatcher>, mut shutdown: watch::Receiver<bool>) {
-    // A delay between passes avoids catch-up bursts after slow Git operations.
-    loop {
-        tokio::select! {
-            biased;
-            () = wait_shutdown(&mut shutdown) => return,
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-        }
-        tokio::select! {
-            biased;
-            () = wait_shutdown(&mut shutdown) => return,
-            () = async {
-                for id in dispatcher.runs.active_workflows().await {
-                    let _launch = dispatcher.launches.read().await;
-                    if *dispatcher.shutdown.borrow() {return;}
-                    if let Err(e)=dispatcher.runs.drive_workflow(&id).await {
-                        tracing::warn!(error_kind=e.code,"workflow advance stopped");
-                    }
-                }
-            } => {}
+/// At most one running turn per workflow. A turn that waits for GitHub does
+/// not delay the others; local state changes stay serialized by the workflow
+/// lock inside each turn.
+#[derive(Default)]
+struct WorkflowTurns {
+    tasks: JoinSet<String>,
+    running: HashSet<String>,
+}
+
+impl WorkflowTurns {
+    fn start(&mut self, id: String, turn: impl Future<Output = ()> + Send + 'static) {
+        if self.running.insert(id.clone()) {
+            self.tasks.spawn(async move {
+                turn.await;
+                id
+            });
         }
     }
+
+    fn reap(&mut self) {
+        while let Some(done) = self.tasks.try_join_next() {
+            match done {
+                Ok(id) => {
+                    self.running.remove(&id);
+                }
+                // Its ID stays reserved, so a panicking turn is not retried.
+                Err(_) => tracing::warn!("workflow turn stopped unexpectedly"),
+            }
+        }
+    }
+}
+
+async fn advance_workflows(dispatcher: Arc<DaemonDispatcher>, mut shutdown: watch::Receiver<bool>) {
+    let mut turns = WorkflowTurns::default();
+    // A delay between passes avoids catch-up bursts after slow Git operations.
+    loop {
+        let active = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            active = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                dispatcher.runs.active_workflows().await
+            } => active,
+        };
+        turns.reap();
+        for id in active {
+            let dispatcher = Arc::clone(&dispatcher);
+            turns.start(id.clone(), async move {
+                let _launch = dispatcher.launches.read().await;
+                if *dispatcher.shutdown.borrow() {
+                    return;
+                }
+                if let Err(e) = dispatcher.runs.drive_workflow(&id).await {
+                    tracing::warn!(error_kind = e.code, "workflow advance stopped");
+                }
+            });
+        }
+    }
+    // Cancel turns and wait, so none outlives the provider shutdown.
+    turns.tasks.shutdown().await;
 }
 
 /// Run the daemon until `shutdown` becomes true (a signal handler or the
@@ -1070,6 +1108,42 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_workflow_turn_does_not_delay_others() {
+        let mut turns = WorkflowTurns::default();
+        let (release, held) = oneshot::channel::<()>();
+        turns.start("slow".into(), async {
+            let _ = held.await;
+        });
+        for _ in 0..2 {
+            let (done, finished) = oneshot::channel();
+            turns.start("other".into(), async {
+                let _ = done.send(());
+            });
+            timeout(Duration::from_secs(5), finished)
+                .await
+                .expect("the other workflow must advance")
+                .expect("turn must run");
+            while turns.running.contains("other") {
+                tokio::task::yield_now().await;
+                turns.reap();
+            }
+        }
+        // The waiting turn is neither repeated nor forgotten.
+        turns.start("slow".into(), async { panic!("overlapping turn") });
+        assert_eq!(turns.tasks.len(), 1);
+        release.send(()).expect("slow turn must still wait");
+        timeout(Duration::from_secs(5), async {
+            while turns.running.contains("slow") {
+                tokio::task::yield_now().await;
+                turns.reap();
+            }
+        })
+        .await
+        .expect("slow turn must finish");
+        assert!(turns.tasks.is_empty());
+    }
 
     #[test]
     fn retention_skips_entire_pass_when_clock_is_behind() {
