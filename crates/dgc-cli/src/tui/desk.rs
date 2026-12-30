@@ -22,6 +22,7 @@ const ACTIONS: &[(char, &str)] = &[
     ('f', "Workspace files and excerpts"),
     ('g', "Fold tool calls"),
     ('B', "Browse runs"),
+    ('W', "Workflow conflicts and resolution"),
     ('!', "Attention"),
     ('i', "Conversation input"),
     ('w', "New workspace"),

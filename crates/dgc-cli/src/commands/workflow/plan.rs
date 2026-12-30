@@ -1,6 +1,7 @@
 //! A generated plan is data. Approval binds the entire workflow and role selection.
 use super::super::dev;
 use super::*;
+use crate::workflow_input::{Definition, Step};
 use dgc_client::Client;
 use dgc_protocol::{
     event::{AgentEvent, EventKind, TurnOutcome},
@@ -9,6 +10,9 @@ use dgc_protocol::{
     review::Review,
     run::{AttemptStatus, RunPage},
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(clap::Subcommand)]

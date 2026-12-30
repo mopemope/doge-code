@@ -43,6 +43,12 @@ pub(crate) struct Flow {
 pub(super) enum Action {
     Capabilities,
     List,
+    Inspect {
+        id: String,
+        preview: resolution::Preview,
+        #[serde(default)]
+        confirm: Vec<String>,
+    },
     Show {
         id: String,
     },
@@ -73,7 +79,7 @@ pub(super) enum Action {
         #[serde(default)]
         continuous: bool,
         #[serde(default)]
-        resolve: Option<Resolve>,
+        resolve: Option<Box<Resolve>>,
     },
 }
 fn invalid(s: &str) -> RpcError {
@@ -227,7 +233,8 @@ impl Runs {
                     json!({"workflows":store.workflows().map_err(unavailable)?.iter().map(|f|json!({"id":f.id,"project":f.project,"phase":f.phase,"steps":f.steps.len()})).collect::<Vec<_>>()}),
                 );
             }
-            Action::Show { id }
+            Action::Inspect { id, .. }
+            | Action::Show { id }
             | Action::Advance { id, .. }
             | Action::Retry { id, .. }
             | Action::Pause { id }
@@ -268,7 +275,7 @@ impl Runs {
                 }
             }
             let input = Input {
-                resolve,
+                resolve: resolve.map(|r| *r),
                 prompts,
                 confirm,
                 start_checks,
@@ -308,16 +315,24 @@ impl Runs {
             if continuous {
                 // Only admit a new wave when the previous one is fully settled.
                 // A ready sibling does not override a failure or permission gate.
-                let state = self.evaluate(&f, None, &[]).await?;
+                let state = self.evaluate(&f, None, &[], None).await?;
                 if !can_advance(&state) {
                     return Ok(state);
                 }
             }
-            return self.evaluate(&f, Some(input), &[]).await;
+            return self.evaluate(&f, Some(input), &[], None).await;
         }
         let mut f = saved.ok_or_else(|| invalid("workflow missing"))?;
         match action {
-            Action::Show { .. } => return self.evaluate(&f, None, &[]).await,
+            Action::Inspect {
+                preview, confirm, ..
+            } => {
+                let mut state = self.evaluate(&f, None, &confirm, Some(&preview)).await?;
+                state["source_base"] = json!(f.base);
+                state["project"] = json!(f.project);
+                return Ok(state);
+            }
+            Action::Show { .. } => return self.evaluate(&f, None, &[], None).await,
             Action::Pause { .. } if f.phase == "active" => f.phase = "paused".into(),
             Action::Resume { .. } if f.phase == "paused" => f.phase = "active".into(),
             Action::Cancel { .. } => f.phase = "cancelled".into(),
@@ -327,7 +342,7 @@ impl Runs {
                 confirm,
                 ..
             } if f.phase == "active" => {
-                let report = self.evaluate(&f, None, &confirm).await?;
+                let report = self.evaluate(&f, None, &confirm, None).await?;
                 let row = report["steps"]
                     .as_array()
                     .and_then(|rows| {
@@ -348,12 +363,12 @@ impl Runs {
                 let id = serde_json::from_value(row["run_id"].clone())
                     .map_err(|_| invalid("workflow run missing"))?;
                 self.retry(RunAction { id, attempt }).await?;
-                return self.evaluate(&f, None, &[]).await;
+                return self.evaluate(&f, None, &[], None).await;
             }
             _ => return Err(invalid("workflow transition refused")),
         }
         store.save_workflow(&f).map_err(unavailable)?;
-        Ok(self.evaluate(&f,None,&[]).await.unwrap_or_else(|_|json!({"id":f.id,"phase":f.phase,"reason":"observation_unavailable","complete":false})))
+        Ok(self.evaluate(&f,None,&[],None).await.unwrap_or_else(|_|json!({"id":f.id,"phase":f.phase,"reason":"observation_unavailable","complete":false})))
     }
 
     async fn integration_gate(
@@ -402,6 +417,7 @@ impl Runs {
         f: &Flow,
         input: Option<Input>,
         confirm: &[String],
+        preview: Option<&resolution::Preview>,
     ) -> Result<Value, RpcError> {
         let records = self.records()?;
         let mut ready = HashMap::<String, Vec<RunId>>::new();
@@ -464,6 +480,7 @@ impl Runs {
                         deps: &deps,
                         resolver,
                         request: active.and(request),
+                        preview: preview.filter(|p| p.step == s.name),
                         gates: &gates,
                     };
                     let result = self.conflict(ctx, &mut row).await?;

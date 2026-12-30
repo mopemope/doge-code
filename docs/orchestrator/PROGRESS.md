@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- 2026-12-30 TUI の競合解決画面（codex/tui-workflow-conflicts → develop）。ツリー W で保存済み workflow を選び、元の競合をファイル・行番号・箇所別に表示。c / x で解決担当を起動、D で差分確認、v で検証、r で後続予約。t は失敗した解決担当を再試行。画面記録は [conflicts-screen.txt](conflicts-screen.txt)。
+  - Linux、Rust 1.99.0、Git 2.98.0。doge-code の develop 6db7858 を隔離クローンし専用 DGC_STATE_ROOT と tmux で2回確認。Claude Code 2.1.358 と codex-cli 0.180.0 が monitor.rs の同じ位置に別のテストを追加。個別コミット後に TUI で434〜442行を確認、1回目は Codex、2回目は Claude を TUI から起動。許可は既存の権限画面で Edit ごとに確認。事前に隔離先の dgc.json を確認して信頼し、TUI の v で validate_join が2テストを実行。どちらも通過後に r で後続の Claude が自動起動、両テストの内容を確認して complete。元の2コミットを直接の親に保持、元 worktree は clean。
+  - 修正版で画面縮小時の y 無効、解決案変更後の resolution_changed と予約抑止、再読み込み後の検証を確認。再起動後も TUI の解決元 ID は同一、合計8 Run、保留権限0。検証用 daemon と tmux は停止し一時クローンを削除。
+  - 独立レビューと再確認（概算4.9万トークン）で拒否理由の保持、古い依存関係の表示、切替中の古いプレビュー除去、検査用接続の分離、確認画面の高さ判定、手動ゲート付き再試行を修正。workflow_resolution 1件、tui_conflict 11件、tui:: 398件、workflow 8件、rust 1341件、tui-deps、guidance 40件成功。macOS 未実施。
+
 - 2026-12-30 workflow の競合可視化と解決後の自動再開（codex/workflow-resolution → develop）。CLI の show / wait / run で競合パスと解決担当の ID を表示し、run --resolve STEP --provider claude|codex で対象の依存ステップを検証後に予約する。解決担当の失敗は workflow retry の対象。予約元は RunOrigin.resolved_by に記録。
   - Linux、Rust 1.99.0、Git 2.98.0。doge-code の develop 61cb192 の隔離クローンと専用 DGC_STATE_ROOT で3回検証。Claude Code 2.1.358 と codex-cli 0.180.0 が monitor.rs の同じ位置に any と all のテストを並列追加。両方を個別コミット後に conflict を検出。専用 worktree の解決担当は順に Codex、Claude、Codex。Claude の Edit は内容を確認して個別に許可。権限待ちから同じ操作で再開。
   - 隔離先で信頼した validate_join が両テストの存在と verify.sh test parallel_conflict_ の成功を確認、続いて Claude が自動起動して両テストの内容を確認。3回とも complete。修正版で依存元2件を直接の親に持つこと、元の作業ツリーが clean なことを確認。最終版で daemon 再起動後の再実行も同一 ID、合計12 Run のまま、保留権限0。別チェック名での再実行を拒否。
@@ -395,6 +400,8 @@
 | M15 | [delivery watch / show](../../README.md#following-github-delivery) | 合成 gh 応答で同一 PR の base 不一致、再実行、キャンセル、指摘、整理候補を検証。実際の #227 のマージ後 SHA で成功6件と設定によるスキップ1件を照合 |
 
 ## 決定事項
+
+- TUI の workflow 操作は、ローカルの元 TOML と必要なら元の --prompt を入力して CLI と同じダイジェストを検査する。未起動ステップのプロンプトは新たに保存しない。表示更新と起動・検証・後続予約を分離し、各操作で対象を明示して確認する。CLI の --resolve は従来どおり自動進行。権限ダイアログの規則とスクリプトの信頼境界は変更なし。
 
 - workflow の競合検査は Git の一時オブジェクトを使い、元の ref と作業ツリーを更新しない。明示した --resolve の前景処理に限り、解決用 worktree 内の競合パスだけを一時 index に取り込み、信頼済みチェックと同一のスナップショットを再確認する。競合マーカーを含む作業コミットは後続履歴に含めない。権限の承認やスクリプトの信頼は自動化しない。
 

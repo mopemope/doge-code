@@ -1350,6 +1350,8 @@ pub(crate) async fn conflict_tree(
             _ => return Err(error()),
         }
         if index + 1 == heads.len() && (!prepare || files.is_empty()) {
+            // A preview can read the tree directly. Only a resolver needs a commit.
+            left = tree.to_owned();
             break;
         }
         left = merge_commit(path, tree, &left, right).await?;

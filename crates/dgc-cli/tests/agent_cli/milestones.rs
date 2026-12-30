@@ -858,6 +858,53 @@ depends_on=["left","right"]
     assert_eq!(row["status"], "conflict");
     assert_eq!(row["conflicts"], serde_json::json!(["same"]));
     assert!(!invoke(false).status.success());
+    // Exercise the same staged RPCs the TUI uses against real Git objects.
+    let rpc = |params: Value| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut client = dgc_client::Client::connect(&a.env.paths).await.unwrap();
+                client
+                    .call::<_, Value>(dgc_protocol::methods::WORKFLOW, &params)
+                    .await
+            })
+    };
+    let inspect = || {
+        rpc(serde_json::json!({"action":"inspect","id":"test.resolve",
+        "preview":{"step":"join","file":0,"hunk":0}}))
+        .unwrap()
+    };
+    let conflict = &inspect()["steps"][2];
+    assert_eq!(conflict["preview"]["first"], 1);
+    assert_eq!(conflict["preview"]["count"], 1);
+    assert!(
+        conflict["preview"]["lines"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("side1"))
+    );
+    let plan: workflow_input::File = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let profiles=serde_json::from_value(serde_json::json!({"profiles":[{"name":"dev","provider":"claude","model":"haiku","auto_approve":false}]})).unwrap();
+    let request = workflow_input::request(
+        "test.resolve",
+        &plan.workflows["test"],
+        &None,
+        "main",
+        &serde_json::from_value(serde_json::json!(project)).unwrap(),
+        &profiles,
+    )
+    .unwrap();
+    assert_eq!(request["digest"], first["digest"]);
+    let staged = |mode: &str, row: &Value| {
+        let mut req = request.clone();
+        req["resolve"] = serde_json::json!({"mode":mode,"step":"join","provider":"claude","check":"check","binding":row["binding"],
+            "attempt":row["resolver"]["attempt_id"],"expected_snapshot":row["resolver"]["snapshot"]});
+        rpc(req)
+    };
+    assert!(staged("launch", &serde_json::json!({"binding":"obsolete"})).is_err());
+    assert!(staged("resume", conflict).is_err());
     let switch = |fixture| {
         write_wrapper(
             &a.env.dir.path().join("bin"),
@@ -900,7 +947,16 @@ depends_on=["left","right"]
     fs::remove_file(path.join("extra")).unwrap();
     assert_eq!(invoke(true).status.code(), Some(5));
     assert_success(&a.run(&["script", "trust", "--workspace", ws, "--yes"]));
+    let ready = &inspect()["steps"][2];
+    assert_eq!(ready["status"], "needs_verification");
+    let blocked = staged("resume", ready).unwrap();
+    assert_eq!(blocked["steps"][2]["status"], "verification_unavailable");
+    assert!(blocked["steps"][2]["run_id"].is_null());
     fs::write(path.join("same"), "mutate\n").unwrap();
+    assert_eq!(
+        staged("verify", ready).unwrap()["steps"][2]["status"],
+        "resolution_changed"
+    );
     let changed = invoke(true);
     assert_eq!(changed.status.code(), Some(5), "{changed:?}");
     assert!(
@@ -923,6 +979,18 @@ depends_on=["left","right"]
         3
     );
     fs::write(path.join("same"), "combined\n").unwrap();
+    let verification = staged("verify", &inspect()["steps"][2]).unwrap();
+    assert_eq!(verification["steps"][2]["status"], "verifying");
+    let started = Instant::now();
+    loop {
+        let row = &inspect()["steps"][2];
+        assert!(row["run_id"].is_null());
+        if row["status"] == "check_passed" {
+            break;
+        }
+        assert!(started.elapsed() < WAIT, "{row}");
+        sleep(Duration::from_millis(50));
+    }
     assert_success(&a.run(&["daemon", "stop"]));
     let joined = json(&invoke(true));
     let id = joined["steps"][2]["run_id"].as_str().unwrap();

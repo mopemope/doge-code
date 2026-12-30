@@ -8,6 +8,7 @@
 //! every event to `update`, hands the effects to the backend and draws.
 
 pub mod backend;
+mod conflicts;
 mod desk;
 pub mod files;
 pub mod input;
@@ -52,6 +53,9 @@ pub enum ConnectionState {
 /// What an RPC call was for, so [`AppEvent::RpcDone`] can update the state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestTag {
+    Conflict {
+        token: dgc_protocol::ids::RunId,
+    },
     Desk {
         token: dgc_protocol::ids::RunId,
         method: &'static str,
@@ -159,6 +163,7 @@ pub enum AppEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    PrepareWorkflow(dgc_protocol::ids::RunId, Box<conflicts::Source>),
     ReadFiles(dgc_protocol::ids::RunId, PathBuf, files::ReadRequest),
     LoadAttention(dgc_protocol::ids::RunId),
     LoadSnapshot,

@@ -2,7 +2,7 @@
 use super::{
     Effect, RequestTag,
     input::{Key, KeyInput, LineEditor},
-    runs::Browser,
+    state::Dialog,
 };
 use crate::output::{escape_line, review_summary};
 use dgc_protocol::{
@@ -31,7 +31,7 @@ pub(super) enum Mode {
 
 #[derive(Debug, Clone)]
 pub struct Pane {
-    pub(super) previous: Option<Box<Browser>>,
+    pub(super) previous: Option<Box<Dialog>>,
     pub(super) target: String,
     pub(super) rows: Vec<Row>,
     pub(super) selected: usize,
@@ -51,11 +51,7 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub(super) fn new(
-        target: String,
-        previous: Option<Box<Browser>>,
-        fx: &mut Vec<Effect>,
-    ) -> Self {
+    pub(super) fn new(target: String, previous: Option<Box<Dialog>>, fx: &mut Vec<Effect>) -> Self {
         let mut pane = Self {
             target,
             previous,
