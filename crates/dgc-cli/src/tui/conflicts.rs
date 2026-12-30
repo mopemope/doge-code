@@ -23,6 +23,16 @@ pub struct Source {
 }
 
 impl Source {
+    pub(super) fn from_state(state: &Value, path: String, prompt: Option<String>) -> Option<Self> {
+        Some(Self {
+            id: state["id"].as_str()?.into(),
+            base: state["source_base"].as_str()?.into(),
+            project: serde_json::from_value(state["project"].clone()).ok()?,
+            digest: state["digest"].as_str()?.into(),
+            path,
+            prompt,
+        })
+    }
     pub(super) fn prepare(&self, profiles: &ProfileListResult) -> Result<Value, &'static str> {
         const LIMIT: u64 = 1024 * 1024;
         let file = std::fs::OpenOptions::new()
@@ -77,6 +87,7 @@ enum Job {
 
 #[derive(Clone, Debug, Default)]
 pub struct Pane {
+    pub(super) previous: Option<Box<super::workflows::Board>>,
     pub(super) list: Vec<Value>,
     pub(super) index: usize,
     pub(super) state: Value,
@@ -96,6 +107,19 @@ pub struct Pane {
 }
 
 impl Pane {
+    pub(super) fn for_step(board: Box<super::workflows::Board>, fx: &mut Vec<Effect>) -> Self {
+        let mut pane = Self {
+            list: vec![json!({"id":board.state["id"]})],
+            state: board.state.clone(),
+            step: board.selected,
+            ..Self::default()
+        };
+        pane.fields[0].set_text(board.path.text());
+        pane.fields[2].set_text(board.prompt.text());
+        pane.previous = Some(board);
+        pane.inspect(fx);
+        pane
+    }
     pub(super) fn new(fx: &mut Vec<Effect>) -> Self {
         let mut pane = Self::default();
         pane.send(Job::List, json!({"action":"list"}), fx);
@@ -386,6 +410,8 @@ impl Pane {
                 self.ready = None;
                 self.pending = None;
                 self.error = None;
+            } else if self.previous.is_some() {
+                return true;
             } else if !self.state.is_null() {
                 self.pending = None;
                 self.state = Value::Null;

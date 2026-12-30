@@ -18,6 +18,7 @@ mod review;
 mod runs;
 pub mod state;
 pub mod update;
+mod workflows;
 
 use std::fmt;
 use std::io::{self, IsTerminal};
@@ -164,6 +165,7 @@ pub enum AppEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     PrepareWorkflow(dgc_protocol::ids::RunId, Box<conflicts::Source>),
+    SaveWorkflow(dgc_protocol::ids::RunId, String, String),
     ReadFiles(dgc_protocol::ids::RunId, PathBuf, files::ReadRequest),
     LoadAttention(dgc_protocol::ids::RunId),
     LoadSnapshot,

@@ -63,6 +63,25 @@ fn valid(s: &str) -> bool {
 }
 
 pub(crate) fn regular(root: &Path, path: &str) -> io::Result<File> {
+    open_regular(root, path, false)
+}
+
+/// Create a fresh local definition. Neither parent components nor the final
+/// component can be followed through a symlink.
+pub(super) fn new_workflow(path: &Path) -> io::Result<File> {
+    let (root, relative) = if let Ok(rest) = path.strip_prefix("/") {
+        (Path::new("/"), rest)
+    } else {
+        (Path::new("."), path.strip_prefix(".").unwrap_or(path))
+    };
+    let name = relative.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    if !name.ends_with(".toml") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    open_regular(root, name, true)
+}
+
+fn open_regular(root: &Path, path: &str, create: bool) -> io::Result<File> {
     if !valid(path) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -74,17 +93,20 @@ pub(crate) fn regular(root: &Path, path: &str) -> io::Result<File> {
     let mut parts = Path::new(path).iter().peekable();
     while let Some(part) = parts.next() {
         let name = CString::new(part.as_bytes())?;
-        let dir = if parts.peek().is_some() {
-            libc::O_DIRECTORY
+        let access = if parts.peek().is_some() {
+            libc::O_RDONLY | libc::O_DIRECTORY
+        } else if create {
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
         } else {
-            0
+            libc::O_RDONLY
         };
         // SAFETY: each single component is terminated and the parent stays open.
         let fd = unsafe {
             libc::openat(
                 file.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_RDONLY | flags | dir,
+                flags | access,
+                0o600 as libc::c_uint,
             )
         };
         if fd < 0 {

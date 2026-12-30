@@ -23,6 +23,12 @@
 
 ## 現在の作業
 
+- 2026-12-30 TUI のワークフロー作成と進捗表示（codex/tui-workflow-board → develop）。ツリー G からプロジェクト、基点、保存先、最大32件のタスクと複数の依存先を設定。実行内容を確認後、独立タスクを並列に予約し、先行グループの成功後に後続を起動。進捗画面で件数、状態、担当、依存関係を確認し Enter で競合画面へ移動できる。[端末記録](workflows-screen.txt)。
+  - Linux、Rust 1.99.0、Git 2.98.0。develop 051f446 の隔離クローン、専用 DGC_STATE_ROOT、tmux で Claude Code 2.1.358 と codex-cli 0.180.0 を実行。1回目は読み取り専用の2件が66ms差で開始。両方の完了後に後続1件が自動起動し、全件成功。
+  - 2回目は Claude が monitor.rs、Codex が workflow_input.rs にテストを追加。Edit 1件は許可画面で内容を確認。未コミットの間は後続が prerequisite_unavailable で待機。両方の差分を確認し隔離先で個別にコミット後、G から元の TOML を再確認して再開。後続の Claude が両テストを確認。両コミットが祖先であることと、統合先で board_parallel_ が4件通ることを確認。検証用の変更は製品に含めない。
+  - 入力中に daemon を停止し、再接続後に下書き、依存先とプロファイルを再確認。再起動後も2ワークフロー、6 Run、保留権限0。専用 daemon と tmux を停止し、一時ディレクトリを削除。
+  - 独立レビューと再確認（概算5.6万トークン）で切断時の下書き保持、設定再検証、部分的な起動失敗後の再取得、ゲートの案内と警告の解除を修正。tui::workflows 14件、workflow 22件、tui:: 412件、tui-deps、rust 1355件、guidance 40件成功。macOS 未実施。
+
 - 2026-12-30 TUI の競合解決画面（codex/tui-workflow-conflicts → develop）。ツリー W で保存済み workflow を選び、元の競合をファイル・行番号・箇所別に表示。c / x で解決担当を起動、D で差分確認、v で検証、r で後続予約。t は失敗した解決担当を再試行。画面記録は [conflicts-screen.txt](conflicts-screen.txt)。
   - Linux、Rust 1.99.0、Git 2.98.0。doge-code の develop 6db7858 を隔離クローンし専用 DGC_STATE_ROOT と tmux で2回確認。Claude Code 2.1.358 と codex-cli 0.180.0 が monitor.rs の同じ位置に別のテストを追加。個別コミット後に TUI で434〜442行を確認、1回目は Codex、2回目は Claude を TUI から起動。許可は既存の権限画面で Edit ごとに確認。事前に隔離先の dgc.json を確認して信頼し、TUI の v で validate_join が2テストを実行。どちらも通過後に r で後続の Claude が自動起動、両テストの内容を確認して complete。元の2コミットを直接の親に保持、元 worktree は clean。
   - 修正版で画面縮小時の y 無効、解決案変更後の resolution_changed と予約抑止、再読み込み後の検証を確認。再起動後も TUI の解決元 ID は同一、合計8 Run、保留権限0。検証用 daemon と tmux は停止し一時クローンを削除。
@@ -400,6 +406,8 @@
 | M15 | [delivery watch / show](../../README.md#following-github-delivery) | 合成 gh 応答で同一 PR の base 不一致、再実行、キャンセル、指摘、整理候補を検証。実際の #227 のマージ後 SHA で成功6件と設定によるスキップ1件を照合 |
 
 ## 決定事項
+
+- G で作成するのはエージェントタスクのグラフ。実行を確認したときに、全プロンプトを含む定義を利用者指定の新規ローカルファイルに 0600 で保存する。既存ファイルへの上書きとシンボリックリンク経由の作成は拒否。CLI と同じ定義検証と daemon の実行条件を使う。G の進捗画面を開いて明示的に実行した間だけ後続予約を自動化。画面を離れた場合、切断、確認待ちや失敗時には自動進行を止め、送信済みの Run は維持する。再開には元定義の確認が必要。権限・チェック・手動ゲートは既存の手順で扱う。
 
 - TUI の workflow 操作は、ローカルの元 TOML と必要なら元の --prompt を入力して CLI と同じダイジェストを検査する。未起動ステップのプロンプトは新たに保存しない。表示更新と起動・検証・後続予約を分離し、各操作で対象を明示して確認する。CLI の --resolve は従来どおり自動進行。権限ダイアログの規則とスクリプトの信頼境界は変更なし。
 

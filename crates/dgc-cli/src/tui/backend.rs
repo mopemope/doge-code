@@ -338,7 +338,7 @@ impl Backend {
 
     async fn reject(&self, effect: Effect) -> Result<(), Stop> {
         match effect {
-            Effect::PrepareWorkflow(token, _) => {
+            Effect::SaveWorkflow(token, ..) | Effect::PrepareWorkflow(token, _) => {
                 self.emit(AppEvent::RpcDone {
                     request: RequestTag::Conflict { token },
                     result: Err(NOT_CONNECTED.into()),
@@ -424,6 +424,24 @@ impl Backend {
                     .unwrap_or_else(|_| Err("Inspection timed out".into()));
                     let _ = events.send(AppEvent::RpcDone { request, result }).await;
                 }));
+                Ok(())
+            }
+            Effect::SaveWorkflow(token, path, text) => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || super::workflows::save(&path, &text))
+                            .await
+                            .unwrap_or(Err("Workflow writer unavailable"))
+                            .map(|()| Value::Null)
+                            .map_err(str::to_owned);
+                    let _ = events
+                        .send(AppEvent::RpcDone {
+                            request: RequestTag::Conflict { token },
+                            result,
+                        })
+                        .await;
+                });
                 Ok(())
             }
             Effect::PrepareWorkflow(token, source) => {

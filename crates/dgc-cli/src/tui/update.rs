@@ -297,6 +297,9 @@ fn on_connection(state: &mut AppState, connection: ConnectionState, fx: &mut Vec
         request_snapshot(state, fx, false);
         catch_up_selected(state, fx);
     } else {
+        if let Some(Dialog::Workflows(board)) = &mut state.dialog {
+            board.disconnected();
+        }
         if let Some(Dialog::Conflicts(pane)) = &mut state.dialog {
             pane.disconnected();
         }
@@ -320,6 +323,11 @@ fn on_connection(state: &mut AppState, connection: ConnectionState, fx: &mut Vec
 }
 
 fn on_tick(state: &mut AppState, fx: &mut Vec<Effect>) {
+    if let Some(Dialog::Workflows(board)) = &mut state.dialog
+        && state.status.connection == ConnectionState::Connected
+    {
+        board.tick(fx);
+    }
     if let Some(Dialog::Conflicts(pane)) = &mut state.dialog
         && state.status.connection == ConnectionState::Connected
     {
@@ -486,7 +494,9 @@ fn on_rpc_done(
     fx: &mut Vec<Effect>,
 ) {
     if let RequestTag::Conflict { token } = request {
-        if let Some(Dialog::Conflicts(pane)) = &mut state.dialog {
+        if let Some(Dialog::Workflows(board)) = &mut state.dialog {
+            board.done(token, result, fx);
+        } else if let Some(Dialog::Conflicts(pane)) = &mut state.dialog {
             pane.done(token, result, fx);
         }
         return;
@@ -852,6 +862,7 @@ fn on_paste(state: &mut AppState, text: &str) {
                 }
                 form.editor()
             }
+            Some(Dialog::Workflows(board)) => board.editor(),
             Some(Dialog::Conflicts(pane)) => pane.editor(),
             Some(Dialog::Review(pane)) => pane.editor(),
             Some(Dialog::Runs(browser)) => browser.editor(),
@@ -1047,6 +1058,10 @@ pub(super) fn tree_char(state: &mut AppState, c: char, fx: &mut Vec<Effect>) {
                 error: None,
             });
         }
+        'G' => state.open_dialog(Dialog::Workflows(Box::new(super::workflows::Board::new(
+            cursor_project(state),
+            fx,
+        )))),
         'W' => state.open_dialog(Dialog::Conflicts(Box::new(super::conflicts::Pane::new(fx)))),
         'B' => state.open_dialog(Dialog::Runs(Box::new(super::runs::Browser::new(
             cursor_project(state),
@@ -1392,6 +1407,23 @@ fn send_message(state: &mut AppState, fx: &mut Vec<Effect>) {
 
 fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
     match &state.dialog {
+        Some(Dialog::Workflows(_)) => {
+            let Some(Dialog::Workflows(board)) = &mut state.dialog else {
+                return;
+            };
+            use super::workflows::Navigation;
+            match board.key(key, state.size, fx) {
+                Navigation::Stay => (),
+                Navigation::Close => state.close_dialog(),
+                Navigation::Step => {
+                    if let Some(Dialog::Workflows(board)) = state.dialog.take() {
+                        state.dialog = Some(Dialog::Conflicts(Box::new(
+                            super::conflicts::Pane::for_step(board, fx),
+                        )));
+                    }
+                }
+            }
+        }
         Some(Dialog::Conflicts(current)) => {
             if key.printable() == Some('D')
                 && let Some(target) = current.review_target()
@@ -1403,7 +1435,12 @@ fn dialog_key(state: &mut AppState, key: KeyInput, fx: &mut Vec<Effect>) {
             } else if let Some(Dialog::Conflicts(pane)) = &mut state.dialog
                 && pane.key(key, state.size, fx)
             {
-                state.close_dialog();
+                if let Some(mut previous) = pane.previous.take() {
+                    previous.refresh(fx);
+                    state.dialog = Some(Dialog::Workflows(previous));
+                } else {
+                    state.close_dialog();
+                }
             }
         }
         Some(Dialog::Desk(_)) => super::desk::key(state, key, fx),
