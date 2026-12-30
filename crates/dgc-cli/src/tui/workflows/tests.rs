@@ -81,39 +81,28 @@ fn workflow_file_is_private_and_exclusive() {
 }
 
 #[test]
-fn workflow_drive_advances_only_after_confirmed_clean_wave() {
-    let d = draft();
-    let req = d.compile().unwrap().0;
-    let mut fx = vec![];
-    let mut b = Board::new(None, &mut vec![]);
-    b.pending = None;
+fn workflow_progress_never_drives_from_inspection() {
+    let mut b = board();
     b.page = Page::Progress;
-    let ready = json!({"id":req["id"],"digest":req["digest"],"reason":"action_required",
-        "steps":[{"name":"left","status":"succeeded"},{"name":"right","status":"succeeded"},{"name":"join","status":"ready"}]});
-    b.state = ready.clone();
-    b.observe(ready.clone(), Job::Inspect, &mut fx).unwrap();
-    assert!(fx.is_empty());
-    b.drive = Some(req.clone());
-    b.observe(ready.clone(), Job::Inspect, &mut fx).unwrap();
+    b.draft = None;
+    b.state = json!({"id":"graph.1"});
+    let ready = json!({"id":"graph.1","reason":"action_required","auto_advance":true,
+        "steps":[{"name":"left","status":"succeeded"},{"name":"join","status":"ready"}]});
+    b.refresh(&mut vec![]);
+    assert!(reply(&mut b, Ok(ready.clone())).is_empty());
+    assert!(b.automatic());
+    b.refresh(&mut vec![]);
+    let stale = b.pending.clone().unwrap().0;
     assert!(
-        matches!(fx.pop(),Some(Effect::Call{params,..}) if params["continuous"]==true && params["id"]==req["id"])
+        matches!(press(&mut b,Key::Char('s')).as_slice(),[Effect::Call{params,..}] if params["action"]=="stop_auto" && params["id"]=="graph.1")
     );
-    for reason in [
-        "waiting_permission",
-        "failed",
-        "conflict",
-        "needs_review",
-        "paused",
-    ] {
-        b.drive = Some(req.clone());
-        let mut blocked = ready.clone();
-        blocked["reason"] = json!(reason);
-        b.observe(blocked, Job::Inspect, &mut fx).unwrap();
-        assert!(b.drive.is_none() && fx.is_empty());
-    }
-    b.drive = Some(req);
-    b.disconnected();
-    assert!(b.drive.is_none());
+    b.done(stale, Ok(ready), &mut vec![]);
+    assert!(matches!(b.pending, Some((_, Job::Stop))));
+    assert!(
+        press(&mut b, Key::Esc)
+            .iter()
+            .all(|e| matches!(e,Effect::Call{params,..} if params["action"]=="list"))
+    );
 }
 
 fn board() -> Board {
@@ -164,17 +153,17 @@ fn workflow_disconnect_keeps_draft_but_invalidates_confirmation() {
     let mut profiles = draft.profiles.clone();
     profiles.profiles[0].name = "missing".into();
     press(&mut b, Key::Char('g'));
-    reply(&mut b, Ok(json!({"guarded_turns":true})));
+    reply(&mut b, Ok(json!({"daemon_drive":true})));
     reply(&mut b, Ok(json!(profiles)));
     assert!(b.error.is_some() && b.proposal.is_none());
     profiles.profiles[0].name = "a".into();
     profiles.profiles.reverse();
     press(&mut b, Key::Char('g'));
-    reply(&mut b, Ok(json!({"guarded_turns":true})));
+    reply(&mut b, Ok(json!({"daemon_drive":true})));
     reply(&mut b, Ok(json!(profiles)));
     assert_eq!(b.page, Page::Review);
     assert_eq!(b.proposal.as_ref().unwrap()["steps"][0]["profile"], "a");
-    assert!(b.drive.is_none());
+    assert!(!b.automatic());
 }
 
 #[test]
@@ -187,7 +176,7 @@ fn workflow_advance_error_reconciles_without_resubmit() {
         [Effect::SaveWorkflow(_, _, _)]
     ));
     assert!(
-        matches!(reply(&mut b,Ok(Value::Null)).as_slice(),[Effect::Call{params,..}] if params["action"]=="advance")
+        matches!(reply(&mut b,Ok(Value::Null)).as_slice(),[Effect::Call{params,..}] if params["action"]=="drive")
     );
     assert!(
         matches!(reply(&mut b,Err("reservation failed".into())).as_slice(),[Effect::Call{params,..}] if params["action"]=="inspect")
@@ -197,7 +186,7 @@ fn workflow_advance_error_reconciles_without_resubmit() {
     assert!(reply(&mut b, Ok(state)).is_empty());
     assert!(b.warning.as_ref().unwrap().contains("reservation failed"));
     assert_eq!(b.state["steps"][0]["status"], "succeeded");
-    assert!(b.drive.is_none());
+    assert!(!b.automatic());
     b.state["steps"][0]["status"] = json!("passed");
     press(&mut b, Key::Char('g'));
     assert_eq!(b.page, Page::Progress);
@@ -227,5 +216,5 @@ fn workflow_review_requires_full_size_last_page_and_successful_save() {
     assert_eq!(b.page, Page::Setup);
     let mut fx = vec![];
     b.done(stale, Ok(Value::Null), &mut fx);
-    assert!(b.draft.is_some() && b.drive.is_none() && fx.is_empty());
+    assert!(b.draft.is_some() && !b.automatic() && fx.is_empty());
 }

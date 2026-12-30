@@ -1,5 +1,4 @@
-//! Create a file-backed workflow and drive explicitly confirmed waves while
-//! this screen stays open. Background refresh is always an inspection.
+//! Submit a reviewed plan once. Progress refresh never advances a workflow.
 mod builder;
 #[cfg(test)]
 mod tests;
@@ -50,6 +49,7 @@ enum Job {
     Attach,
     Inspect,
     Advance,
+    Stop,
 }
 
 pub(super) enum Navigation {
@@ -77,8 +77,6 @@ pub struct Board {
     review_offset: usize,
     review_size: (u16, u16),
     proposal: Option<Value>,
-    // Only installed by an explicit confirmation. Never restored on reconnect.
-    drive: Option<Value>,
 }
 
 impl Board {
@@ -101,7 +99,6 @@ impl Board {
             review_offset: 0,
             review_size: (0, 0),
             proposal: None,
-            drive: None,
         };
         b.refresh(fx);
         b
@@ -144,7 +141,6 @@ impl Board {
     }
     pub(super) fn disconnected(&mut self) {
         self.pending = None;
-        self.drive = None;
         self.proposal = None;
         self.supported = false;
         self.warning = None;
@@ -170,13 +166,14 @@ impl Board {
             self.refresh(fx);
         }
     }
-    fn advance(&mut self, fx: &mut Vec<Effect>) {
-        if let Some(mut req) = self.drive.clone() {
-            req["continuous"] = json!(true);
-            self.send(Job::Advance, req, fx);
-        }
+    fn automatic(&self) -> bool {
+        self.state["auto_advance"] == true
     }
-    fn observe(&mut self, value: Value, job: Job, fx: &mut Vec<Effect>) -> Result<(), String> {
+    fn advance(&mut self, mut request: Value, fx: &mut Vec<Effect>) {
+        request["action"] = json!("drive");
+        self.send(Job::Advance, request, fx);
+    }
+    fn observe(&mut self, value: Value) -> Result<(), String> {
         if value["id"] != self.state["id"] || !value["steps"].is_array() {
             return Err("Workflow identity changed · refresh".into());
         }
@@ -190,19 +187,6 @@ impl Board {
             .iter()
             .position(|s| Some(&s["name"]) == previous.as_ref())
             .unwrap_or(0);
-        if let Some(plan) = &self.drive {
-            if self.state["digest"] != plan["digest"] {
-                return Err("Definition changed · inspect before running".into());
-            }
-            // Never retry a failed wave, skip a checkpoint or spin on a blocked
-            // receipt. The daemon repeats this guard under the workflow lock.
-            let ready = can_advance(&self.state);
-            if ready && job == Job::Inspect {
-                self.advance(fx);
-            } else if self.state["reason"] != "running" && !ready {
-                self.drive = None;
-            }
-        }
         Ok(())
     }
     pub(super) fn done(
@@ -220,7 +204,6 @@ impl Board {
         let job = *job;
         self.pending = None;
         if let Err(e) = result.and_then(|value| self.accept(job, value, fx)) {
-            self.drive = None;
             self.error = Some(escape_line(&e));
             if job == Job::Advance {
                 // An earlier reservation may have succeeded. Reconcile read-only,
@@ -239,7 +222,7 @@ impl Board {
     fn accept(&mut self, job: Job, value: Value, fx: &mut Vec<Effect>) -> Result<(), String> {
         match job {
             Job::List => {
-                self.supported = value["guarded_turns"] == true;
+                self.supported = value["daemon_drive"] == true;
                 self.list = value["workflows"].as_array().cloned().unwrap_or_default();
                 self.list
                     .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -250,7 +233,7 @@ impl Board {
                     .unwrap_or(0);
             }
             Job::Capabilities => {
-                if value["guarded_turns"] != true {
+                if value["daemon_drive"] != true {
                     return Err("Update and restart the daemon before running".into());
                 }
                 self.send(Job::Profiles, json!({}), fx);
@@ -294,8 +277,7 @@ impl Board {
                 self.draft = None;
                 self.page = Page::Progress;
                 self.selected = 0;
-                self.drive = Some(request);
-                self.advance(fx);
+                self.advance(request, fx);
             }
             Job::Attach => {
                 self.proposal = Some(value);
@@ -303,9 +285,9 @@ impl Board {
                 self.review_offset = 0;
                 self.review_size = (0, 0);
             }
-            Job::Advance | Job::Inspect => {
-                self.observe(value, job, fx)?;
-                if job == Job::Advance {
+            Job::Advance | Job::Inspect | Job::Stop => {
+                self.observe(value)?;
+                if job != Job::Inspect {
                     self.refresh(fx);
                 }
             }
@@ -327,7 +309,6 @@ impl Board {
         self.error = None;
         self.warning = None;
         self.pending = None;
-        self.drive = None;
         self.page = match self.page {
             Page::List => return Navigation::Close,
             Page::Edit | Page::Delete | Page::Discard => Page::Tasks,
@@ -360,8 +341,16 @@ impl Board {
         if key.key == Key::Esc {
             return self.back(fx);
         }
-        if self.page == Page::Progress && key.printable() == Some('s') {
-            self.drive = None;
+        if self.page == Page::Progress
+            && key.printable() == Some('s')
+            && self.automatic()
+            && matches!(self.pending, None | Some((_, Job::Inspect)))
+        {
+            self.send(
+                Job::Stop,
+                json!({"action":"stop_auto","id":self.state["id"]}),
+                fx,
+            );
             return Navigation::Stay;
         }
         if self.pending.is_some() || size.0 < 76 || size.1 < 18 {
@@ -416,9 +405,8 @@ impl Board {
                     self.warning = None;
                     self.refresh(fx);
                 } else if key.key == Key::Enter && rows.is_some_and(|r| !r.is_empty()) {
-                    self.drive = None;
                     return Ok(Navigation::Step);
-                } else if c == Some('g') && self.drive.is_none() {
+                } else if c == Some('g') && !self.automatic() {
                     if !self.supported
                         || self.state["phase"] != "active"
                         || self.state["complete"] == true
@@ -557,9 +545,9 @@ impl Board {
                     self.pending = Some((token.clone(), Job::Save));
                     fx.push(Effect::SaveWorkflow(token, self.path.text().into(), text));
                 } else {
-                    self.drive = self.proposal.take();
+                    let request = self.proposal.take().ok_or("Missing workflow")?;
                     self.page = Page::Progress;
-                    self.advance(fx);
+                    self.advance(request, fx);
                 }
             }
             _ => (),

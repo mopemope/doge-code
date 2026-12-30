@@ -1,17 +1,17 @@
 dgc tui · 110 × 26 · isolated doge-code clone
 
-Selecting a prerequisite in a draft
+Selecting two dependencies
 ┌ Task & dependencies ───────────────────────────────────────────────────────────────────────────────────────┐
-│reconnect   ·   task 2                                                                                      │
+│restart   ·   task 3                                                                                        │
 │Tab field   ←→ profile   ↑↓ dependency   Space toggle   Enter save task                                     │
 │                                                                                                            │
-│  Name     demo-b                                                                                           │
-│  Prompt   Review first task.                                                                               │
-│  Profile  ‹ codex ›  ·  codex                                                                              │
+│  Name     join                                                                                             │
+│  Prompt   d lines 815-841. Summarize how to inspect a workflow. No edits, delegation, commands or network. │
+│  Profile  ‹ claude ›  ·  claude                                                                            │
 │                                                                                                            │
-│› Depends on   1 selected   ·   empty runs in parallel                                                      │
-│› [x] demo-a                                                                                                │
-│                                                                                                            │
+│› Depends on   2 selected   ·   empty runs in parallel                                                      │
+│  [x] task-a                                                                                                │
+│› [x] task-b                                                                                                │
 │                                                                                                            │
 │                                                                                                            │
 │                                                                                                            │
@@ -28,20 +28,48 @@ Selecting a prerequisite in a draft
 │                                                                                                            │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-Two agents running in parallel
+Confirming daemon execution
+┌ Review execution ──────────────────────────────────────────────────────────────────────────────────────────┐
+│Daemon saves prompts and advances after TUI exit and daemon restart.                                        │
+│Commit prerequisite edits. Press s in progress to stop auto-advance.                                        │
+│restart.run_01a2c6d694c776c6b69d136c79d68fe9   ·   base develop                                             │
+│Project   prj_01a2c6d4305070a78588afa095907091                                                              │
+│New local TOML with prompts   /tmp/dgc-daemon-drive-KrNWs9Vk/self/restart.toml                              │
+│01  task-a   ·   claude / claude   ←   root                                                                 │
+│    Read only lines 20-88 of crates/dgc-cli/src/tui/workflows.rs. Briefly explain the role of the pending   │
+│token. No edits, commands, delegation or network.                                                           │
+│02  task-b   ·   codex / codex   ←   root                                                                   │
+│    Inspect only crates/dgc-daemon/src/agent/runs.rs lines 42-120. Briefly describe queue dispatch. No      │
+│edits, delegation, builds or network.                                                                       │
+│03  join   ·   claude / claude   ←   task-a + task-b                                                        │
+│    Read only README.md lines 815-841. Summarize how to inspect a workflow. No edits, delegation, commands  │
+│or network.                                                                                                 │
+│1–12 / 12   PgUp/Dn review   Esc back                                                                       │
+│y save new TOML and run                                                                                     │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+Parallel tasks before closing the TUI
 ┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────┐
-│build.run_01a2c6a92a7a76b881c1b0f665869a49   ·   running                                                    │
-│────────────────────  0/3 done   2 active   AUTO                                                            │
-│↑↓ select   s stop advancing   Enter inspect & stop   Esc leave                                             │
+│restart.run_01a2c6d694c776c6b69d136c79d68fe9   ·   running                                                  │
+│────────────────────  0/3 done   2 active   DAEMON AUTO                                                     │
+│↑↓ select  s stop auto  Enter inspect  Esc leave · daemon keeps running                                     │
 │                                                                                                            │
 │     TASK                        STATUS               PROVIDER   DEPENDS ON                                 │
 │› 01 task-a                      running              claude     root                                       │
-│  02 task-b                      running              codex      root                                       │
+│  02 task-b                      starting             codex      root                                       │
 │  03 join                        blocked              claude     task-a + task-b                            │
 │                                                                                                            │
 │task-a   ·   claude   ·   running                                                                           │
 │Needs   root                                                                                                │
-│Agent   agt_01a2c6a94d52765cbfae5788e1c258e2                                                                │
+│Agent   agt_01a2c6d6c0c874f2af76774dcf5da95e                                                                │
 │Independent tasks share the daemon's execution slots.                                                       │
 │                                                                                                            │
 │                                                                                                            │
@@ -56,65 +84,9 @@ Two agents running in parallel
 │                                                                                                            │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-Permission requested, automatic advancement stopped
+After daemon restart between groups, with the original TOML moved
 ┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────┐
-│build.run_01a2c6a92a7a76b881c1b0f665869a49   ·   waiting_permission                                         │
-│━━━━━━──────────────  1/3 done   0 active   OBSERVE                                                         │
-│↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back                                      │
-│                                                                                                            │
-│     TASK                        STATUS               PROVIDER   DEPENDS ON                                 │
-│› 01 task-a                      waiting_permission   claude     root                                       │
-│  02 task-b                      succeeded            codex      root                                       │
-│  03 join                        blocked              claude     task-a + task-b                            │
-│                                                                                                            │
-│task-a   ·   claude   ·   waiting_permission                                                                │
-│Needs   root                                                                                                │
-│Agent   agt_01a2c6a94d52765cbfae5788e1c258e2                                                                │
-│Esc to tree · p review permission · g to continue later.                                                    │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-
-Prerequisite edits awaiting commits
-┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────┐
-│build.run_01a2c6a92a7a76b881c1b0f665869a49   ·   action_required                                            │
-│━━━━━━━━━━━━━───────  2/3 done   0 active   OBSERVE                                                         │
-│↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back                                      │
-│                                                                                                            │
-│     TASK                        STATUS               PROVIDER   DEPENDS ON                                 │
-│  01 task-a                      succeeded            claude     root                                       │
-│  02 task-b                      succeeded            codex      root                                       │
-│› 03 join                        prerequisite_unavai… claude     task-a + task-b                            │
-│                                                                                                            │
-│join   ·   claude   ·   prerequisite_unavailable                                                            │
-│Needs   task-a + task-b                                                                                     │
-│Commit changes and stop prerequisite agents, then press g.                                                  │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-│                                                                                                            │
-└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-
-Both commits included, dependent task complete
-┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────┐
-│build.run_01a2c6a92a7a76b881c1b0f665869a49   ·   complete                                                   │
+│restart.run_01a2c6d694c776c6b69d136c79d68fe9   ·   complete                                                 │
 │━━━━━━━━━━━━━━━━━━━━  3/3 done   0 active   OBSERVE                                                         │
 │↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back                                      │
 │                                                                                                            │
@@ -125,7 +97,63 @@ Both commits included, dependent task complete
 │                                                                                                            │
 │join   ·   claude   ·   succeeded                                                                           │
 │Needs   task-a + task-b                                                                                     │
-│Agent   agt_01a2c6aa3fdf7372a88dc4dbc2379cc9                                                                │
+│Agent   agt_01a2c6d6f99172d1b3ba054f3c7012ca                                                                │
+│All steps complete.                                                                                         │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+Separate workflow queued behind another Run
+┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────┐
+│queue.run_01a2c6d87f1b74cd87984b73f088ce40   ·   running                                                    │
+│────────────────────  0/3 done   0 active   DAEMON AUTO                                                     │
+│↑↓ select  s stop auto  Enter inspect  Esc leave · daemon keeps running                                     │
+│                                                                                                            │
+│     TASK                        STATUS               PROVIDER   DEPENDS ON                                 │
+│› 01 task-a                      queued               claude     root                                       │
+│  02 task-b                      queued               codex      root                                       │
+│  03 join                        blocked              claude     task-a + task-b                            │
+│                                                                                                            │
+│task-a   ·   claude   ·   queued                                                                            │
+│Needs   root                                                                                                │
+│Agent   agt_01a2c6d8ade575d9b5eb8ab899f341fd                                                                │
+│Independent tasks share the daemon's execution slots.                                                       │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+│                                                                                                            │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+After recovering both queued attempts and completing the dependent task
+┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────┐
+│queue.run_01a2c6d87f1b74cd87984b73f088ce40   ·   complete                                                   │
+│━━━━━━━━━━━━━━━━━━━━  3/3 done   0 active   OBSERVE                                                         │
+│↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back                                      │
+│                                                                                                            │
+│     TASK                        STATUS               PROVIDER   DEPENDS ON                                 │
+│  01 task-a                      succeeded            claude     root                                       │
+│  02 task-b                      succeeded            codex      root                                       │
+│› 03 join                        succeeded            claude     task-a + task-b                            │
+│                                                                                                            │
+│join   ·   claude   ·   succeeded                                                                           │
+│Needs   task-a + task-b                                                                                     │
+│Agent   agt_01a2c6d8f92f755e9c11dcab25a693ba                                                                │
 │All steps complete.                                                                                         │
 │                                                                                                            │
 │                                                                                                            │

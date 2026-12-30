@@ -1,4 +1,4 @@
-//! Explicit, restartable workflow advancement. No background replay.
+//! Single advances and explicitly authorized daemon workflows.
 pub mod plan;
 use super::{CliResult, connect, stdout::write_line};
 use crate::output::escape_json_line;
@@ -26,6 +26,10 @@ pub enum Command {
         id: String,
     },
     Resume {
+        id: String,
+    },
+    /// Disable automatic advancement. Submitted runs continue.
+    StopAuto {
         id: String,
     },
     Cancel {
@@ -70,6 +74,9 @@ pub enum Command {
         /// Bound foreground resolution (default: 15m).
         #[arg(long,requires="resolve",value_parser=super::monitor::duration)]
         timeout: Option<std::time::Duration>,
+        /// Save prompts and advance agent steps in the daemon across restarts.
+        #[arg(long, conflicts_with_all=["dry_run","start_checks","resolve","confirm"])]
+        background: bool,
         /// Show ordered steps without contacting the daemon.
         #[arg(long)]
         dry_run: bool,
@@ -90,6 +97,7 @@ async fn control(command: Command, json: bool) -> CliResult<ExitCode> {
         Command::Wait { id, timeout } => (json!({"action":"show","id":id}), true, timeout),
         Command::Pause { id } => (json!({"action":"pause","id":id}), false, None),
         Command::Resume { id } => (json!({"action":"resume","id":id}), false, None),
+        Command::StopAuto { id } => (json!({"action":"stop_auto","id":id}), false, None),
         Command::Cancel { id } => (json!({"action":"cancel","id":id}), false, None),
         Command::Retry {
             id,
@@ -108,7 +116,9 @@ async fn control(command: Command, json: bool) -> CliResult<ExitCode> {
         loop {
             let r: Value = client.call(WORKFLOW, &query).await?;
             let code = match r["reason"].as_str() {
-                Some("running") if wait => {
+                Some("running" | "action_required")
+                    if wait && (r["reason"] == "running" || r["auto_advance"] == true) =>
+                {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     continue;
                 }
@@ -139,10 +149,15 @@ fn display(r: &Value, json: bool) -> CliResult<()> {
         if let Some(list) = r["workflows"].as_array() {
             for item in list {
                 write_line!(
-                    "{}  {}  {}",
+                    "{}  {}  {}{}",
                     field(item, "id"),
                     field(item, "phase"),
-                    field(item, "project")
+                    field(item, "project"),
+                    if item["auto_advance"] == true {
+                        "  daemon-auto"
+                    } else {
+                        ""
+                    }
                 )?;
             }
         } else {
@@ -152,6 +167,11 @@ fn display(r: &Value, json: bool) -> CliResult<()> {
                 field(r, "phase"),
                 field(r, "reason")
             )?;
+            if r["auto_advance"] == true {
+                write_line!("daemon-auto  {}", field(r, "phase"))?;
+            } else if r["auto_stop"].is_string() {
+                write_line!("auto-advance stopped  {}", field(r, "auto_stop"))?;
+            }
             for s in r["steps"].as_array().into_iter().flatten() {
                 write_line!(
                     "{}  {}  {}  {}  {}",
@@ -203,6 +223,7 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         provider,
         check,
         timeout,
+        background,
         dry_run,
     } = command
     else {
@@ -242,6 +263,9 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     )?;
     request["confirm"] = json!(confirm);
     request["start_checks"] = json!(start_checks);
+    if background {
+        request["action"] = json!("drive");
+    }
     let Some(step) = resolve else {
         let r: Value = client.call(WORKFLOW, &request).await?;
         display(&r, json)?;

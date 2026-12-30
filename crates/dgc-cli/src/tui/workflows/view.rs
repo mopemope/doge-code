@@ -180,8 +180,13 @@ impl Board {
                     lines.push(item(
                         i == self.selected,
                         format!(
-                            "{:<10} {:>2} steps   {}",
+                            "{:<10} {} {:>2} steps   {}",
                             field(&v["phase"]),
+                            if v["auto_advance"] == true {
+                                "AUTO"
+                            } else {
+                                "    "
+                            },
                             v["steps"],
                             field(&v["id"])
                         ),
@@ -202,10 +207,10 @@ impl Board {
                 let room = h - 4;
                 let last = (offset + room).min(rows.len());
                 lines.push(label(
-                    "Run independent tasks together, then advance as dependencies finish.",
+                    "Daemon saves prompts and advances after TUI exit and daemon restart.",
                 ));
                 lines.push(hint(
-                    "Stops at gates, errors or when you leave. Commit prerequisite edits.",
+                    "Commit prerequisite edits. Press s in progress to stop auto-advance.",
                 ));
                 lines.extend(rows.iter().skip(offset).take(room).cloned().map(Line::from));
                 lines.push(hint(format!(
@@ -417,20 +422,31 @@ impl Board {
             ),
             Span::raw(format!("  {done}/{} done   {active} active   ", rows.len())),
             Span::styled(
-                if self.drive.is_some() {
-                    "AUTO"
+                if self.automatic() {
+                    if self.state["phase"] == "paused" {
+                        "DAEMON PAUSED"
+                    } else {
+                        "DAEMON AUTO"
+                    }
                 } else {
                     "OBSERVE"
                 },
                 accent(),
             ),
         ]));
-        lines.push(hint(if self.drive.is_some() {
-            "↑↓ select   s stop advancing   Enter inspect & stop   Esc leave"
+        lines.push(hint(if self.automatic() {
+            "↑↓ select  s stop auto  Enter inspect  Esc leave · daemon keeps running"
         } else {
             "↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back"
         }));
-        lines.push(Line::default());
+        if self.state["auto_stop"].is_string() && self.state["auto_stop"] != "complete" {
+            lines.push(hint(format!(
+                "Auto-advance stopped · {}",
+                field(&self.state["auto_stop"])
+            )));
+        } else {
+            lines.push(Line::default());
+        }
         let name = (w / 4).clamp(14, 28);
         lines.push(hint(format!(
             "     {:name$} {:20} {:9}  {}",
@@ -479,7 +495,7 @@ impl Board {
                 "prerequisite_unavailable" => {
                     "Commit changes and stop prerequisite agents, then press g."
                 }
-                "waiting_permission" => "Esc to tree · p review permission · g to continue later.",
+                "waiting_permission" => "Esc to tree · p review permission. No automatic approval.",
                 "conflict" | "manual_conflict" => {
                     "Enter to inspect the original merge and resolution options."
                 }

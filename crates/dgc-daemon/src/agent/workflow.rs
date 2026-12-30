@@ -1,5 +1,8 @@
-//! Only explicit advancement may submit work. Prompt bytes remain in the run
-//! ledger, whose deterministic request keys also recover a lost workflow reply.
+//! A single lock serializes explicit advances and opted-in daemon turns.
+//! Deterministic run receipts also recover a lost workflow reply.
+mod driver;
+pub(crate) use driver::Recovery;
+pub(super) use driver::bind_ticket;
 mod resolution;
 use super::{integration, ledger::unavailable, runs::Runs};
 use dgc_protocol::{
@@ -37,6 +40,10 @@ pub(crate) struct Flow {
     digest: String,
     steps: Vec<Step>,
     phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    driver: Option<driver::Driver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_stop: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -67,20 +74,26 @@ pub(super) enum Action {
         attempt: AttemptId,
         confirm: Vec<String>,
     },
-    Advance {
+    StopAuto {
         id: String,
-        project: ProjectId,
-        digest: String,
-        base: String,
-        steps: Vec<Step>,
-        prompts: Vec<Option<String>>,
-        confirm: Vec<String>,
-        start_checks: bool,
-        #[serde(default)]
-        continuous: bool,
-        #[serde(default)]
-        resolve: Option<Box<Resolve>>,
     },
+    Drive(Plan),
+    Advance(Plan),
+}
+#[derive(Deserialize)]
+pub(super) struct Plan {
+    id: String,
+    project: ProjectId,
+    digest: String,
+    base: String,
+    steps: Vec<Step>,
+    prompts: Vec<Option<String>>,
+    confirm: Vec<String>,
+    start_checks: bool,
+    #[serde(default)]
+    continuous: bool,
+    #[serde(default)]
+    resolve: Option<Box<Resolve>>,
 }
 fn invalid(s: &str) -> RpcError {
     RpcError::new(INVALID_STATE, s)
@@ -227,15 +240,23 @@ impl Runs {
     pub(super) async fn workflow(&self, action: Action) -> Result<Value, RpcError> {
         let store = &self.agents.shared.store;
         let id = match &action {
-            Action::Capabilities => return Ok(json!({"guarded_turns":true,"resolution":true})),
+            Action::Capabilities => {
+                return Ok(json!({"guarded_turns":true,"daemon_drive":true,"resolution":true}));
+            }
             Action::List => {
-                return Ok(
-                    json!({"guarded_turns":true,"workflows":store.workflows().map_err(unavailable)?.iter().map(|f|json!({"id":f.id,"project":f.project,"phase":f.phase,"steps":f.steps.len()})).collect::<Vec<_>>()}),
-                );
+                let active = self.flows.lock().await;
+                let workflows=store.workflows().map_err(unavailable)?.into_iter().map(|mut f|{
+                    f.reconcile_view(&active);
+                    json!({"id":f.id,"project":f.project,"phase":f.phase,
+                        "auto_advance":f.driver.is_some(),"auto_stop":f.auto_stop,"steps":f.steps.len()})
+                }).collect::<Vec<_>>();
+                return Ok(json!({"guarded_turns":true,"daemon_drive":true,"workflows":workflows}));
             }
             Action::Inspect { id, .. }
             | Action::Show { id }
-            | Action::Advance { id, .. }
+            | Action::Drive(Plan { id, .. })
+            | Action::Advance(Plan { id, .. })
+            | Action::StopAuto { id }
             | Action::Retry { id, .. }
             | Action::Pause { id }
             | Action::Resume { id }
@@ -244,24 +265,32 @@ impl Runs {
         if !valid_id(id) {
             return Err(invalid("expected workflow ID NAME.REQUEST"));
         }
-        let _control = self.flows.lock().await;
+        let mut active = self.flows.lock().await;
         let saved = store.workflow(id).map_err(unavailable)?;
         if saved.as_ref().is_some_and(|r| r.id != *id) {
             return Err(invalid("workflow ID mismatch"));
         }
-        if let Action::Advance {
-            id,
-            project,
-            base,
-            steps,
-            digest,
-            prompts,
-            confirm,
-            start_checks,
-            continuous,
-            resolve,
-        } = action
-        {
+        let background = matches!(action, Action::Drive(_));
+        if let Action::Advance(plan) | Action::Drive(plan) = action {
+            let Plan {
+                id,
+                project,
+                base,
+                steps,
+                digest,
+                prompts,
+                confirm,
+                start_checks,
+                continuous,
+                resolve,
+            } = plan;
+            if background
+                && (resolve.is_some() || !confirm.is_empty() || start_checks || continuous)
+            {
+                return Err(invalid(
+                    "daemon drive cannot confirm gates, resolve or start checks",
+                ));
+            }
             if let Some(r) = &resolve {
                 integration::validate(std::slice::from_ref(&r.check))?;
                 if saved.is_none()
@@ -280,7 +309,9 @@ impl Runs {
                 confirm,
                 start_checks,
             };
-            let f = Flow {
+            let mut f = Flow {
+                driver: None,
+                auto_stop: None,
                 id,
                 project,
                 base,
@@ -289,7 +320,10 @@ impl Runs {
                 phase: "active".into(),
             };
             f.validate(&input)?;
-            if let Some(old) = saved {
+            if background {
+                f.enable(&self.agents, &input)?;
+            }
+            if let Some(mut old) = saved {
                 if old.phase != "active"
                     || old.digest != f.digest
                     || old.steps != f.steps
@@ -297,6 +331,19 @@ impl Runs {
                     || old.base != f.base
                 {
                     return Err(invalid("workflow paused, cancelled or changed"));
+                }
+                if let Some(driver) = &old.driver {
+                    if background
+                        && f.driver
+                            .as_ref()
+                            .is_some_and(|new| new.binding == driver.binding)
+                    {
+                        if !active.contains(&old.id) {
+                            return self.drive_once(&mut old, &mut active).await;
+                        }
+                        return self.evaluate(&old, None, &[], None).await;
+                    }
+                    return Err(invalid("stop automatic advancement first"));
                 }
             } else {
                 // On upgrade, a mismatched plan must not take ownership of an
@@ -310,7 +357,14 @@ impl Runs {
                         return Err(invalid("workflow definition changed"));
                     }
                 }
+                // Make partial reservations discoverable. Arm only after
+                // the first turn has durably recorded its receipts.
+                let driver = f.driver.take();
                 store.save_workflow(&f).map_err(unavailable)?;
+                f.driver = driver;
+            }
+            if background {
+                return self.drive_once(&mut f, &mut active).await;
             }
             if continuous {
                 // Only admit a new wave when the previous one is fully settled.
@@ -323,6 +377,9 @@ impl Runs {
             return self.evaluate(&f, Some(input), &[], None).await;
         }
         let mut f = saved.ok_or_else(|| invalid("workflow missing"))?;
+        if matches!(action, Action::Inspect { .. } | Action::Show { .. }) {
+            f.reconcile_view(&active);
+        }
         match action {
             Action::Inspect {
                 preview, confirm, ..
@@ -341,13 +398,17 @@ impl Runs {
             Action::Show { .. } => return self.evaluate(&f, None, &[], None).await,
             Action::Pause { .. } if f.phase == "active" => f.phase = "paused".into(),
             Action::Resume { .. } if f.phase == "paused" => f.phase = "active".into(),
-            Action::Cancel { .. } => f.phase = "cancelled".into(),
+            Action::Cancel { .. } => {
+                f.phase = "cancelled".into();
+                f.disable("cancelled");
+            }
+            Action::StopAuto { .. } => f.disable("stopped"),
             Action::Retry {
                 step,
                 attempt,
                 confirm,
                 ..
-            } if f.phase == "active" => {
+            } if f.phase == "active" && f.driver.is_none() => {
                 let report = self.evaluate(&f, None, &confirm, None).await?;
                 let row = report["steps"]
                     .as_array()
@@ -373,7 +434,7 @@ impl Runs {
             }
             _ => return Err(invalid("workflow transition refused")),
         }
-        store.save_workflow(&f).map_err(unavailable)?;
+        self.persist(&f, &mut active)?;
         Ok(self.evaluate(&f,None,&[],None).await.unwrap_or_else(|_|json!({"id":f.id,"phase":f.phase,"reason":"observation_unavailable","complete":false})))
     }
 
@@ -520,6 +581,7 @@ impl Runs {
                             ],
                         },
                         &gates,
+                        f.driver.as_ref().map(|d| d.binding.as_str()),
                     )
                     .await?
                 } else if let Some(r) = records.iter().find(|r| {
@@ -745,7 +807,7 @@ impl Runs {
             "action_required"
         };
         Ok(
-            json!({"id":f.id,"digest":f.digest,"phase":f.phase,"base":pinned,"steps":rows,"complete":complete,"reason":reason}),
+            json!({"id":f.id,"digest":f.digest,"phase":f.phase,"base":pinned,"auto_advance":f.driver.is_some(),"auto_stop":f.auto_stop,"steps":rows,"complete":complete,"reason":reason}),
         )
     }
 }

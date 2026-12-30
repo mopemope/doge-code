@@ -46,6 +46,7 @@ fn fixture(root: &Path) -> (DaemonDispatcher, Arc<Store>) {
                 scripts.clone(),
                 2,
                 watch::channel(false).1,
+                Default::default(),
             )
             .0,
             config,
