@@ -471,9 +471,10 @@ if [ "$*" = 'remote get-url --push --all origin' ]; then
 fi
 case " $* " in
   *" push "*)
-    [ "$6" = git@github.com:fixture/doge-code.git ] || exit 2
-    case "$7" in *:refs/heads/dgc/integration-run_*) ;; *) exit 3 ;; esac
-    exec /usr/bin/git push "$(dirname "$0")/origin.git" "$7" ;;
+    case "$6" in --force-with-lease=refs/heads/dgc/integration-run_*:*) ;; *) exit 4 ;; esac
+    [ "$7" = git@github.com:fixture/doge-code.git ] || exit 2
+    case "$8" in *:refs/heads/dgc/integration-run_*) ;; *) exit 3 ;; esac
+    exec /usr/bin/git push "$6" "$(dirname "$0")/origin.git" "$8" ;;
 esac
 exec /usr/bin/git "$@"
 "#,
@@ -557,8 +558,39 @@ exec '{}' '{}' "$@"
     assert_eq!(green["steps"][1]["status"], "succeeded");
     assert!(green["steps"][1]["reviewer"].is_string());
     assert_success(&a.run(&["daemon", "stop"]));
+    // A permanent delivery error releases the driver instead of looping.
+    let saved = fs::read(record(&a)).unwrap();
+    let mut changed: Value = serde_json::from_slice(&saved).unwrap();
+    changed["data"]["delivery"]["head"] = serde_json::json!("0".repeat(40));
+    changed["data"]["delivery"]["next"] = serde_json::json!(0);
+    fs::write(record(&a), serde_json::to_vec(&changed).unwrap()).unwrap();
+    start_daemon();
+    let stopped = wait_for(&a, |s| s["auto_advance"] == false);
+    assert_eq!(stopped["auto_stop"], "driver_unavailable", "{stopped}");
+    assert_eq!(stopped["reason"], "action_required");
+    assert_success(&a.run(&["daemon", "stop"]));
+    fs::write(record(&a), saved).unwrap();
+    // The second green read is normal. The PR then moves to another base
+    // before the merge, which must not be sent.
+    let retarget = bin.join("retarget");
+    fs::write(&retarget, "1").unwrap();
     start_daemon();
     assert_eq!(json(&a.run(&args))["delivery"]["pr"], 7);
+    assert!(
+        !a.run(&["workflow", "wait", ID, "--timeout", "90s"])
+            .status
+            .success()
+    );
+    let blocked = control(&a, "show");
+    assert_eq!(blocked["delivery"]["status"], "blocked", "{blocked}");
+    assert_eq!(blocked["delivery"]["detail"], "remote_changed");
+    assert_eq!(blocked["auto_advance"], false);
+    assert!(!bin.join("merged").exists());
+    // Repeating the request right after the observed stop re-arms it.
+    fs::remove_file(&retarget).unwrap();
+    let resumed = json(&a.run(&args));
+    assert_eq!(resumed["auto_advance"], true, "{resumed}");
+    assert_eq!(resumed["delivery"]["status"], "watching");
     let s = json(&a.run(&["--json", "workflow", "wait", ID, "--timeout", "60s"]));
     assert_eq!(s["complete"], true);
     assert_eq!(s["delivery"]["status"], "merged");

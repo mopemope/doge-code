@@ -284,7 +284,12 @@ impl Runs {
             && state["integration"]["status"] == "passed"
             && state["reason"] == "running"
         {
-            self.ship_tick(&mut f, &state).await?;
+            // Any remaining error is not a counted GitHub read failure. Stop
+            // here too instead of retrying it on every daemon turn.
+            if let Err(e) = self.ship_tick(&mut f, &state).await {
+                self.flows.lock().await.remove(id);
+                return Err(e);
+            }
         }
         Ok(())
     }

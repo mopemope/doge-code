@@ -41,6 +41,13 @@ assert fields["owner"] + "/" + fields["name"] == repo
 base = git("rev-parse", fields["base"])
 head = git("for-each-ref", "--format=%(objectname)", fields["source"])
 nodes = []
+# Report another target branch after the given number of further queries.
+retarget = root / "retarget"
+moved = False
+if retarget.exists():
+    left = int(retarget.read_text())
+    moved = left == 0
+    retarget.write_text(str(max(left - 1, 0)))
 if pr.exists():
     req = json.loads(pr.read_text())
     ok = git("show", head + ":ci-proof.txt") == "fixed"
@@ -52,7 +59,7 @@ if pr.exists():
     contexts = dict(pageInfo=dict(hasNextPage=False), nodes=[job])
     commit = dict(oid=head, statusCheckRollup=dict(state=job["conclusion"], contexts=contexts))
     nodes.append(dict(number=7, state="MERGED" if merged.exists() else "OPEN",
-                      baseRefName=req["base"], baseRefOid=base, headRefName=req["head"],
+                      baseRefName="release" if moved else req["base"], baseRefOid=base, headRefName=req["head"],
                       headRefOid=head, headRepository=dict(nameWithOwner=repo),
                       reviewDecision=None, isDraft=False, mergeStateStatus="CLEAN",
                       reviewThreads=dict(pageInfo=dict(hasNextPage=False), nodes=[]),

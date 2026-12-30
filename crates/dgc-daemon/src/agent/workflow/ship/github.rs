@@ -170,10 +170,14 @@ impl Remote<'_> {
         .then(|| url.to_owned())
     }
 
-    pub(super) async fn push(&self, head: &str, url: &str) -> bool {
-        if !self.direct_transport().await {
-            return false;
-        }
+    pub(super) async fn push(&self, head: &str, url: &str, expected: Option<&str>) -> bool {
+        self.direct_transport().await && self.push_ref(head, url, expected).await
+    }
+
+    // The lease makes the remote compare against the observed SHA, or against
+    // absence for a new branch. Preflight already required `head` to descend
+    // from that SHA, so a matching lease never rewrites history.
+    async fn push_ref(&self, head: &str, url: &str, expected: Option<&str>) -> bool {
         exec(
             "git",
             self.path,
@@ -183,6 +187,11 @@ impl Remote<'_> {
                 "push",
                 "--no-follow-tags",
                 "--recurse-submodules=no",
+                &format!(
+                    "--force-with-lease=refs/heads/{}:{}",
+                    self.branch,
+                    expected.unwrap_or_default()
+                ),
                 url,
                 &format!("{head}:refs/heads/{}", self.branch),
             ],
@@ -256,6 +265,26 @@ impl Snapshot {
             _ => Err(()),
         }
     }
+    pub(super) fn mergeable(
+        &self,
+        r: &Remote<'_>,
+        base: &str,
+        number: u64,
+        head: &str,
+        target: &Target,
+    ) -> bool {
+        self.same_base(base)
+            && self
+                .current(r, base, Some(number))
+                .is_ok_and(|(ref_head, pr)| {
+                    ref_head == Some(head)
+                        && pr.is_some_and(|p| {
+                            p["headRefOid"] == head
+                                && p["state"] == "OPEN"
+                                && checks(p, target, head) == Checks::Pass
+                        })
+                })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -275,7 +304,12 @@ pub(super) fn checks(p: &Value, target: &Target, head: &str) -> Checks {
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r["isResolved"] == false))
     {
-        return Wait;
+        // A required job that failed needs a repair whether or not a human
+        // has reviewed this commit. Reviews still gate the merge.
+        return match ci(p, target, head) {
+            Failed(job) if p["isDraft"] == false => Failed(job),
+            _ => Wait,
+        };
     }
     if p["isDraft"] != false
         || !matches!(p.get("reviewDecision"), Some(Value::Null))
@@ -287,6 +321,11 @@ pub(super) fn checks(p: &Value, target: &Target, head: &str) -> Checks {
     {
         return Blocked;
     }
+    ci(p, target, head)
+}
+
+fn ci(p: &Value, target: &Target, head: &str) -> Checks {
+    use Checks::*;
     let commit = &p["commits"]["nodes"][0]["commit"];
     if commit["oid"] != head {
         return Blocked;
@@ -459,5 +498,127 @@ mod tests {
         assert_eq!(checks(&p, &target(), "sha"), Checks::Blocked);
         jobs(&mut p)[0]["conclusion"] = json!("FAILURE");
         assert_eq!(checks(&p, &target(), "sha"), Checks::Failed("Build".into()));
+    }
+    #[test]
+    fn workflow_ship_repairs_failed_ci_before_review() {
+        let failed = Checks::Failed("Build".into());
+        let mut p = pull();
+        jobs(&mut p)[0]["conclusion"] = json!("FAILURE");
+        jobs(&mut p)[1]["conclusion"] = json!("SKIPPED");
+        for decision in ["REVIEW_REQUIRED", "CHANGES_REQUESTED"] {
+            p["reviewDecision"] = json!(decision);
+            assert_eq!(checks(&p, &target(), "sha"), failed);
+        }
+        p["reviewDecision"] = Value::Null;
+        p["reviewThreads"]["nodes"] = json!([{"isResolved":false}]);
+        assert_eq!(checks(&p, &target(), "sha"), failed);
+        jobs(&mut p)[1]["status"] = json!("IN_PROGRESS");
+        assert_eq!(checks(&p, &target(), "sha"), Checks::Wait);
+        jobs(&mut p)[1]["status"] = json!("COMPLETED");
+        p["isDraft"] = json!(true);
+        assert_eq!(checks(&p, &target(), "sha"), Checks::Wait);
+    }
+    #[test]
+    fn workflow_ship_merges_only_the_recorded_target() {
+        let (base, head) = ("b".repeat(40), "a".repeat(40));
+        let r = Remote {
+            path: Path::new("/"),
+            repo: "a/b".into(),
+            base: "develop".into(),
+            branch: "topic".into(),
+        };
+        let mut p = pull();
+        p["state"] = json!("OPEN");
+        p["headRefOid"] = json!(head);
+        p["headRepository"] = json!({"nameWithOwner":"a/b"});
+        p["baseRefName"] = json!("develop");
+        p["baseRefOid"] = json!(base);
+        p["commits"]["nodes"][0]["commit"]["oid"] = json!(head);
+        let good = json!({"nameWithOwner":"a/b","head":{"target":{"oid":head}},"base":{"target":{"oid":base}},"pullRequests":{"nodes":[p]}});
+        let ok = |v: Value| Snapshot(v).mergeable(&r, &base, 3, &head, &target());
+        assert!(ok(good.clone()));
+        for (pointer, value) in [
+            ("/pullRequests/nodes/0/baseRefName", json!("release")),
+            ("/pullRequests/nodes/0/state", json!("CLOSED")),
+            (
+                "/pullRequests/nodes/0/reviewDecision",
+                json!("REVIEW_REQUIRED"),
+            ),
+            ("/base/target/oid", json!(head)),
+            ("/head/target/oid", json!(base)),
+        ] {
+            let mut v = good.clone();
+            *v.pointer_mut(pointer).unwrap() = value;
+            assert!(!ok(v), "{pointer}");
+        }
+    }
+    #[tokio::test]
+    async fn workflow_ship_push_requires_the_observed_remote_sha() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let bare = path.join("remote.git");
+        let url = bare.to_str().unwrap();
+        let r = Remote {
+            path,
+            repo: "a/b".into(),
+            base: "main".into(),
+            branch: "topic".into(),
+        };
+        exec("git", path, &["init", "-q"]).await.unwrap();
+        exec("git", path, &["init", "-q", "--bare", url])
+            .await
+            .unwrap();
+        let mut commits = vec![];
+        for _ in 0..3 {
+            exec(
+                "git",
+                path,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "step",
+                ],
+            )
+            .await
+            .unwrap();
+            let sha = exec("git", path, &["rev-parse", "HEAD"]).await.unwrap();
+            commits.push(sha.trim().to_owned());
+        }
+        let [base, first, second] = &commits[..] else {
+            panic!("expected three commits")
+        };
+        let topic = async || {
+            exec("git", &bare, &["rev-parse", "refs/heads/topic"])
+                .await
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        // Someone else creates the branch at the base after it was absent.
+        exec(
+            "git",
+            path,
+            &["push", "-q", url, &format!("{base}:refs/heads/topic")],
+        )
+        .await
+        .unwrap();
+        assert!(!r.push_ref(first, url, None).await);
+        assert_eq!(&topic().await, base);
+        exec("git", &bare, &["update-ref", "-d", "refs/heads/topic"])
+            .await
+            .unwrap();
+        assert!(r.push_ref(first, url, None).await);
+        assert!(!r.push_ref(second, url, Some(base)).await);
+        assert_eq!(&topic().await, first);
+        assert!(r.push_ref(second, url, Some(first)).await);
+        assert_eq!(&topic().await, second);
     }
 }

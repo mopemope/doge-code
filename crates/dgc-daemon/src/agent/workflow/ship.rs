@@ -3,6 +3,7 @@
 mod github;
 use super::*;
 use github::{Checks, Remote};
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_REPAIRS: usize = 2;
@@ -158,6 +159,26 @@ impl Delivery {
             self.stop(Stage::Unknown, "check_remote_state");
         }
     }
+    // A merged PR without a usable merge commit is an incomplete observation.
+    // Count it like a failed read so that it cannot be retried forever.
+    fn receipt(&mut self, pr: &Value) {
+        match github::sha(&pr["mergeCommit"]["oid"]) {
+            Ok(oid) => {
+                self.merge = Some(oid.to_owned());
+                self.stage = Stage::Merged;
+                self.errors = 0;
+                self.detail = None;
+            }
+            Err(_) => self.observe_error(),
+        }
+    }
+    fn settled(&self) -> Option<&'static str> {
+        match self.stage {
+            Stage::Merged => Some("complete"),
+            Stage::Blocked | Stage::Unknown | Stage::Failed => Some(self.reason(true)),
+            _ => None,
+        }
+    }
 }
 
 impl Flow {
@@ -200,14 +221,19 @@ impl Flow {
 }
 
 impl Runs {
-    fn save_delivery(&self, f: &mut Flow, d: &Delivery) -> Result<(), RpcError> {
+    // Release the driver in the same write as a final or stopped stage. Once
+    // a client can observe the stop, repeating its request must re-arm.
+    fn save_delivery(
+        &self,
+        f: &mut Flow,
+        d: &Delivery,
+        active: &mut BTreeSet<String>,
+    ) -> Result<(), RpcError> {
         f.delivery = Some(d.clone());
-        self.agents
-            .shared
-            .store
-            .save_workflow(f)
-            .map_err(unavailable)?;
-        Ok(())
+        if let Some(reason) = d.settled() {
+            f.disable(reason);
+        }
+        self.persist(f, active)
     }
 
     // Polls never launch work on observation RPCs. A lost mutation response
@@ -250,7 +276,7 @@ impl Runs {
             None
         };
         let snapshot = remote.read().await;
-        let active = self.flows.lock().await;
+        let mut active = self.flows.lock().await;
         if !active.contains(&f.id) {
             return Ok(());
         }
@@ -276,28 +302,27 @@ impl Runs {
         d.branch = Some(branch);
         let Ok(snapshot) = snapshot else {
             d.observe_error();
-            return self.save_delivery(f, &d);
+            return self.save_delivery(f, &d, &mut active);
         };
-        d.errors = 0;
-        d.detail = None;
-        d.next = 0;
         let observed = snapshot.current(&remote, base, d.pr);
         let Ok((ref_head, pr)) = observed else {
             d.stop(Blocked, "remote_changed");
-            return self.save_delivery(f, &d);
+            return self.save_delivery(f, &d, &mut active);
         };
         if let Some(p) = pr
             && p["state"] == "MERGED"
             && d.pr.is_some()
             && p["headRefOid"] == head
         {
-            d.merge = Some(github::sha(&p["mergeCommit"]["oid"])?.to_string());
-            d.stage = Merged;
-            return self.save_delivery(f, &d);
+            d.receipt(p);
+            return self.save_delivery(f, &d, &mut active);
         }
+        d.errors = 0;
+        d.detail = None;
+        d.next = 0;
         if !snapshot.same_base(base) {
             d.stop(Blocked, "base_changed");
-            return self.save_delivery(f, &d);
+            return self.save_delivery(f, &d, &mut active);
         }
         match d.stage {
             Local | Repairing => {
@@ -313,9 +338,9 @@ impl Runs {
                 {
                     d.head = Some(head.to_owned());
                     d.stage = Pushing;
-                    self.save_delivery(f, &d)?;
+                    self.save_delivery(f, &d, &mut active)?;
                     // Never resend a push after an ambiguous result.
-                    if !remote.push(head, &url).await {
+                    if !remote.push(head, &url, ref_head).await {
                         d.detail = Some("verify_push".into());
                     }
                 } else {
@@ -325,7 +350,7 @@ impl Runs {
             Pushing if ref_head == Some(head) && d.pr.is_none() && pr.is_none() => d.stage = Pushed,
             Pushed if ref_head == Some(head) && pr.is_none() => {
                 d.stage = Creating;
-                self.save_delivery(f, &d)?;
+                self.save_delivery(f, &d, &mut active)?;
                 if let Ok(number) = remote.create(&d.target).await {
                     d.pr = Some(number);
                 }
@@ -370,12 +395,25 @@ impl Runs {
                     }
                     Checks::Failed(_) => d.stop(Failed, "ci_repair_limit"),
                     Checks::Pass if d.stage != Passing => d.stage = Passing,
+                    // Local evidence was evaluated after the first read, and
+                    // the merge API compares only the head. Read the target
+                    // again so that nothing slow separates it from the merge.
                     Checks::Pass => {
-                        d.stage = Merging;
-                        d.next = 0;
-                        self.save_delivery(f, &d)?;
-                        if !remote.merge(n, head).await {
-                            d.detail = Some("verify_merge".into());
+                        if remote
+                            .read()
+                            .await
+                            .is_ok_and(|last| last.mergeable(&remote, base, n, head, &d.target))
+                        {
+                            d.stage = Merging;
+                            d.next = 0;
+                            self.save_delivery(f, &d, &mut active)?;
+                            if !remote.merge(n, head).await {
+                                d.detail = Some("verify_merge".into());
+                            }
+                        } else if d.polls < 120 {
+                            d.stage = Watching;
+                        } else {
+                            d.stop(Blocked, "ci_timeout");
                         }
                     }
                 }
@@ -383,6 +421,55 @@ impl Runs {
             Pushing | Creating | Merging => d.stop(Unknown, "check_remote_state"),
             _ => d.stop(Blocked, "remote_changed"),
         }
-        self.save_delivery(f, &d)
+        self.save_delivery(f, &d, &mut active)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delivery(stage: Stage) -> Delivery {
+        Delivery {
+            target: Target {
+                repo: "a/b".into(),
+                title: "PR".into(),
+                body: String::new(),
+                workflow: "CI".into(),
+                jobs: vec!["Test".into()],
+                merge: true,
+            },
+            repairs: vec![],
+            stage,
+            resume: None,
+            branch: None,
+            head: None,
+            pr: Some(3),
+            merge: None,
+            next: 0,
+            polls: 0,
+            errors: 0,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn workflow_ship_bounds_missing_merge_receipts() {
+        let mut d = delivery(Stage::Merging);
+        let missing = json!({"mergeCommit":null});
+        for _ in 0..2 {
+            d.receipt(&missing);
+            assert_eq!(d.stage, Stage::Merging);
+            assert!(d.settled().is_none() && d.next > 0);
+        }
+        d.receipt(&missing);
+        assert_eq!(d.stage, Stage::Unknown);
+        assert_eq!(d.settled(), Some("needs_review"));
+        // A later request resumes the read-back and accepts the receipt.
+        d.rearm();
+        assert_eq!(d.stage, Stage::Merging);
+        d.receipt(&json!({"mergeCommit":{"oid":"a".repeat(40)}}));
+        assert!(d.merged());
+        assert_eq!(d.settled(), Some("complete"));
     }
 }

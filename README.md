@@ -980,18 +980,23 @@ dgc workflow wait feature.ticket44 --timeout 60m
   The daemon checks one matching GitHub origin push URL. Git URL rewrites,
   changes under `.github/workflows` or `.github/actions`, a moved base,
   unexpected branches or a changed PR head stop publication. The daemon
-  pushes a tested commit to a new `dgc/integration-<run>` branch. It never
-  force-pushes, approves reviews, bypasses branch protection or deletes branches.
+  pushes a tested commit to a new `dgc/integration-<run>` branch. Each push
+  requires the remote branch to be absent or at the last observed SHA, and
+  the new commit must descend from it. The daemon never rewrites history,
+  approves reviews, bypasses branch protection or deletes branches.
 - Supply every mandatory job with `--require-job`. The daemon checks the
   current PR, commit, branch, workflow and review threads. It requires two
   green observations at least 30 seconds apart before requesting a merge
   commit with an exact head SHA. The repository must allow merge commits.
-  The merge API compares the head. Use branch protection to enforce an
+  The daemon reads the PR, base and checks again immediately before the
+  request. The merge API itself compares only the head, so a base changed
+  in that last moment is not refused. Use branch protection to enforce an
   up-to-date base at merge time. Completion requires reading back the
   merged PR. Monitor any subsequent base branch CI separately.
 - A failed required job can start up to two repair tasks using the first
   step's profile. Each starts from the failed SHA and receives the job
-  name to reproduce locally. Raw CI logs and review comments are excluded.
+  name to reproduce locally. Repairs do not wait for a PR review, which
+  is still required before the merge. Raw CI logs and review comments are excluded.
   Local tests, cross-review and integration verification run again before
   updating the same PR. Missing or skipped required checks cannot pass.
   Incomplete results and unrelated failures cannot trigger a merge.
@@ -1000,7 +1005,9 @@ dgc workflow wait feature.ticket44 --timeout 60m
   show an isolated exercise. Permissions still require human action.
   Use `workflow pause`, `resume` or `stop-auto` as above. A submitted
   remote operation may finish after a stop. Monitoring waits up to 120
-  polls per head and stops after three consecutive read errors. To retry
+  polls per head and stops after three consecutive read errors, including
+  a merged PR without a merge commit. Other delivery errors stop automatic
+  advancement at once. To retry
   observation after a stop, inspect GitHub first and repeat the same CLI
   request. An uncertain push, PR creation or merge is checked against
   GitHub before further progress and is never blindly resent.

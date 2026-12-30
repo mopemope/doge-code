@@ -26,7 +26,8 @@
 - 2026-12-30 daemon の GitHub 公開（codex/daemon-github-delivery → develop）。ローカル CLI で cycle_check、--background、--publish、--pr-title、--ci-workflow、--require-job、--merge を明示。TUI 終了後も統合結果の push、PR 作成、CI 監視、失敗時の修正と再検証、マージ確認を続ける。[端末記録](github-delivery-screen.txt)。
   - Linux、Rust 1.99.0、Git 2.98.0、gh 2.108.0。develop dae538b の隔離クローン、専用 DGC_STATE_ROOT、ローカル bare リモートと模擬 GitHub API を使用。実際の Claude Code 2.1.358 が Rust を変更し、codex-cli 0.180.0 が承認。模擬 CI 失敗後に Claude Code が専用スクリプトで失敗を再現し、修正してコミット。Codex の再承認、再テスト、同じブランチへの再 push、成功2回、模擬マージと bare の SHA 一致を確認。権限3件を個別確認し許可。TUI 再表示後に検証 daemon と tmux を停止。
   - 独立レビューと再確認（計約5.5万トークン）で CI の PR 紐付け、再開、送信先 URL の固定と書き換え拒否、失敗に伴う後続スキップ、照会中の停止操作を修正。GitHub API の実際のフィールドは #247 で確認。
-  - workflow_ship の実プロセス試験と単体試験3件、tui:: 416件、tui-deps、rust（fmt、Clippy、1376件）、guidance 40件成功。模擬 CI で再起動後も同じ PR を監視し完了することを確認。macOS 未実施。
+  - 追加レビューの5件を修正。push は観測済みのリモート SHA（新規時は不在）を条件にし、マージ直前に PR・base・CI を再照会。mergeCommit のない MERGED は照会エラーとして3回で停止し、その他の公開エラーは自動進行を解除。必須ジョブの失敗はレビュー待ちより先に修正を開始。停止の保存と同時に driver を解除し、直後の同じ要求で再開可能。回帰試験を追加（単体4件、実プロセス試験の拡張）。この修正分のテストと Clippy は作業セッションでは未実行で、親の daemon が実行する。
+  - 以下は修正前の結果。workflow_ship の実プロセス試験と単体試験3件、tui:: 416件、tui-deps、rust（fmt、Clippy、1376件）、guidance 40件成功。模擬 CI で再起動後も同じ PR を監視し完了することを確認。macOS 未実施。
 
 - 2026-12-30 daemon 開発サイクル（codex/daemon-development-cycle → develop）。G の Cycle または TOML の cycle_check と --background で有効化。TUI 終了後もタスクごとに指定テスト、別プロバイダーによるレビュー、元の担当による修正、再検証を実行。承認後に依存先を起動し、全件承認後に別 worktree で統合して同じテストを実行。[端末記録](development-cycle-screen.txt)。
   - Linux、Rust 1.99.0、Git 2.98.0。develop 2354e65 の隔離クローンに検証専用の Rust ファイル2本と rustc --test の cycle スクリプトを追加。専用 DGC_STATE_ROOT と tmux の TUI で Claude Code 2.1.358 と codex-cli 0.180.0 を並列起動し TUI を終了。Claude Code の2回の書き込み要求を内容確認後に個別許可。
