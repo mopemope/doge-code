@@ -23,6 +23,11 @@
 
 ## 現在の作業
 
+- daemon の GitHub 公開機能は [#248](https://github.com/mopemope/doge-code/pull/248) で develop にマージ済み（59bc824）。以下は実装と実証の記録。
+  - 実装 PR の最終版 b607062 で Linux、Rust 1.99.0 の fmt、Clippy、ロック済みテスト 1400 件成功（3 件 ignored）、guidance 40 件成功。公開処理 21 件を含む。[PR の CI](https://github.com/mopemope/doge-code/actions/runs/52770319592) は必須6件成功、macOS は既存設定でスキップ。マージ後のツリーと検証対象が一致した。
+  - 実際の Claude Code と Codex を使い、CI の失敗注入には隔離した bare リモートと模擬 API を使用した。実装タスクでは双方のやり取りで修正上限に到達し、daemon が公開前に停止した。残りの修正と独立レビューを経て #248 の提出とマージは手動で行った。
+  - 実際の GitHub への自動公開の確認には、この検証記録だけを更新する別のワークフローを使う。起点は develop の 59bc824。設定は cycle_check = "guidance"、CI は必須6件、公開先は mopemope/doge-code、マージ先は develop。確認時は workflow show の delivery にある PR 番号・head・merge と GitHub の記録を照合する。
+
 - 2026-12-30 daemon の GitHub 公開（codex/daemon-github-delivery → develop）。ローカル CLI で cycle_check、--background、--publish、--pr-title、--ci-workflow、--require-job、--merge を明示。TUI 終了後も統合結果の push、PR 作成、CI 監視、失敗時の修正と再検証、マージ確認を続ける。[端末記録](github-delivery-screen.txt)。
   - Linux、Rust 1.99.0、Git 2.98.0、gh 2.108.0。develop dae538b の隔離クローン、専用 DGC_STATE_ROOT、ローカル bare リモートと模擬 GitHub API を使用。実際の Claude Code 2.1.358 が Rust を変更し、codex-cli 0.180.0 が承認。模擬 CI 失敗後に Claude Code が専用スクリプトで失敗を再現し、修正してコミット。Codex の再承認、再テスト、同じブランチへの再 push、成功2回、模擬マージと bare の SHA 一致を確認。権限3件を個別確認し許可。TUI 再表示後に検証 daemon と tmux を停止。
   - 独立レビューと再確認（計約11.6万トークン）で CI の PR 紐付け、再開、送信先 URL の固定と書き換え拒否、失敗に伴う後続スキップ、照会中の停止操作を修正。GitHub API の実際のフィールドは #247 で確認。
@@ -33,7 +38,7 @@
   - 193341a 修正後の rust 成功（fmt、Clippy、1385件成功、3件 ignored）。模擬 CI で再起動後も同じ PR を監視し、マージ直前だけの宛先変更と照会中のローカル指摘追加で停止、解消後に完了を確認。guidance 40件成功。macOS 未実施。
   - 新規の ship.release での初回レビューの5件を修正。必須ジョブを最新の試行（run_attempt）のジョブ一覧と照合。同じブランチと SHA の全ワークフロー（push を含む）の完了を待つ。マージ直前の照会失敗も連続エラーに加算。監視120回の上限を最初の成功観測にも適用。daemon はワークフローごとに1つのタスクで進め、GitHub の応答待ちが他を止めない。回帰試験を追加（単体6件、模擬 API に試行別ジョブを追加）。c007f3a で rust 1393件、guidance 40件成功。実 GitHub API で #247 の必須6件と macOS のスキップを取得。
   - ship.release の再レビューの5件を修正。push と事前確認の Git を統合 worktree で実行し、pre-push が元の checkout を参照しない。必須ジョブの失敗は、他のチェックが失敗していても全件完了後に修正を開始。読み取り失敗も監視120回に加算。panic したワークフローは driver を解除して保存し、同じ要求で再開可能。--pr-body-file は CLI でも8192バイトまでに制限。回帰試験を追加（単体5件、実プロセス試験で push の実行場所を確認）。Claude Code が 135f78d で修正。独立レビューで重大な指摘なし。ホストでビルド、公開処理19件、ワークフローの進行・異常時の解除3件、PR 本文の上限1件、fmt、Clippy、rust 1398件、guidance 40件成功。
-  - ship.release の実 Codex が残り3件を指摘して上限で停止。停止・再開をまたぐ古い照会を世代番号で棄却し、最終照会だけの連続失敗とマージ受領情報の欠けた応答にも上限を適用。独立再レビューで重大な指摘なし。公開処理21件、関連4件成功。実装 PR はこの状態から手動で提出し、検証記録の公開を別の自動進行で確認する。
+  - ship.release の実 Codex が残り3件を指摘して上限で停止。停止・再開をまたぐ古い照会を世代番号で棄却し、最終照会だけの連続失敗とマージ受領情報の欠けた応答にも上限を適用。独立再レビューで重大な指摘なし。公開処理21件、関連4件成功。この時点で自動進行を停止したまま実装 PR の手動提出に移った。
 
 - 2026-12-30 daemon 開発サイクル（codex/daemon-development-cycle → develop）。G の Cycle または TOML の cycle_check と --background で有効化。TUI 終了後もタスクごとに指定テスト、別プロバイダーによるレビュー、元の担当による修正、再検証を実行。承認後に依存先を起動し、全件承認後に別 worktree で統合して同じテストを実行。[端末記録](development-cycle-screen.txt)。
   - Linux、Rust 1.99.0、Git 2.98.0。develop 2354e65 の隔離クローンに検証専用の Rust ファイル2本と rustc --test の cycle スクリプトを追加。専用 DGC_STATE_ROOT と tmux の TUI で Claude Code 2.1.358 と codex-cli 0.180.0 を並列起動し TUI を終了。Claude Code の2回の書き込み要求を内容確認後に個別許可。
