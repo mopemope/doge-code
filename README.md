@@ -886,8 +886,9 @@ stopped. It checks roughly every two seconds. Closing the TUI or disconnecting
 leaves this running. A permission request waits for a human response.
 The daemon never grants permission. A conflict, dirty prerequisite,
 failure, interruption or uncertain outcome stops automatic advancement.
-Inspect the steps before continuing. Use the ordinary CLI for workflows
-with checks, integration, review or manual confirmation gates.
+Inspect the steps before continuing. Explicit script, review, integration
+and manual confirmation steps still use the foreground CLI. For automatic
+testing and review of every agent step, enable a development cycle below.
 
 - `workflow pause ID` suspends new submissions and retains the plan.
   `workflow resume ID` allows the daemon to continue an armed plan.
@@ -907,6 +908,51 @@ recovery. Use a new request ID for a changed plan. The daemon clears the
 extra prompt copy when automation completes or is disabled. The local
 TOML and individual Run histories remain.
 
+### Background development cycles
+
+Enter a trusted test script name in **Cycle** in the TUI, or set
+`cycle_check` on the workflow and use `workflow run --background`.
+Leaving it empty in the TUI keeps the usual agent-only behavior.
+For example, with a launch profile named `dev` and a test named `check`
+
+```toml
+[workflows.feature]
+cycle_check = "check"
+
+[[workflows.feature.steps]]
+name = "implement"
+profile = "dev"
+prompt = "Fix the reported regression and add a regression test."
+```
+
+Both providers must be available. Review the project's `dgc.json` and use
+`dgc script trust --workspace WS` if you trust it. The script runs in each
+task worktree and in the final integration worktree, including code written
+by agents. Choose a bounded test that exits and leaves the checkout clean.
+This can consume several provider turns per task.
+
+1. The daemon asks each author to commit their changes locally. A dirty
+   checkout stops before testing. Review and commit the edits before
+   re-enabling automation. No permissions are answered automatically.
+2. After a passing check, Claude Code reviews Codex work in plan mode
+   and Codex reviews Claude Code work in read-only mode. A failing test
+   returns the script name and exit code to the author. A request for
+   changes returns structured findings. The daemon repeats testing and
+   review after a fix, with up to two repair turns per task.
+3. Dependent tasks wait for current approvals. Once every task passes,
+   the daemon merges the committed heads into a new local worktree and
+   tests the combined result. Only a passing final check completes the
+   workflow. The original branch stays unchanged. Nothing is pushed.
+4. Reopen `G` or use `dgc workflow show ID` to see repairs, reviewer IDs,
+   integration status and workspace ID. Use `dgc workspace path WS` to
+   inspect the result. See the [terminal captures](docs/orchestrator/development-cycle-screen.txt).
+
+Repeated identical failures without changes, inconclusive reviews, stale
+evidence, uncertain delivery and a failed integration check stop automation.
+Inspect the work before starting a new workflow. For a conflict, inspect
+the affected heads and resolve manually before starting a new cycle.
+The interactive resolver applies to foreground workflows.
+
 ### Parallel workflows in the TUI
 
 Select a project in the tree, press `G` (or choose **Create and monitor
@@ -914,7 +960,8 @@ workflows** from `?`) and press `n`. Use a terminal at least 76 × 18.
 See the [terminal captures](docs/orchestrator/workflows-screen.txt).
 
 1. Enter a workflow name, Git base (default `HEAD`) and **new local .toml
-   path**. Tab / Shift-Tab move between fields. Press Enter to edit tasks.
+   path**. Optionally enter a [Cycle test](#background-development-cycles).
+   Tab / Shift-Tab move between fields. Press Enter to edit tasks.
    This file includes every prompt. Use a private directory outside the
    repository. The TUI creates it with mode 0600, refuses overwrites,
    symlinks and parent traversal, and resolves relative paths from its

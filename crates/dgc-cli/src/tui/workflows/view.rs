@@ -41,7 +41,14 @@ fn phase(step: &Value) -> &str {
 fn color(status: &str) -> Color {
     match status {
         "succeeded" | "passed" | "confirmed" | "approved" => Color::Green,
-        "running" | "starting" | "verifying" | "resolving" | "verification_started" => Color::Cyan,
+        "testing"
+        | "reviewing"
+        | "fixing"
+        | "running"
+        | "starting"
+        | "verifying"
+        | "resolving"
+        | "verification_started" => Color::Cyan,
         "failed" | "check_failed" | "resolution_failed" | "stale" | "interrupted" => {
             Color::LightRed
         }
@@ -102,6 +109,12 @@ impl Board {
             },
             escape_line(self.path.text())
         ));
+        if let Some(check) = req["cycle_check"].as_str() {
+            add(format!(
+                "Cycle · trusted {} → other provider review → up to 2 fixes per task → retest → integrate in a new worktree and retest",
+                escape_line(check)
+            ));
+        }
         for (i, step) in req["steps"].as_array().into_iter().flatten().enumerate() {
             add(format!(
                 "{:02}  {}   ·   {} / {}   ←   {}",
@@ -260,6 +273,16 @@ impl Board {
                                 &self.path,
                                 "new file in an existing directory",
                             );
+                            editor(
+                                &mut lines,
+                                3,
+                                "Cycle",
+                                &d.check,
+                                "optional trusted test script name",
+                            );
+                            lines.push(hint(
+                                "Cycle enables cross-review, fixes, retesting and integration.",
+                            ));
                             lines.push(hint("Tab field   Enter tasks   Esc back"));
                         }
                         Page::Tasks | Page::Delete | Page::Discard => {
@@ -439,10 +462,24 @@ impl Board {
         } else {
             "↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back"
         }));
-        if self.state["auto_stop"].is_string() && self.state["auto_stop"] != "complete" {
+        if self.state["integration"]["status"] == "merge_unavailable" {
+            lines.push(hint(
+                "Integration blocked · check Git conflicts and start a new workflow",
+            ));
+        } else if self.state["auto_stop"].is_string()
+            && self.state["auto_stop"] != "complete"
+            && self.state["integration"]["workspace_id"].is_null()
+        {
             lines.push(hint(format!(
                 "Auto-advance stopped · {}",
                 field(&self.state["auto_stop"])
+            )));
+        } else if self.state["cycle_check"].is_string() {
+            lines.push(label(format!(
+                "Test {} · integration {}  {}",
+                field(&self.state["cycle_check"]),
+                field(&self.state["integration"]["status"]),
+                field(&self.state["integration"]["workspace_id"])
             )));
         } else {
             lines.push(Line::default());
@@ -491,18 +528,42 @@ impl Board {
             if row["agent_id"].is_string() {
                 lines.push(hint(format!("Agent   {}", field(&row["agent_id"]))));
             }
-            lines.push(hint(match phase(row) {
-                "prerequisite_unavailable" => {
-                    "Commit changes and stop prerequisite agents, then press g."
-                }
-                "waiting_permission" => "Esc to tree · p review permission. No automatic approval.",
-                "conflict" | "manual_conflict" => {
-                    "Enter to inspect the original merge and resolution options."
-                }
-                "stale" => "Prerequisites changed · use a new workflow.",
-                _ if self.state["complete"] == true => "All steps complete.",
-                _ => "Independent tasks share the daemon's execution slots.",
-            }));
+            if row["fixes"].is_number()
+                && !matches!(
+                    phase(row),
+                    "waiting_permission"
+                        | "uncommitted"
+                        | "conflict"
+                        | "manual_conflict"
+                        | "review_script_trust"
+                )
+            {
+                lines.push(hint(format!(
+                    "Fixes {}/2   Reviewer {}",
+                    row["fixes"],
+                    field(&row["reviewer"])
+                )));
+            } else {
+                lines.push(hint(match phase(row) {
+                    "review_script_trust" => "Inspect dgc.json and trust it before continuing.",
+                    "uncommitted" => "Review and commit your task edits before continuing.",
+                    "conflict" | "manual_conflict" if self.state["cycle_check"].is_string() => {
+                        "Inspect with Enter · resolve manually and start a new workflow."
+                    }
+                    "prerequisite_unavailable" => {
+                        "Commit changes and stop prerequisite agents, then press g."
+                    }
+                    "waiting_permission" => {
+                        "Esc to tree · p review permission. No automatic approval."
+                    }
+                    "conflict" | "manual_conflict" => {
+                        "Enter to inspect the original merge and resolution options."
+                    }
+                    "stale" => "Prerequisites changed · use a new workflow.",
+                    _ if self.state["complete"] == true => "All steps complete.",
+                    _ => "Independent tasks share the daemon's execution slots.",
+                }));
+            }
         }
     }
 }

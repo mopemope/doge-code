@@ -65,6 +65,7 @@ fn step_prompt(task: &Task, commit: bool) -> CliResult<String> {
 
 fn compile(p: &Proposal) -> CliResult<Definition> {
     let mut plan = Definition {
+        cycle_check: None,
         description: None,
         steps: vec![],
     };

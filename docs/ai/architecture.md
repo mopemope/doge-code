@@ -300,6 +300,16 @@ through the same guarded evaluator as the CLI. It never answers permissions
 or confirms gates. An active driver prevents idle drain between groups.
 Shutdown cancels the pass, including waits on Git or the workflow lock.
 
+An explicit `cycle` request adds a trusted test name to the binding.
+`agent/workflow/cycle.rs` derives the next action from the author's turn,
+checkout snapshot, script verdict and linked opposite-provider reviewer.
+The daemon saves a pending marker before each side effect and replaces it
+with the receipt after delivery. An uncertain effect blocks further actions.
+The cycle retains only identifiers, snapshots and failure hashes beyond
+the ordinary driver state. Dependency admission rechecks approval evidence.
+Final integration uses the existing Git object builder, separate worktree
+and integration check records. It never updates a source branch.
+
 Before ledger reconciliation, recovery selects only matching Reserved
 attempts of armed workflows. A paused workflow retains existing submissions
 and stays out of the active set. A digest in the atomic Run record binds

@@ -31,8 +31,8 @@ pub(super) struct Query {
 }
 #[derive(Deserialize)]
 pub(super) struct Start {
-    workspace: WorkspaceId,
-    script: String,
+    pub(super) workspace: WorkspaceId,
+    pub(super) script: String,
 }
 fn invalid(message: &str) -> RpcError {
     RpcError::new(INVALID_STATE, message)
