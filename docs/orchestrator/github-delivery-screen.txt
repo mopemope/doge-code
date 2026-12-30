@@ -36,7 +36,7 @@ Verified merge receipt
 ┌ Workflow progress ─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │delivery.trial   ·   complete                                                                                               │
 │━━━━━━━━━━━━━━━━━━━━  2/2 done   0 active   OBSERVE                                                                         │
-│↑↓ select   Enter step / conflicts   g continue   R refresh   Esc back                                                      │
+│↑↓ select   Enter step   R refresh   Esc back                                                                               │
 │GitHub fixture/doge-code #7 · merged · repairs 1  —                                                                         │
 │     TASK                         STATUS               PROVIDER   DEPENDS ON                                                │
 │› 01 author                       succeeded            claude     root                                                      │

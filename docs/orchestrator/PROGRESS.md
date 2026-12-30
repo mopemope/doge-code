@@ -25,11 +25,11 @@
 
 - 2026-12-30 daemon の GitHub 公開（codex/daemon-github-delivery → develop）。ローカル CLI で cycle_check、--background、--publish、--pr-title、--ci-workflow、--require-job、--merge を明示。TUI 終了後も統合結果の push、PR 作成、CI 監視、失敗時の修正と再検証、マージ確認を続ける。[端末記録](github-delivery-screen.txt)。
   - Linux、Rust 1.99.0、Git 2.98.0、gh 2.108.0。develop dae538b の隔離クローン、専用 DGC_STATE_ROOT、ローカル bare リモートと模擬 GitHub API を使用。実際の Claude Code 2.1.358 が Rust を変更し、codex-cli 0.180.0 が承認。模擬 CI 失敗後に Claude Code が専用スクリプトで失敗を再現し、修正してコミット。Codex の再承認、再テスト、同じブランチへの再 push、成功2回、模擬マージと bare の SHA 一致を確認。権限3件を個別確認し許可。TUI 再表示後に検証 daemon と tmux を停止。
-  - 独立レビューと再確認（計約6.5万トークン）で CI の PR 紐付け、再開、送信先 URL の固定と書き換え拒否、失敗に伴う後続スキップ、照会中の停止操作を修正。GitHub API の実際のフィールドは #247 で確認。
+  - 独立レビューと再確認（計約8.1万トークン）で CI の PR 紐付け、再開、送信先 URL の固定と書き換え拒否、失敗に伴う後続スキップ、照会中の停止操作を修正。GitHub API の実際のフィールドは #247 で確認。
   - 追加レビューの5件を修正。push は観測済みのリモート SHA（新規時は不在）を条件にし、マージ直前に PR・base・CI を再照会。mergeCommit のない MERGED は照会エラーとして3回で停止し、その他の公開エラーは自動進行を解除。必須ジョブの失敗はレビュー待ちより先に修正を開始。停止の保存と同時に driver を解除し、直後の同じ要求で再開可能。回帰試験を追加（単体4件、実プロセス試験の拡張）。実際の Claude Code が修正し、単体7件と Clippy が成功。最終照会中も停止できるようロックを解放し、復帰時に保存記録と起動状態を照合。例外時の driver 解除も保存して再起動での意図しない続行を防ぐ。公開状態の保存失敗時はロック内で稼働一覧から外し、解除した記録の保存を再度試みる。
   - 実公開用の隔離クローンでは Codex が上記5件を指摘し、Claude Code が 723678f で修正。停止処理の追加修正後、独立レビューで重大な指摘なし。公開対象を検証したツリーに限定するため検証用の pre-push hook を使用。
-  - 2回目のレビューの6件を修正。最終照会後に承認と指摘を再評価し、マージ意図の保存まで admission を保持。最終照会で観測した宛先変更は待機に戻さず停止。修正上限での停止後も同じ要求で再照会可能（追加修正なし）。Git と gh の時間切れではプロセスグループを終了。CI ファイルは途中のコミットも `--full-history` で検査。公開中の進捗画面から g の案内を削除。マージ API は base を照合しないため、最終照会後の再評価中に base が変わる余地は残る。回帰試験を追加（単体4件、実プロセス試験の拡張）。この修正分のビルド、テスト、端末記録の更新は作業セッションでは未実施で、ホスト側が行う。
-  - 初回修正前の結果。workflow_ship の実プロセス試験と単体試験3件、tui:: 416件、tui-deps、rust（fmt、Clippy、1376件）、guidance 40件成功。模擬 CI で再起動後も同じ PR を監視し完了することを確認。macOS 未実施。
+  - 2回目のレビューの6件を修正。最終照会後に承認と指摘を再評価し、マージ意図の保存まで admission を保持。最終照会で観測した宛先変更は待機に戻さず停止。修正上限での停止後も同じ要求で再照会可能（追加修正なし）。Git と gh の時間切れではプロセスグループを終了。CI ファイルは途中のコミットも `--full-history` で検査。公開中の進捗画面から g の案内を削除。マージ API は base を照合しないため、最終照会後の再評価中に base が変わる余地は残る。回帰試験を追加（単体4件、実プロセス試験の拡張）。193341a の独立再レビューで重大な指摘なし。ホスト側でビルド、workflow::ship 10件、workflow_progress_points 2件、tui-deps 成功。完了済みの検証環境で TUI を開き直し、g の案内が消えた端末記録を更新。
+  - 修正後の rust 成功（fmt、Clippy、1385件成功、3件 ignored）。模擬 CI で再起動後も同じ PR を監視し、マージ直前だけの宛先変更と照会中のローカル指摘追加で停止、解消後に完了を確認。guidance 40件成功。macOS 未実施。
 
 - 2026-12-30 daemon 開発サイクル（codex/daemon-development-cycle → develop）。G の Cycle または TOML の cycle_check と --background で有効化。TUI 終了後もタスクごとに指定テスト、別プロバイダーによるレビュー、元の担当による修正、再検証を実行。承認後に依存先を起動し、全件承認後に別 worktree で統合して同じテストを実行。[端末記録](development-cycle-screen.txt)。
   - Linux、Rust 1.99.0、Git 2.98.0。develop 2354e65 の隔離クローンに検証専用の Rust ファイル2本と rustc --test の cycle スクリプトを追加。専用 DGC_STATE_ROOT と tmux の TUI で Claude Code 2.1.358 と codex-cli 0.180.0 を並列起動し TUI を終了。Claude Code の2回の書き込み要求を内容確認後に個別許可。
