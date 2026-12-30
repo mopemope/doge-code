@@ -54,6 +54,8 @@ pub(super) struct Delivery {
     next: u64,
     polls: u16,
     errors: u8,
+    #[serde(default)]
+    generation: u64,
     detail: Option<String>,
 }
 fn label(s: &str) -> bool {
@@ -120,6 +122,7 @@ impl Delivery {
             next: 0,
             polls: 0,
             errors: 0,
+            generation: 0,
             detail: None,
         })
     }
@@ -142,7 +145,17 @@ impl Delivery {
         self.stage = stage;
         self.detail = Some(reason.into());
     }
+    // current_delivery compares the persisted record after every external
+    // call. Even a byte-for-byte identical request must invalidate old reads.
+    pub(super) fn invalidate_reads(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.stage == Stage::Passing {
+            self.stage = Stage::Watching;
+        }
+    }
+
     pub(super) fn rearm(&mut self) {
+        self.invalidate_reads();
         // After the repair limit this only observes GitHub again, for example
         // a rerun of the same commit. It grants no further repair.
         if matches!(self.stage, Stage::Blocked | Stage::Unknown | Stage::Failed)
@@ -169,6 +182,9 @@ impl Delivery {
     // The last read before a merge. Return whether the merge may proceed. A
     // failed read counts toward the same limit as any other observation.
     fn confirm(&mut self, last: Result<Result<Checks, &'static str>, ()>) -> bool {
+        if last.is_ok() {
+            self.errors = 0;
+        }
         match last {
             Ok(Ok(Checks::Pass)) => return true,
             Ok(Ok(Checks::Blocked)) => self.stop(Stage::Blocked, "check_ci_or_reviews"),
@@ -207,8 +223,17 @@ impl Delivery {
                 self.errors = 0;
                 self.detail = None;
             }
-            Err(_) => self.observe_error(),
+            Err(_) => self.unread(),
         }
+    }
+
+    // A passing observation requiring a final read is only a partial
+    // result. Count success once the whole observation is available.
+    fn checked_poll(&mut self, check: Checks) -> Checks {
+        if self.stage != Stage::Passing || check != Checks::Pass {
+            self.errors = 0;
+        }
+        check
     }
     fn settled(&self) -> Option<&'static str> {
         match self.stage {
@@ -388,7 +413,9 @@ impl Runs {
             d.receipt(p);
             return self.save_delivery(f, &d, &mut active);
         }
-        d.errors = 0;
+        if d.stage != Passing {
+            d.errors = 0;
+        }
         d.detail = None;
         d.next = 0;
         if !snapshot.same_base(base) {
@@ -455,7 +482,7 @@ impl Runs {
                 let pr = pr.ok_or_else(|| invalid("missing pull request"))?;
                 let n = d.pr.ok_or_else(|| invalid("missing PR number"))?;
                 d.next = now() + POLL;
-                match snapshot.checked(pr, &d.target, head) {
+                match d.checked_poll(snapshot.checked(pr, &d.target, head)) {
                     Checks::Wait => d.stage = Watching,
                     Checks::Blocked => d.stop(Blocked, "check_ci_or_reviews"),
                     Checks::Failed(job) if d.repairs.len() < MAX_REPAIRS => {
@@ -547,6 +574,7 @@ mod tests {
             next: 0,
             polls: 0,
             errors: 0,
+            generation: 0,
             detail: None,
         }
     }
@@ -596,6 +624,35 @@ mod tests {
         assert_eq!(d.stage, Stage::Watching);
         assert!(d.settled().is_none());
         assert_eq!((d.polls, d.next, d.repairs.len()), (0, 0, MAX_REPAIRS));
+    }
+
+    #[test]
+    fn workflow_ship_resume_rejects_pre_stop_snapshot() {
+        let mut d = delivery(Stage::Pushed);
+        let before = serde_json::to_vec(&d).unwrap();
+        d.rearm();
+        assert_eq!(d.stage, Stage::Pushed);
+        assert_ne!(before, serde_json::to_vec(&d).unwrap());
+        let mut passing = delivery(Stage::Passing);
+        passing.invalidate_reads();
+        assert_eq!(passing.stage, Stage::Watching);
+    }
+
+    #[test]
+    fn workflow_ship_bounds_unconfirmed_polls() {
+        let mut d = delivery(Stage::Passing);
+        for n in 1..=3 {
+            d.count_poll();
+            assert_eq!(d.checked_poll(Checks::Pass), Checks::Pass);
+            assert!(!d.confirm(Err(())));
+            assert_eq!(d.errors, n);
+        }
+        assert_eq!(d.stage, Stage::Unknown);
+        let mut d = delivery(Stage::Watching);
+        d.polls = MAX_POLLS - 1;
+        d.count_poll();
+        d.receipt(&json!({"mergeCommit":null}));
+        assert_eq!(d.detail.as_deref(), Some("ci_timeout"));
     }
 
     #[test]

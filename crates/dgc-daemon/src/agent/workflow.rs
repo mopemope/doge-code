@@ -450,7 +450,12 @@ impl Runs {
                 return Ok(state);
             }
             Action::Show { .. } => return self.evaluate(&f, None, &[], None).await,
-            Action::Pause { .. } if f.phase == "active" => f.phase = "paused".into(),
+            Action::Pause { .. } if f.phase == "active" => {
+                if let Some(d) = &mut f.delivery {
+                    d.invalidate_reads();
+                }
+                f.phase = "paused".into();
+            }
             Action::Resume { .. } if f.phase == "paused" => f.phase = "active".into(),
             Action::Cancel { .. } => {
                 f.phase = "cancelled".into();
