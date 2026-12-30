@@ -342,6 +342,14 @@ cancels a request before the response is applied, the daemon returns
   same visible rows as rendering. The dialog has a separate editor for free
   text and denial reasons.
 - `input.rs`: key mapping and the line editor (paste handling).
+- `workflows.rs` owns the builder, confirmation and progress views.
+  The draft uses task indices until it compiles to the CLI definition.
+  The backend saves a new private local TOML before the initial advance.
+  Only a confirmed foreground plan can advance additional groups via the
+  daemon's guarded mode. Inspection is read-only. On ambiguous delivery
+  the board inspects once without resubmitting. Connection loss clears
+  execution authority and requires capability and profile checks before
+  a retained draft can be reviewed again.
 - `conflicts.rs` tracks the selected workflow, step and original merge excerpt.
   Read-only inspections use a separate connection. The CLI and TUI share
   `workflow_input.rs` to check the original plan digest. Only explicit actions

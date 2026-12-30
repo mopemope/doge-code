@@ -863,6 +863,48 @@ reproduction. Identical notes on this snapshot are skipped. Resolve the notes
 and request a new review after fixing. No model verdict grants permission.
 Missing history, an incomplete review list or changed target requires inspection.
 
+### Parallel workflows in the TUI
+
+Select a project in the tree, press `G` (or choose **Create and monitor
+workflows** from `?`) and press `n`. Use a terminal at least 76 × 18.
+See the [terminal captures](docs/orchestrator/workflows-screen.txt).
+
+1. Enter a workflow name, Git base (default `HEAD`) and **new local .toml
+   path**. Tab / Shift-Tab move between fields. Press Enter to edit tasks.
+   This file includes every prompt. Use a private directory outside the
+   repository. The TUI creates it with mode 0600, refuses overwrites,
+   symlinks and parent traversal, and resolves relative paths from its
+   working directory.
+2. Press `n` for each agent task. Enter a unique name and a prompt, then
+   select a [launch profile](#launch-profiles) with ←→. Profiles that
+   enable MCP or auto-approval are excluded. In the dependencies field use
+   ↑↓ and Space to toggle any number of other tasks. Press Enter to save
+   the task in memory. Use `e` to edit, `d` to delete and `h` for settings.
+   Names use 1–64 ASCII letters, digits, underscores or hyphens. You can
+   define up to 32 tasks. Remove incoming references before deleting a
+   task. Cycles are rejected.
+3. For example, leave two tasks independent and select both as prerequisites
+   of a third. Press `g`, review the plan with PgUp/PgDn and press `y` on
+   the last page to save and run. Independent tasks use separate worktrees
+   and run in parallel as slots permit. Commit prerequisite edits before
+   downstream work can use them.
+4. Follow the progress bar, active count, task states, providers and
+   dependencies. Use ↑↓ for details. While **AUTO** is visible the TUI
+   advances the next ready group after the current group finishes. Press
+   `s` to switch to **OBSERVE**, Enter to inspect the selected step in the
+   [conflict screen](#workflow-conflicts-in-the-tui), or Esc to leave.
+   All three stop automatic advancement. Already submitted work continues.
+
+Open `G` and select a saved workflow with Enter to observe it. Use `R` to
+refresh. A permission request, conflict, failed operation or disconnect
+stops automatic advancement. Return to the tree and use `p` to review
+permissions. Handle manual gates and checks through the CLI. When ready,
+press `g` on the progress screen, supply the original TOML path and any
+original CLI `--prompt`, then review and confirm again. The definition
+and profiles must match the stored digest. A disconnect keeps a draft
+in the running TUI. Reconnect and review again before launching. Closing
+the TUI loses unsaved drafts.
+
 ### Workflow conflicts in the TUI
 
 Press `W` in the tree or choose **Workflow conflicts and resolution** from
@@ -1826,6 +1868,7 @@ Keys in the tree:
 | `n` | new agent in the selected workspace (form: profile, provider, model, mode, title, prompt) |
 | `w` | new workspace in the selected project (local, or worktree with branch and optional base) |
 | `B` | browse runs or start two independent tasks in the selected project |
+| `G` | [create and monitor parallel workflows](#parallel-workflows-in-the-tui), set dependencies and continue |
 | `W` | inspect [workflow conflicts](#workflow-conflicts-in-the-tui), launch a resolver, verify and resume |
 | `H` | preview and confirm a handoff of the selected agent |
 | `x` | interrupt the selected agent (discards its queued messages) |

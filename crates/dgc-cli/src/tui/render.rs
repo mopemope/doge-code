@@ -46,6 +46,10 @@ pub fn render(state: &AppState, frame: &mut Frame) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    if let Some(Dialog::Workflows(board)) = &state.dialog {
+        board.draw(frame);
+        return;
+    }
     if let Some(Dialog::Conflicts(pane)) = &state.dialog {
         render_conflicts(frame, pane);
         return;
@@ -582,7 +586,7 @@ fn render_status(state: &AppState, frame: &mut Frame, area: Rect) {
     }
     let hints = match state.focus {
         Focus::Tree => {
-            "\u{2191}\u{2193} move  ? commands  Enter open  i type  ! attention  n agent  B runs  W conflicts  D diff  w workspace  p permission  \
+            "\u{2191}\u{2193} move  ? commands  Enter open  i type  ! attention  n agent  B runs  G workflows  W conflicts  D diff  w workspace  p permission  \
              H handoff  x stop  r resume  A archive  R refresh  Tab mode  q quit"
         }
         Focus::Input => "Enter send  Tab mode  PgUp/PgDn scroll  Esc back",
@@ -774,7 +778,7 @@ fn render_dialog(state: &AppState, frame: &mut Frame, pane: Rect) -> Option<(u16
             }
         }
         Dialog::Review(pane) => review_body(pane, inner_width, max_inner_height),
-        Dialog::Conflicts(_) => return None,
+        Dialog::Conflicts(_) | Dialog::Workflows(_) => return None,
         Dialog::Runs(browser) => runs_body(browser, inner_width, max_inner_height),
         Dialog::Handoff(form) => handoff_body(state, form, (area.width, area.height)),
         Dialog::NewAgent(form) => agent_body(form, inner_width),
@@ -1091,7 +1095,7 @@ fn handoff_body(state: &AppState, form: &HandoffForm, size: (u16, u16)) -> Dialo
 
 /// `label: value` rows for one editor field; returns the cursor column when
 /// `focused`.
-fn field_line(
+pub(super) fn field_line(
     label: &str,
     editor: &LineEditor,
     focused: bool,

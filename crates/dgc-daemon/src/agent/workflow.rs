@@ -230,7 +230,7 @@ impl Runs {
             Action::Capabilities => return Ok(json!({"guarded_turns":true,"resolution":true})),
             Action::List => {
                 return Ok(
-                    json!({"workflows":store.workflows().map_err(unavailable)?.iter().map(|f|json!({"id":f.id,"project":f.project,"phase":f.phase,"steps":f.steps.len()})).collect::<Vec<_>>()}),
+                    json!({"guarded_turns":true,"workflows":store.workflows().map_err(unavailable)?.iter().map(|f|json!({"id":f.id,"project":f.project,"phase":f.phase,"steps":f.steps.len()})).collect::<Vec<_>>()}),
                 );
             }
             Action::Inspect { id, .. }
@@ -328,6 +328,12 @@ impl Runs {
                 preview, confirm, ..
             } => {
                 let mut state = self.evaluate(&f, None, &confirm, Some(&preview)).await?;
+                if let Some(rows) = state["steps"].as_array_mut() {
+                    for (row, step) in rows.iter_mut().zip(&f.steps) {
+                        row["profile"] = json!(step.profile);
+                        row["provider"] = json!(step.provider);
+                    }
+                }
                 state["source_base"] = json!(f.base);
                 state["project"] = json!(f.project);
                 return Ok(state);
