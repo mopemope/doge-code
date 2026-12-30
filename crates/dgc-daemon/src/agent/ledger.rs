@@ -74,7 +74,10 @@ impl Shared {
         Ok(result)
     }
 
-    pub(super) fn recover_runs(&self) -> Result<(), AgentError> {
+    pub(super) fn recover_runs(
+        &self,
+        recovery: &super::workflow::Recovery,
+    ) -> Result<(), AgentError> {
         let _guard = lock(&self.ledger);
         for mut run in self.store.list_runs().map_err(unavailable)? {
             let mut changed = false;
@@ -84,7 +87,10 @@ impl Shared {
                 .filter_map(|task| task.attempts.last_mut())
             {
                 if run.origin.is_some() && a.state == AttemptState::Reserved {
-                    // This daemon has no dispatch ticket from the previous generation.
+                    if recovery.contains(&run.id, &a.id) {
+                        continue;
+                    }
+                    // No confirmed daemon plan owns this ticket.
                     a.state = AttemptState::Finished {
                         outcome: TurnOutcome::Interrupted,
                     };

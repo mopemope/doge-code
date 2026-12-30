@@ -1,5 +1,5 @@
-//! A single dispatcher serializes slot claims across user runs. Only the
-//! process that durably reserved an attempt may enqueue its dispatch ticket.
+//! A single dispatcher serializes slot claims across user runs. Only
+//! a confirmed daemon workflow can restore a never-started reserved ticket.
 use super::{AgentError, AgentManager, Start, ledger::unavailable, lock, review};
 use crate::{
     handlers::{encode, parse},
@@ -28,7 +28,7 @@ pub(crate) struct Runs {
     pub(super) workspaces: Arc<WorkspaceManager>,
     pub(super) scripts: Arc<ScriptManager>,
     pub(super) admission: tokio::sync::Mutex<()>,
-    pub(super) flows: tokio::sync::Mutex<()>,
+    pub(super) flows: tokio::sync::Mutex<std::collections::BTreeSet<String>>,
     pub(super) receipts: super::receipt::Locks,
     limit: usize,
     queue: mpsc::UnboundedSender<Ticket>,
@@ -47,6 +47,7 @@ impl Runs {
         scripts: Arc<ScriptManager>,
         limit: usize,
         mut shutdown: watch::Receiver<bool>,
+        recovery: super::workflow::Recovery,
     ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let (queue, mut rx) = mpsc::unbounded_channel();
         let runs = Arc::new(Self {
@@ -54,14 +55,15 @@ impl Runs {
             workspaces,
             scripts,
             queue,
-            flows: Default::default(),
+            flows: tokio::sync::Mutex::new(recovery.active),
             receipts: Default::default(),
             limit,
             admission: tokio::sync::Mutex::new(()),
         });
         let worker = runs.clone();
         let handle = tokio::spawn(async move {
-            let mut waiting = std::collections::VecDeque::<Ticket>::new();
+            let mut waiting: std::collections::VecDeque<Ticket> =
+                recovery.tickets.into_iter().collect();
             loop {
                 if *shutdown.borrow() {
                     return;
@@ -363,7 +365,7 @@ impl Runs {
                 if p.workflow_digest.is_some() {
                     return Err(invalid("upgrade CLI to use workflow run"));
                 }
-                Ok(json!({"id":self.reserve(p,&[]).await?}))
+                Ok(json!({"id":self.reserve(p,&[],None).await?}))
             }
             RpcMethod::RunRetention => self.retention(parse(params)?).await,
             RpcMethod::RunList => {
@@ -622,6 +624,7 @@ impl Runs {
         &self,
         mut p: StartRun,
         gates: &[super::workflow::Gate],
+        driver: Option<&str>,
     ) -> Result<RunId, RpcError> {
         if p.request_id.trim().is_empty()
             || p.request_id.len() > 256
@@ -754,6 +757,7 @@ impl Runs {
             .collect();
         let mut run = AgentManager::new_run(&p.request_id, inputs);
         run.origin = Some(RunOrigin {
+            workflow_ticket: None,
             resolved_by: resolution.map(|r| r.run.clone()),
             development: p.development,
             depends_on: p.depends_on,
@@ -763,6 +767,9 @@ impl Runs {
             base: p.base,
             base_commit,
         });
+        if let Some(driver) = driver {
+            super::workflow::bind_ticket(&mut run, driver)?;
+        }
         shared.store.put_run(&run).map_err(unavailable)?;
         for task in &run.tasks {
             self.enqueue(&run.id, &task.attempts[0].id)?;

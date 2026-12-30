@@ -51,6 +51,9 @@ pub enum AttemptState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunOrigin {
+    /// Binds a never-dispatched reservation to a durable daemon workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_ticket: Option<String>,
     /// Present only when this run consumed a verified conflict resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<RunId>,

@@ -245,8 +245,9 @@ does not create runs.
 
 `agent/runs.rs` owns a FIFO dispatcher for user-only `run.start`, `run.list`,
 `run.stop` and `run.retry`. It reserves the inputs and a single resolved
-commit before queueing. Only a new reservation produces dispatch tickets.
-Recovery interrupts queued work without rebuilding tickets. The dispatcher
+commit before queueing. Ordinary queued work is interrupted on restart.
+Confirmed daemon workflows can recover reserved tickets as described below.
+The dispatcher
 checks the global slot count before each launch and waits for actor removal
 when full. It holds the per-workspace start gate, then the script start gate
 for final checkout checks and registration. The ledger lock never spans Git
@@ -273,7 +274,7 @@ Event pages seek to an earlier valid sequence boundary per retained file.
 An undecodable probe falls back to sequential scanning.
 
 `daemon.drain` and `workspace.archivePreview` are user-only. A drain probe
-excludes agent submissions, scheduled launches and Run dispatch while
+excludes agent submissions, workflow advances, scheduled launches and Run dispatch while
 checking for work and flushing a successful shutdown response. Only the
 successful idle check triggers shutdown. Archive previews share the removal
 checks and never enter the archive handler. A separate comparison ref
@@ -288,8 +289,25 @@ turn. The existing generation recovery owns process cleanup. Slot recovery
 only probes for absence (signal 0) and requires ESRCH for both PID and PGID
 or evidence that exec was never reached. Missing evidence, PID reuse and
 uncertain probes keep capacity reserved. Recovery updates only the current
-terminal attempt's stop flag after matching all IDs. The dispatcher never
-rebuilds old tickets and never interprets absence as a turn result.
+terminal attempt's stop flag after matching all IDs. Absence alone cannot
+prove a turn result.
+
+`agent/workflow/driver.rs` persists an explicitly approved agent graph,
+its prompts and a binding to the resolved profiles in the existing private
+workflow record. A daemon task shares the workflow lock with user controls
+and takes the launch gate for each pass. The driver advances settled groups
+through the same guarded evaluator as the CLI. It never answers permissions
+or confirms gates. An active driver prevents idle drain between groups.
+Shutdown cancels the pass, including waits on Git or the workflow lock.
+
+Before ledger reconciliation, recovery selects only matching Reserved
+attempts of armed workflows. A paused workflow retains existing submissions
+and stays out of the active set. A digest in the atomic Run record binds
+the reservation to the approved plan if a crash precedes the corresponding
+workflow receipt update. Dispatch rechecks checkout and capacity. Starting
+or Running attempts never receive replacement tickets. A changed profile,
+missing receipt or failed advance stops automation. The extra prompt copy
+is removed on completion, cancellation or disarming.
 
 User-only `review.diff`, `review.verify` and `review.send` share the run
 service. `agent/review/diff.rs` collects bounded Git output and hashes the
@@ -345,11 +363,10 @@ cancels a request before the response is applied, the daemon returns
 - `workflows.rs` owns the builder, confirmation and progress views.
   The draft uses task indices until it compiles to the CLI definition.
   The backend saves a new private local TOML before the initial advance.
-  Only a confirmed foreground plan can advance additional groups via the
-  daemon's guarded mode. Inspection is read-only. On ambiguous delivery
-  the board inspects once without resubmitting. Connection loss clears
-  execution authority and requires capability and profile checks before
-  a retained draft can be reviewed again.
+  Confirmation submits a single daemon drive request. Inspection is
+  read-only. On ambiguous delivery the board inspects once without
+  resubmitting. Closing the board leaves the driver active. Retained
+  drafts require fresh capability and profile checks after a disconnect.
 - `conflicts.rs` tracks the selected workflow, step and original merge excerpt.
   Read-only inspections use a separate connection. The CLI and TUI share
   `workflow_input.rs` to check the original plan digest. Only explicit actions

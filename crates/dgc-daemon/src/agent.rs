@@ -2424,7 +2424,7 @@ impl AgentManager {
 
     /// Restore interrupted agents and backfill legacy archive timestamps.
     pub fn recover_on_startup(&self) -> Result<(), AgentError> {
-        let recovered = self.recover_live_on_startup();
+        let recovered = self.recover_live_on_startup(&workflow::Recovery::default());
         let backfilled = self
             .archive_maintenance_time(None, SystemTime::now)
             .map(drop);
@@ -2433,10 +2433,13 @@ impl AgentManager {
 
     /// Mark records left live at daemon startup as stopped. Cancel unresolved
     /// permissions in the latest turn within the event log's tail budget.
-    pub(crate) fn recover_live_on_startup(&self) -> Result<(), AgentError> {
+    pub(crate) fn recover_live_on_startup(
+        &self,
+        recovery: &workflow::Recovery,
+    ) -> Result<(), AgentError> {
         let mut first_error = self
             .shared
-            .recover_runs()
+            .recover_runs(recovery)
             .and_then(|()| self.reconciled_runs().map(drop))
             .err();
         let live = lock(&self.shared.live);

@@ -442,7 +442,7 @@ These local programs run as you, outside daemon supervision.
 - `start` starts it in the background unless it is already running; `stop` asks
   it to shut down and waits until it has released its socket and lock.
 - `dgc daemon stop --drain 10m` waits for running or starting agents,
-  pending permissions, unfinished Run tasks and running scripts. It prints
+  pending permissions, active workflow drivers, unfinished Run tasks and running scripts. It prints
   changing counts to stderr. The daemon checks its live sessions even if
   saved agent records are missing or stale. Other clients can keep working
   while it waits.
@@ -602,8 +602,10 @@ dgc runs retry "$RUN" "$FAILED_ATTEMPT"
   inside an object and `show` returns one run. Attempt records include
   `state`, `status`, `stop_requested` and `stop_confirmed`.
 - Stop targets one current attempt. A turn result alone cannot release its
-  slot. After restart, unlaunched queued tasks are interrupted, uncertain
-  launches and results need review, and nothing is resent automatically.
+  slot. After restart, ordinary queued tasks are interrupted. The daemon
+  can restore an unlaunched reservation from a confirmed
+  [background workflow](#background-workflows). Uncertain launches and
+  results require review.
   An unconfirmed stop continues to count against the limit.
   For new attempts the daemon records whether the provider reached exec
   and the process group it started in. After startup failure or a daemon
@@ -825,9 +827,10 @@ dgc workflow cancel feature.ticket42
 ```
 
 The daemon stores step metadata and an input digest under `workflows/`.
-Prompts stay in the original runs. Repeat the original command and file to
-advance. Show, wait and resume only report readiness. Pause blocks additional
-steps. Cancellation permanently ends advancement for this ID. Both leave
+For single advances, repeat the original command and file to advance.
+Show and wait are read-only. Pause blocks additional steps. Resume restores
+the previous mode. Cancellation permanently ends advancement for this ID.
+Both pause and cancellation leave
 already submitted runs and checks alone. To stop one, use `runs stop` or
 `script stop`. Retry accepts only the named failed attempt with confirmed
 shutdown and a clean checkout. Use the workflow command to retry these runs.
@@ -863,6 +866,47 @@ reproduction. Identical notes on this snapshot are skipped. Resolve the notes
 and request a new review after fixing. No model verdict grants permission.
 Missing history, an incomplete review list or changed target requires inspection.
 
+### Background workflows
+
+Use `G` in the TUI or add `--background` to `workflow run` for a graph
+containing only agent steps. Each step must have a launch profile with
+MCP and auto-approval disabled. For example, save just the first two
+steps of the example above as `agents.toml` and run
+
+```sh
+dgc workflow run feature --file agents.toml --project "$PROJECT" \
+  --base main --request-id ticket43 --background
+dgc workflow show feature.ticket43
+dgc workflow wait feature.ticket43 --timeout 10m
+```
+
+After registration, the daemon runs independent tasks within the configured
+limits and starts the next group when the current group has succeeded and
+stopped. It checks roughly every two seconds. Closing the TUI or disconnecting
+leaves this running. A permission request waits for a human response.
+The daemon never grants permission. A conflict, dirty prerequisite,
+failure, interruption or uncertain outcome stops automatic advancement.
+Inspect the steps before continuing. Use the ordinary CLI for workflows
+with checks, integration, review or manual confirmation gates.
+
+- `workflow pause ID` suspends new submissions and retains the plan.
+  `workflow resume ID` allows the daemon to continue an armed plan.
+- `workflow stop-auto ID` (or `s` in the progress view) disables future
+  automatic submissions. Already submitted tasks keep their slots or
+  queue positions. Use `runs stop` to stop an individual attempt.
+- `workflow show ID` reports the mode and stop reason. JSON includes
+  `auto_advance`, `phase` and `auto_stop`. Inspect the workflow after
+  a lost reply before submitting anything again.
+
+While enabled or paused, the private workflow record (0600) includes
+the reviewed prompts, profile binding and Run receipts. The daemon can
+restart without the original file. It rechecks profiles, reuses completed
+work, and restores matching queued attempts that never began launching.
+It never resends a started or uncertain turn. A profile change blocks
+recovery. Use a new request ID for a changed plan. The daemon clears the
+extra prompt copy when automation completes or is disabled. The local
+TOML and individual Run histories remain.
+
 ### Parallel workflows in the TUI
 
 Select a project in the tree, press `G` (or choose **Create and monitor
@@ -889,21 +933,17 @@ See the [terminal captures](docs/orchestrator/workflows-screen.txt).
    and run in parallel as slots permit. Commit prerequisite edits before
    downstream work can use them.
 4. Follow the progress bar, active count, task states, providers and
-   dependencies. Use ↑↓ for details. While **AUTO** is visible the TUI
-   advances the next ready group after the current group finishes. Press
-   `s` to switch to **OBSERVE**, Enter to inspect the selected step in the
-   [conflict screen](#workflow-conflicts-in-the-tui), or Esc to leave.
-   All three stop automatic advancement. Already submitted work continues.
+   dependencies. Use ↑↓ for details. **DAEMON AUTO** confirms that the
+   daemon owns [automatic advancement](#background-workflows). You can
+   inspect a step with Enter in the [conflict screen](#workflow-conflicts-in-the-tui),
+   leave with Esc or quit the TUI. Press `s` to stop automatic advancement.
 
-Open `G` and select a saved workflow with Enter to observe it. Use `R` to
-refresh. A permission request, conflict, failed operation or disconnect
-stops automatic advancement. Return to the tree and use `p` to review
-permissions. Handle manual gates and checks through the CLI. When ready,
-press `g` on the progress screen, supply the original TOML path and any
-original CLI `--prompt`, then review and confirm again. The definition
-and profiles must match the stored digest. A disconnect keeps a draft
-in the running TUI. Reconnect and review again before launching. Closing
-the TUI loses unsaved drafts.
+Reopen `G` and select the workflow with Enter. Use `R` to refresh.
+Return to the tree and use `p` to review permissions. To re-enable
+automation after it stops, press `g` on the progress screen, supply the
+original TOML path and any original CLI `--prompt`, then review and confirm
+again. The definition and profiles must match the stored digest. A disconnect
+keeps a draft in the running TUI. Closing the TUI loses unsaved drafts.
 
 ### Workflow conflicts in the TUI
 
@@ -2070,6 +2110,7 @@ experiments).
 |---|---|
 | Socket | `$XDG_RUNTIME_DIR/dgc/daemon.sock`, else `~/.local/state/dgc/run/daemon.sock` |
 | Projects, workspaces, agents, events, lock, `daemon.log` | `$XDG_STATE_HOME/dgc` (`~/.local/state/dgc`) |
+| Workflow definitions, active or paused daemon plans and receipts | `$XDG_STATE_HOME/dgc/workflows/` |
 | Schedule and heartbeat records | `$XDG_STATE_HOME/dgc/schedules/` |
 | Workspace script output | `$XDG_STATE_HOME/dgc/scripts/` |
 | Trusted `dgc.json` snapshots | `$XDG_STATE_HOME/dgc/script-trust/` |

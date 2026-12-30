@@ -413,8 +413,9 @@ impl DaemonDispatcher {
         let pending = self.agents.pending_permissions(None).len();
         let queued = self.runs.unfinished_count()?;
         let scripts = self.scripts.running_count();
+        let workflows = self.runs.has_active_workflows();
         Ok(
-            json!({"ready":busy+pending+queued+scripts==0,"busy":busy,"pending":pending,"unfinished_attempts":queued,"scripts":scripts}),
+            json!({"ready":busy+pending+queued+scripts==0 && !workflows,"active_workflows":workflows,"busy":busy,"pending":pending,"unfinished_attempts":queued,"scripts":scripts}),
         )
     }
 
@@ -431,6 +432,30 @@ impl DaemonDispatcher {
         };
         serde_json::to_value(status)
             .map_err(|err| RpcError::new(INTERNAL, format!("cannot encode status: {err}")))
+    }
+}
+
+async fn advance_workflows(dispatcher: Arc<DaemonDispatcher>, mut shutdown: watch::Receiver<bool>) {
+    // A delay between passes avoids catch-up bursts after slow Git operations.
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => return,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => return,
+            () = async {
+                for id in dispatcher.runs.active_workflows().await {
+                    let _launch = dispatcher.launches.read().await;
+                    if *dispatcher.shutdown.borrow() {return;}
+                    if let Err(e)=dispatcher.runs.drive_workflow(&id).await {
+                        tracing::warn!(error_kind=e.code,"workflow advance stopped");
+                    }
+                }
+            } => {}
+        }
     }
 }
 
@@ -521,7 +546,8 @@ pub(crate) async fn run_daemon_with_cleanup(
         tokio::task::spawn_blocking(move || trash_agents.clean_purge_trash(startup_trash));
     // Restore interrupted agents before accepting commands. Archive
     // maintenance runs separately while the listener is accepting.
-    if let Err(err) = agents.recover_live_on_startup() {
+    let recovery = crate::agent::workflow::Recovery::load(&agents);
+    if let Err(err) = agents.recover_live_on_startup(&recovery) {
         tracing::warn!(
             error_kind = err.code(),
             "could not restore every agent record"
@@ -554,6 +580,7 @@ pub(crate) async fn run_daemon_with_cleanup(
         scripts.clone(),
         config.run_concurrency,
         shutdown.subscribe(),
+        recovery,
     );
     let dispatcher = Arc::new(DaemonDispatcher {
         launches: Default::default(),
@@ -571,8 +598,12 @@ pub(crate) async fn run_daemon_with_cleanup(
     let journal_task = generation
         .as_ref()
         .map(|_| tokio::spawn(maintain_generation(shutdown.subscribe())));
+    let workflow_loop = tokio::spawn(advance_workflows(dispatcher.clone(), shutdown.subscribe()));
     accept_loop(listener, dispatcher, shutdown.subscribe()).await;
     agents.begin_shutdown();
+    if workflow_loop.await.is_err() {
+        tracing::warn!("workflow driver stopped unexpectedly");
+    }
     if dispatch_loop.await.is_err() {
         tracing::warn!("run dispatcher stopped unexpectedly");
     }

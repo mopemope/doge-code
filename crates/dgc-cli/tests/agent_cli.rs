@@ -3767,6 +3767,8 @@ mod quality;
 
 #[path = "agent_cli/capacity.rs"]
 mod capacity;
+#[path = "agent_cli/daemon_workflow.rs"]
+mod daemon_workflow;
 #[path = "agent_cli/delivery.rs"]
 mod delivery;
 #[path = "agent_cli/integrations.rs"]
