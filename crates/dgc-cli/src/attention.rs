@@ -171,7 +171,7 @@ pub(crate) async fn collect(
                         _ => continue,
                     },
                 };
-                items.push(json!({"kind":kind,"run_id":run.id,"agent_id":a.agent_id,"attempt_id":a.id,"failure_stage":a.failure_stage,"status":view.status}));
+                items.push(json!({"kind":kind,"run_id":run.id,"task_id":task.id,"agent_id":a.agent_id,"attempt_id":a.id,"failure_stage":a.failure_stage,"status":view.status}));
             }
         }
         cursor = page.older;

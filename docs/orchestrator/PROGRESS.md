@@ -23,6 +23,12 @@
 
 ## 現在の作業
 
+- 2026-12-30 doge-code 自身で並列開発と相互レビューを実施（codex/parallel-task-attention → develop）。Linux、Rust 1.99.0、Claude Code 2.1.358、codex-cli 0.180.0。develop 18624bb の隔離クローン、専用 DGC_STATE_ROOT、別々の管理 worktree を使用。
+  - 実行2枠に対して3件目を投入し、capacity 行に task_id がなく、needs_verification 行では JSON にあってもテキストから抜ける現象を確認。初回ターンは約24秒重複。Claude が表示側、Codex がキュー側のテストを追加し、両方の失敗を確認。
+  - 双方の task review が changes_requested を返し、指摘内容を確認して task send で元の担当に返した。Claude は format_item、Codex は Run 試行行の task_id を修正。各 worktree の必須チェックは guidance。再チェックと相互再レビューで両方 approved、再起動後も complete。task drive の観測出力はレビュー込みで各4,191、3,686トークン。Claude の編集と差分読み取りは個別に許可。
+  - 統合版で読み取り専用3件を2枠に投入。通常・watch のテキストと JSON で待機中の ID を照合し、枠解放後に同じ ID で自動実行、3件成功。専用 daemon の再起動後に保留権限・使用枠・待機数は0。
+  - 統合差分にテキスト出力の結合テストも追加。独立レビュー（概算1.8万トークン）指摘なし。monitor_attention_task_id と operations_run_filter_and_wait_preserve_pending_and_queued_tasks 各1件、attention 8件、rust 1329件、guidance 40件成功。macOS 未実施。
+
 - 2026-12-30 Claude Code 2.1.358 と codex-cli 0.180.0 の相互レビュー実機確認（Linux、Rust 1.99.0、develop 673af44、codex/cross-review-verification）。専用 DGC_STATE_ROOT と一時 Git を使用。起動直後に workspace path が失敗したため、ID 予約と作業ツリー作成の順序、相互レビューの手順を README に追記。実装変更なし。
   - 別々の worktree で両者がページ数計算の切り捨てを整数の切り上げに修正。Claude の Edit と Codex の fileChange を記録で確認。各5ケース成功後、相手の新規セッションによる独立レビューで両方 approved、complete。
   - 追加検証で両方の作業ツリーに size が1なら常に1を返す誤りを手動で注入。既存5ケースは通るが、双方のレビューが pages.py の3行目を指摘。task drive で元の担当に戻し、双方が再修正して再レビューで承認。Claude の編集・読み取り申請は対象と内容を確認して個別に許可。セッション許可なし。

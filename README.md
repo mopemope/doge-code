@@ -991,7 +991,10 @@ dgc runs wait "$RUN" --timeout 30m --json
   Agent purge leaves Run records and their original inputs in place.
 - `attention` lists approvals, questions, plans, failures, unknown outcomes,
   queued tasks, occupied resume slots, unconfirmed stops and recent schedule
-  issues without prompt or permission bodies. A failed or unknown follow-up
+  issues without prompt or permission bodies. Run attempt rows include
+  the task ID alongside the run and attempt IDs in both text and JSON
+  (`task_id`), including in `--watch` output. Use `dgc task status TASK`
+  to inspect a development task. A failed or unknown follow-up
   on a Run agent appears separately from the original attempt and its slot.
   A failed resume also appears if the provider stopped before the first
   follow-up turn. That failure has no turn ID.
