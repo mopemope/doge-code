@@ -474,6 +474,8 @@ case " $* " in
     case "$6" in --force-with-lease=refs/heads/dgc/integration-run_*:*) ;; *) exit 4 ;; esac
     [ "$7" = git@github.com:fixture/doge-code.git ] || exit 2
     case "$8" in *:refs/heads/dgc/integration-run_*) ;; *) exit 3 ;; esac
+    # Hooks run here, so this must be the tested worktree.
+    [ "$(/usr/bin/git rev-parse HEAD)" = "${8%%:*}" ] || exit 5
     exec /usr/bin/git push "$6" "$(dirname "$0")/origin.git" "$8" ;;
 esac
 exec /usr/bin/git "$@"

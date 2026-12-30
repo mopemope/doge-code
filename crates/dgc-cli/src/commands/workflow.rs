@@ -9,7 +9,25 @@ use dgc_protocol::{
 };
 use serde_json::{Value, json};
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+// The daemon enforces the same limit.
+const MAX_PR_BODY: u64 = 8192;
+
+fn read_pr_body(path: &Path) -> CliResult<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PR_BODY + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PR_BODY {
+        return Err("PR body exceeds 8192 bytes".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "PR body is not UTF-8 text".into())
+}
 
 #[derive(clap::Args)]
 pub struct Publication {
@@ -333,7 +351,7 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
         }
         if let Some(repo) = publish {
             let body = match pr_body_file {
-                Some(file) => std::fs::read_to_string(file)?,
+                Some(file) => read_pr_body(&file)?,
                 None => format!(
                     "Development cycle {name}.{request_id}. Local verification and independent review completed. CI repairs may follow on this branch."
                 ),
@@ -395,4 +413,22 @@ pub async fn run(command: Command, json: bool) -> CliResult<ExitCode> {
     tokio::time::timeout(timeout.unwrap_or(std::time::Duration::from_secs(900)), poll)
         .await
         .unwrap_or(Ok(ExitCode::from(124)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_pr_body_read_is_bounded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("body");
+        std::fs::write(&file, "x".repeat(8192)).expect("body");
+        assert_eq!(read_pr_body(&file).expect("at the limit").len(), 8192);
+        std::fs::write(&file, "\u{3042}".repeat(2731)).expect("body");
+        let error = read_pr_body(&file).expect_err("over the limit");
+        assert!(error.to_string().contains("8192"));
+        // An endless source must fail instead of filling memory.
+        assert!(read_pr_body(Path::new("/dev/zero")).is_err());
+    }
 }

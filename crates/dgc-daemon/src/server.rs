@@ -8,7 +8,7 @@
 //! [`MAX_MESSAGE_BYTES`] bytes. The first request on a connection must be a
 //! valid `hello`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -440,30 +440,34 @@ impl DaemonDispatcher {
 /// lock inside each turn.
 #[derive(Default)]
 struct WorkflowTurns {
-    tasks: JoinSet<String>,
-    running: HashSet<String>,
+    tasks: JoinSet<()>,
+    running: HashMap<tokio::task::Id, String>,
 }
 
 impl WorkflowTurns {
     fn start(&mut self, id: String, turn: impl Future<Output = ()> + Send + 'static) {
-        if self.running.insert(id.clone()) {
-            self.tasks.spawn(async move {
-                turn.await;
-                id
-            });
+        if !self.running.values().any(|running| *running == id) {
+            let task = self.tasks.spawn(turn);
+            self.running.insert(task.id(), id);
         }
     }
 
-    fn reap(&mut self) {
-        while let Some(done) = self.tasks.try_join_next() {
+    /// Forget finished turns and return the workflows whose turn panicked.
+    #[must_use]
+    fn reap(&mut self) -> Vec<String> {
+        let mut failed = Vec::new();
+        while let Some(done) = self.tasks.try_join_next_with_id() {
             match done {
-                Ok(id) => {
-                    self.running.remove(&id);
+                Ok((task, ())) => {
+                    self.running.remove(&task);
                 }
-                // Its ID stays reserved, so a panicking turn is not retried.
-                Err(_) => tracing::warn!("workflow turn stopped unexpectedly"),
+                Err(error) => {
+                    tracing::warn!("workflow turn stopped unexpectedly");
+                    failed.extend(self.running.remove(&error.id()));
+                }
             }
         }
+        failed
     }
 }
 
@@ -476,10 +480,12 @@ async fn advance_workflows(dispatcher: Arc<DaemonDispatcher>, mut shutdown: watc
             () = wait_shutdown(&mut shutdown) => break,
             active = async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+                for id in turns.reap() {
+                    dispatcher.runs.abandon_workflow(&id).await;
+                }
                 dispatcher.runs.active_workflows().await
             } => active,
         };
-        turns.reap();
         for id in active {
             let dispatcher = Arc::clone(&dispatcher);
             turns.start(id.clone(), async move {
@@ -1125,9 +1131,9 @@ mod tests {
                 .await
                 .expect("the other workflow must advance")
                 .expect("turn must run");
-            while turns.running.contains("other") {
+            while turns.running.len() > 1 {
                 tokio::task::yield_now().await;
-                turns.reap();
+                assert!(turns.reap().is_empty());
             }
         }
         // The waiting turn is neither repeated nor forgotten.
@@ -1135,14 +1141,40 @@ mod tests {
         assert_eq!(turns.tasks.len(), 1);
         release.send(()).expect("slow turn must still wait");
         timeout(Duration::from_secs(5), async {
-            while turns.running.contains("slow") {
+            while !turns.running.is_empty() {
                 tokio::task::yield_now().await;
-                turns.reap();
+                assert!(turns.reap().is_empty());
             }
         })
         .await
         .expect("slow turn must finish");
         assert!(turns.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn panicked_workflow_turn_is_reported_and_can_restart() {
+        let mut turns = WorkflowTurns::default();
+        turns.start("broken".into(), async { panic!("synthetic") });
+        let failed = timeout(Duration::from_secs(5), async {
+            loop {
+                let failed = turns.reap();
+                if !failed.is_empty() {
+                    return failed;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("panic must be reported");
+        assert_eq!(failed, ["broken"]);
+        let (done, finished) = oneshot::channel();
+        turns.start("broken".into(), async {
+            let _ = done.send(());
+        });
+        timeout(Duration::from_secs(5), finished)
+            .await
+            .expect("the workflow must be able to restart")
+            .expect("turn must run");
     }
 
     #[test]

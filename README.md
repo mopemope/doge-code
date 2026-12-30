@@ -984,6 +984,7 @@ dgc workflow wait feature.ticket44 --timeout 60m
   requires the remote branch to be absent or at the last observed SHA, and
   the new commit must descend from it. The daemon never rewrites history,
   approves reviews, bypasses branch protection or deletes branches.
+  Git hooks such as `pre-push` run in the tested integration worktree.
 - Supply every mandatory job with `--require-job`. The daemon checks the
   current PR, commit, branch, workflow and review threads. It checks that
   required jobs match the latest attempt of the latest completed Actions
@@ -1001,7 +1002,8 @@ dgc workflow wait feature.ticket44 --timeout 60m
   back the merged PR. Monitor any subsequent base branch CI separately.
 - A failed required job can start up to two repair tasks using the first
   step's profile. Each starts from the failed SHA and receives the job
-  name to reproduce locally. Repairs can start while reviews are pending.
+  name to reproduce locally. Repairs can start while reviews are pending
+  and when other checks failed too, once all checks have finished.
   The merge still waits for any required approvals. Raw CI logs and review
   comments are excluded.
   Local tests, cross-review and integration verification run again before
@@ -1012,10 +1014,10 @@ dgc workflow wait feature.ticket44 --timeout 60m
   show an isolated exercise. Permissions still require human action.
   Use `workflow pause`, `resume` or `stop-auto` as above. A submitted
   remote operation may finish after a stop. Monitoring waits up to 120
-  polls per head, and both green observations must fit in that limit. It
-  stops after three consecutive read errors, including the last read before
-  a merge and a merged PR without a merge commit. Other delivery errors stop automatic
-  advancement at once. A Git or `gh` call that exceeds 20 seconds is stopped
+  polls per head. Failed reads count, and both green observations must fit
+  in that limit. It stops after three consecutive read errors, including
+  the last read before a merge and a merged PR without a merge commit.
+  Other delivery errors stop automatic advancement at once. A Git or `gh` call that exceeds 20 seconds is stopped
   together with its hooks and helper processes. To retry observation after a
   stop, inspect GitHub first and repeat the same CLI request. After the
   repair limit this checks the same commit again, such as a CI rerun,

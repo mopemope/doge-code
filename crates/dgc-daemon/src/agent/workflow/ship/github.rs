@@ -157,7 +157,7 @@ impl Remote<'_> {
             snapshot.runs = runs;
             let required = snapshot
                 .required_run(&pr, &delivery.target, head)
-                .map(|(id, attempt, _)| (id, attempt));
+                .map(|run| (run.id, run.attempt));
             if let Ok((id, attempt)) = required {
                 snapshot.jobs = self
                     .api(&[
@@ -328,6 +328,12 @@ impl Remote<'_> {
         .is_ok_and(|v| v["merged"] == true)
     }
 }
+struct RequiredRun<'a> {
+    id: u64,
+    attempt: u64,
+    conclusion: &'a Value,
+    others_passed: bool,
+}
 impl Snapshot {
     pub(super) fn same_base(&self, base: &str) -> bool {
         self.repo["base"]["target"]["oid"] == base
@@ -396,7 +402,7 @@ impl Snapshot {
         p: &Value,
         target: &Target,
         head: &str,
-    ) -> Result<(u64, u64, &Value), Checks> {
+    ) -> Result<RequiredRun<'_>, Checks> {
         let runs = complete(&self.runs, "workflow_runs").ok_or(Checks::Blocked)?;
         let mut latest = std::collections::BTreeMap::new();
         for run in runs {
@@ -429,13 +435,14 @@ impl Snapshot {
             .map(|(_, found)| *found)
             .max_by_key(|(id, _)| *id)
             .ok_or(Checks::Wait)?;
-        if latest.values().any(|(other, run)| {
-            *other != id && !matches!(run["conclusion"].as_str(), Some("success" | "skipped"))
-        }) {
-            return Err(Checks::Wait);
-        }
-        let attempt = run["run_attempt"].as_u64().ok_or(Checks::Blocked)?;
-        Ok((id, attempt, run))
+        Ok(RequiredRun {
+            id,
+            attempt: run["run_attempt"].as_u64().ok_or(Checks::Blocked)?,
+            conclusion: &run["conclusion"],
+            others_passed: latest.values().all(|(other, run)| {
+                *other == id || matches!(run["conclusion"].as_str(), Some("success" | "skipped"))
+            }),
+        })
     }
 
     pub(super) fn checked(&self, p: &Value, target: &Target, head: &str) -> Checks {
@@ -445,11 +452,13 @@ impl Snapshot {
             Checks::Failed(_) => "failure",
             _ => return result,
         };
-        let (id, _, run) = match self.required_run(p, target, head) {
+        let run = match self.required_run(p, target, head) {
             Ok(found) => found,
             Err(other) => return other,
         };
-        if run["conclusion"] != expected {
+        // Another failed workflow stops a merge, but not the repair of a
+        // required job.
+        if *run.conclusion != expected || (result == Checks::Pass && !run.others_passed) {
             return Checks::Wait;
         }
         // A rerun keeps the run ID, so the rollup can still describe an
@@ -459,7 +468,7 @@ impl Snapshot {
         };
         if jobs
             .iter()
-            .any(|j| j["run_id"] != id || j["head_sha"] != head)
+            .any(|j| j["run_id"] != run.id || j["head_sha"] != head)
         {
             return Checks::Blocked;
         }
@@ -481,7 +490,7 @@ impl Snapshot {
             && rows.as_array().is_some_and(|jobs| {
                 jobs.iter().any(|j| {
                     let suite = &j["checkSuite"];
-                    suite["workflowRun"]["databaseId"] == id
+                    suite["workflowRun"]["databaseId"] == run.id
                         && suite["app"]["slug"] == "github-actions"
                         && suite["workflowRun"]["event"] == "pull_request"
                         && suite["workflowRun"]["workflow"]["name"] == target.workflow
@@ -560,12 +569,14 @@ fn ci(p: &Value, target: &Target, head: &str) -> Checks {
     let mut failed = None;
     let mut run_id = None;
     let mut pending = false;
-    let mut skipped = false;
+    // An unsuccessful result that is no repairable failure of a required job.
+    let mut unresolved = false;
     for row in rows {
         match row["__typename"].as_str() {
             Some("StatusContext") => match row["state"].as_str() {
                 Some("SUCCESS") => (),
                 Some("PENDING" | "EXPECTED") => pending = true,
+                Some("FAILURE" | "ERROR") => unresolved = true,
                 _ => return Blocked,
             },
             Some("CheckRun") => {
@@ -599,9 +610,10 @@ fn ci(p: &Value, target: &Target, head: &str) -> Checks {
                 }
                 match row["conclusion"].as_str() {
                     Some("SUCCESS") => (),
-                    Some("SKIPPED") => skipped |= required,
+                    Some("SKIPPED") => unresolved |= required,
                     Some("FAILURE") if required => failed = Some(name.to_owned()),
-                    _ => return Blocked,
+                    Some(_) => unresolved = true,
+                    None => return Blocked,
                 }
             }
             _ => return Blocked,
@@ -613,7 +625,7 @@ fn ci(p: &Value, target: &Target, head: &str) -> Checks {
     if let Some(job) = failed {
         return Failed(job);
     }
-    if skipped {
+    if unresolved {
         return Blocked;
     }
     if rollup["state"] != "SUCCESS" {
@@ -715,6 +727,39 @@ mod tests {
         assert_eq!(checks(&p, &target(), "sha"), Checks::Failed("Build".into()));
     }
     #[test]
+    fn workflow_ship_repairs_required_failure_beside_other_failures() {
+        let failed = Checks::Failed("Build".into());
+        let mut push = jobs(&mut pull())[0].clone();
+        push["conclusion"] = json!("FAILURE");
+        push["checkSuite"]["workflowRun"]["event"] = json!("push");
+        push["checkSuite"]["workflowRun"]["databaseId"] = json!(2);
+        let status = json!({"__typename":"StatusContext","context":"external","state":"FAILURE"});
+        for other in [push.clone(), status] {
+            // Alone it cannot be repaired and never merges.
+            let mut p = pull();
+            jobs(&mut p).as_array_mut().unwrap().insert(0, other);
+            assert_eq!(checks(&p, &target(), "sha"), Checks::Blocked);
+            jobs(&mut p)[1]["conclusion"] = json!("FAILURE");
+            assert_eq!(checks(&p, &target(), "sha"), failed);
+            // A matrix can cancel the remaining required jobs.
+            jobs(&mut p)[2]["conclusion"] = json!("CANCELLED");
+            assert_eq!(checks(&p, &target(), "sha"), failed);
+            jobs(&mut p)[2]["status"] = json!("IN_PROGRESS");
+            assert_eq!(checks(&p, &target(), "sha"), Checks::Wait);
+        }
+
+        let mut p = pull();
+        jobs(&mut p)[0]["conclusion"] = json!("FAILURE");
+        jobs(&mut p).as_array_mut().unwrap().push(push);
+        let mut s = snapshot("sha");
+        s.runs["workflow_runs"][0]["conclusion"] = json!("failure");
+        s.jobs["jobs"][0]["conclusion"] = json!("failure");
+        add_run(&mut s, json!({"id":2,"event":"push"}));
+        assert_eq!(s.checked(&p, &target(), "sha"), failed);
+        s.runs["workflow_runs"][0]["status"] = json!("in_progress");
+        assert_eq!(s.checked(&p, &target(), "sha"), Checks::Wait);
+    }
+    #[test]
     fn workflow_ship_repairs_failed_ci_before_review() {
         let failed = Checks::Failed("Build".into());
         let mut p = pull();
@@ -781,7 +826,7 @@ mod tests {
         for conclusion in ["skipped", "failure"] {
             let mut s = snapshot("sha");
             s.runs["workflow_runs"][0]["run_attempt"] = json!(2);
-            assert_eq!(s.required_run(&p, &target(), "sha").unwrap().1, 2);
+            assert_eq!(s.required_run(&p, &target(), "sha").unwrap().attempt, 2);
             s.jobs["jobs"][1]["conclusion"] = json!(conclusion);
             assert_eq!(check(&s), Checks::Wait);
         }

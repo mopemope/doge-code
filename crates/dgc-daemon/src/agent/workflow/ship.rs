@@ -178,6 +178,16 @@ impl Delivery {
         }
         false
     }
+    // A failed read uses up a poll too.
+    fn count_poll(&mut self) {
+        if matches!(self.stage, Stage::Watching | Stage::Passing) {
+            self.polls += 1;
+        }
+    }
+    fn unread(&mut self) {
+        self.observe_error();
+        self.limit_polls();
+    }
     // A first green result on the last poll leaves no poll to confirm it.
     fn limit_polls(&mut self) {
         if matches!(self.stage, Stage::Watching | Stage::Passing) && self.polls >= MAX_POLLS {
@@ -315,9 +325,13 @@ impl Runs {
         let run: RunId = serde_json::from_value(state["steps"][0]["run_id"].clone())
             .map_err(|_| invalid("missing lead run"))?;
         let branch = format!("dgc/integration-{run}");
-        let repo = self.workspaces.get_project(&f.project)?;
+        // Run Git in the tested worktree. A pre-push hook must neither judge
+        // nor change the user's own checkout.
+        let ws: WorkspaceId = serde_json::from_value(state["integration"]["workspace_id"].clone())
+            .map_err(|_| invalid("missing integration workspace"))?;
+        let checkout = self.agents.active_workspace(&ws)?;
         let remote = Remote {
-            path: &repo.path,
+            path: &checkout.path,
             repo: d.target.repo.clone(),
             base: f.base.clone(),
             branch: branch.clone(),
@@ -356,8 +370,9 @@ impl Runs {
             return Ok(());
         }
         d.branch = Some(branch);
+        d.count_poll();
         let Ok(snapshot) = snapshot else {
-            d.observe_error();
+            d.unread();
             return self.save_delivery(f, &d, &mut active);
         };
         let observed = snapshot.current(&remote, base, d.pr);
@@ -439,7 +454,6 @@ impl Runs {
             {
                 let pr = pr.ok_or_else(|| invalid("missing pull request"))?;
                 let n = d.pr.ok_or_else(|| invalid("missing PR number"))?;
-                d.polls += 1;
                 d.next = now() + POLL;
                 match snapshot.checked(pr, &d.target, head) {
                     Checks::Wait => d.stage = Watching,
@@ -612,6 +626,30 @@ mod tests {
             assert_eq!(d.stage, stage);
         }
         assert!(delivery(Stage::Passing).confirm(Ok(Ok(Checks::Pass))));
+    }
+
+    #[test]
+    fn workflow_ship_counts_failed_reads_as_polls() {
+        let mut d = delivery(Stage::Watching);
+        d.polls = MAX_POLLS - 2;
+        d.count_poll();
+        d.unread();
+        assert_eq!((d.polls, d.settled()), (MAX_POLLS - 1, None));
+        // The next read is the last one. A first success cannot be confirmed.
+        d.count_poll();
+        d.stage = Stage::Passing;
+        d.limit_polls();
+        assert_eq!(d.stage, Stage::Blocked);
+
+        let mut d = delivery(Stage::Passing);
+        d.polls = MAX_POLLS - 1;
+        d.count_poll();
+        d.unread();
+        assert_eq!(d.detail.as_deref(), Some("ci_timeout"));
+
+        let mut d = delivery(Stage::Merging);
+        d.count_poll();
+        assert_eq!(d.polls, 0);
     }
 
     #[test]
